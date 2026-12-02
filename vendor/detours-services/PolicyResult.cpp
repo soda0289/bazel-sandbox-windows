@@ -5,7 +5,6 @@
 #include "DetoursHelpers.h"
 #include "SendReport.h"
 
-#include "UtilityHelpers.h"
 #include <cstdint>
 #include <string>
 #include <vector>

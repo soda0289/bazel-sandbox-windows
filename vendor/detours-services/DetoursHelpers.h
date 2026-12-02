@@ -84,11 +84,6 @@ bool WantsDeleteOnlyAccess(DWORD access);
 
 bool PathContainsWildcard(LPCWSTR path);
 
-bool ParseUInt64Arg(
-    __inout PCWSTR& pos,
-    int radix,
-    __out ulong& value);
-
 bool LocateFileAccessManifest(
     __out const void*& manifest,
     __out DWORD& manifestSize);
@@ -129,26 +124,3 @@ bool ExistsAsFile(_In_ PCWSTR path);
 // name and command line for a process
 // See https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessa.
 CanonicalizedPath GetImagePath(_In_opt_ LPCWSTR lpApplicationName, _In_opt_ LPWSTR lpCommandLine);
-
-class ReportData
-{
-private:
-
-    AccessCheckResult m_accessCheckResult;
-    FileOperationContext m_fileOperationContext;
-    PolicyResult m_policyResult;
-
-public:
-
-    ReportData(
-        AccessCheckResult const& checkResult,
-        FileOperationContext const& context,
-        PolicyResult const& policyResult)
-        : m_accessCheckResult(checkResult), m_fileOperationContext(context), m_policyResult(policyResult)
-    {
-    }
-
-    const AccessCheckResult& GetAccessCheckResult() const { return m_accessCheckResult; }
-    const FileOperationContext& GetFileOperationContext() const { return m_fileOperationContext; }
-    const PolicyResult& GetPolicyResult() const { return m_policyResult; }
-};

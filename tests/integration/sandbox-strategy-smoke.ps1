@@ -278,9 +278,10 @@ try {
         Write-Host $good.Output
     }
 
-    # 3) bad (undeclared read) under the sandbox must FAIL with NOT_FOUND, not denied.
-    Write-Host "-- //:bad under windows-sandbox (expect failure with NOT_FOUND)"
-    $bad = Invoke-Bazel (@('build', '//:bad') + $sbxFlags)
+    # 3) bad (undeclared read) under the sandbox + --sandbox_debug must FAIL with
+    #    NOT_FOUND (not denied) AND surface a human-readable DENY summary naming b.txt.
+    Write-Host "-- //:bad under windows-sandbox + --sandbox_debug (expect NOT_FOUND + human-readable denial log)"
+    $bad = Invoke-Bazel (@('build', '//:bad', '--sandbox_debug') + $sbxFlags)
     if ($bad.Code -eq 0) {
         Fail 'undeclared input hidden under windows-sandbox' 'build unexpectedly succeeded'
         Write-Host $bad.Output
@@ -291,6 +292,12 @@ try {
     } else {
         Fail 'undeclared input reported NOT_FOUND (linux-sandbox parity)' 'build failed but with an unexpected error'
         Write-Host $bad.Output
+    }
+
+    if ($bad.Output -match 'denied accesses \(' -and $bad.Output -match 'DENY READ CreateFile .*\\b\.txt') {
+        Pass '--sandbox_debug surfaces human-readable denial for undeclared b.txt'
+    } else {
+        Fail '--sandbox_debug surfaces human-readable denial for undeclared b.txt' "output:`n$($bad.Output)"
     }
 
     # 4) overlay (undeclared WRITE) under the sandbox must SUCCEED - the write is
@@ -399,7 +406,7 @@ cc_library(
         Write-Host $ccGood.Output
     }
 
-    Write-Host "-- //:cc_bad_hdr under windows-sandbox (expect MSVC C1083 missing undeclared header)"
+    Write-Host "-- //:cc_bad_hdr under windows-sandbox (expect MSVC C1083 on undeclared header)"
     $ccBad = Invoke-Bazel (@('build', '//:cc_bad_hdr') + $sbxFlags)
     if ($ccBad.Code -ne 0 -and $ccBad.Output -match 'C1083|Cannot open include file|No such file') {
         Pass 'real MSVC cl.exe rejects undeclared header under windows-sandbox'

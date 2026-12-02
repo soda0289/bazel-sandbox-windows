@@ -29,8 +29,6 @@ public:
     DWORD CreationDisposition;
     DWORD FlagsAndAttributes;
     DWORD OpenedFileOrDirectoryAttributes;
-    unsigned long Id;
-    unsigned long CorrelationId;
  
     FileOperationContext(
         StrType lpOperation,
@@ -38,21 +36,19 @@ public:
         DWORD dwShareMode,
         DWORD dwCreationDisposition,
         DWORD dwFlagsAndAttributes,
-        StrType lpPath) :
+        StrType lpPath) noexcept :
         Operation(lpOperation),
         NoncanonicalPath(lpPath),
         DesiredAccess(dwDesiredAccess),
         ShareMode(dwShareMode),
         CreationDisposition(dwCreationDisposition),
         FlagsAndAttributes(dwFlagsAndAttributes),
-        OpenedFileOrDirectoryAttributes(INVALID_FILE_ATTRIBUTES),
-        Id(GetNextId()),
-        CorrelationId(NoId)
+        OpenedFileOrDirectoryAttributes(INVALID_FILE_ATTRIBUTES)
     {}
     
     // Creates a call context for an operation on a path that reads existing content.
     // (this fills in convincing CreateFile-like parameters).
-    static FileOperationContext CreateForRead(StrType lpOperation, StrType lpPath)
+    static FileOperationContext CreateForRead(StrType lpOperation, StrType lpPath) noexcept
     {
         return FileOperationContext(
             lpOperation,
@@ -63,15 +59,10 @@ public:
             lpPath);
     }
 
-    static FileOperationContext CreateForProbe(StrType lpOperation, StrType lpPath)
+    static FileOperationContext CreateForProbe(StrType lpOperation, StrType lpPath) noexcept
     {
         return FileOperationContext(
             lpOperation,
-            // TODO: May be FILE_READ_ATTRIBUTES?
-            //       One thought is to make this parameterizable, so for API that is known to
-            //       use FILE_READ_ATTRIBUTES, like GetFileAttributes, we can get a precise desired access.
-            //       However, since the purpose of this context is just to identify probe operation,
-            //       using any desired access that indicates probe operation should be fine.
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             OPEN_EXISTING,
@@ -79,18 +70,10 @@ public:
             lpPath);
     }
 
-    void Correlate(const FileOperationContext& other)
-    {
-        CorrelationId = other.Id;
-    }
+    void Correlate(const FileOperationContext&) noexcept {}
 
     FileOperationContext(const FileOperationContext& other) = default;
     FileOperationContext& operator=(const FileOperationContext&) = default;
-
-private:
-    // CODESYNC: Public\Src\Engine\Processes\SandboxedProcessReports.cs
-    static const unsigned long NoId = 0UL;
-    static unsigned long GetNextId();
 };
 
 enum class FileExistence {
@@ -369,5 +352,12 @@ inline bool IsNullOrEmptyW(LPCWSTR lpFileName)
 inline bool IsNullOrInvalidHandle(HANDLE h)
 {
     return (h == NULL || h == INVALID_HANDLE_VALUE);
+}
+
+// Scrub short 8.3 file names from directory-entry results so builds do not
+// depend on volume-specific 8.3 name generation.
+inline void ScrubShortFileName(WIN32_FIND_DATAW* result)
+{
+    ZeroMemory(&(result->cAlternateFileName[0]), sizeof(result->cAlternateFileName));
 }
 

@@ -164,28 +164,6 @@ bool PathContainsWildcard(LPCWSTR path) {
     return false;
 }
 
-bool ParseUInt64Arg(
-    __inout PCWSTR& pos,
-    int radix,
-    __out ulong& value)
-{
-    PWSTR nextPos;
-    value = _wcstoui64(pos, &nextPos, radix);
-    if (nextPos == NULL) {
-        return false;
-    }
-
-    if (*nextPos == L',') {
-        ++nextPos;
-    }
-    else if (*nextPos != 0) {
-        return false;
-    }
-
-    pos = nextPos;
-    return true;
-}
-
 bool LocateFileAccessManifest(
     __out const void*& manifest,
     __out DWORD& manifestSize)
@@ -229,60 +207,6 @@ static inline uint32_t ParseUint32(const byte *payloadBytes, size_t &offset)
     uint32_t i = *(uint32_t*)(&payloadBytes[offset]);
     offset += sizeof(uint32_t);
     return i;
-}
-
-
-/// <summary>
-/// Gets the final full path by handle.
-/// </summary>
-/// <remarks>
-/// This function encapsulates calls to <code>GetFinalPathNameByHandleW</code> and allocates memory as needed.
-/// </remarks>
-static DWORD DetourGetFinalPathByHandle(_In_ HANDLE hFile, _Inout_ std::wstring& fullPath)
-{
-    // First, try with a fixed-sized buffer which should be good enough for all practical cases.
-    wchar_t wszBuffer[MAX_PATH];
-    DWORD nBufferLength = std::extent<decltype(wszBuffer)>::value;
-
-    DWORD result = GetFinalPathNameByHandleW(hFile, wszBuffer, nBufferLength, FILE_NAME_NORMALIZED);
-    if (result == 0)
-    {
-        DWORD ret = GetLastError();
-        return ret;
-    }
-
-    if (result < nBufferLength)
-    {
-        // The buffer was big enough. The return value indicates the length of the full path, NOT INCLUDING the terminating null character.
-        // https://msdn.microsoft.com/en-us/library/windows/desktop/aa364962(v=vs.85).aspx
-        fullPath.assign(wszBuffer, static_cast<size_t>(result));
-    }
-    else
-    {
-        // Second, if that buffer wasn't big enough, we try again with a dynamically allocated buffer with sufficient size.
-        // Note that in this case, the return value indicates the required buffer length, INCLUDING the terminating null character.
-        // https://msdn.microsoft.com/en-us/library/windows/desktop/aa364962(v=vs.85).aspx
-        unique_ptr<wchar_t[]> buffer(new wchar_t[result]);
-        assert(buffer.get());
-
-        DWORD next_result = GetFinalPathNameByHandleW(hFile, buffer.get(), result, FILE_NAME_NORMALIZED);
-        if (next_result == 0)
-        {
-            DWORD ret = GetLastError();
-            return ret;
-        }
-
-        if (next_result < result)
-        {
-            fullPath.assign(buffer.get(), next_result);
-        }
-        else
-        {
-            return ERROR_NOT_ENOUGH_MEMORY;
-        }
-    }
-
-    return ERROR_SUCCESS;
 }
 
 bool ParseFileAccessManifest(
@@ -438,13 +362,7 @@ bool ParseFileAccessManifest(
     fileReadContext.OpenedDirectory = false;
 
     AccessCheckResult readCheck = policyResult.CheckReadAccess(RequestedReadAccess::Read, fileReadContext);
-
-    ReportFileAccess(
-        fileOperationContext,
-        readCheck.GetFileAccessStatus(),
-        policyResult,
-        readCheck,
-        ERROR_SUCCESS); // No interesting error code to observe or return to anyone.
+    ReportIfNeeded(readCheck, fileOperationContext, policyResult, ERROR_SUCCESS);
 
     return true;
 }

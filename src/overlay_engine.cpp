@@ -15,11 +15,12 @@
 
 #include "DetouredScope.h"
 #include "HandleOverlay.h"
-#include "MetadataOverrides.h"
 #include "DetoursHelpers.h"
 #include "FileAccessHelpers.h"
 #include "PolicyResult.h"
 #include "globals.h"
+
+#include <algorithm>
 
 // ---------------------------------------------------------------------------
 // Model W write-overlay: write/read redirection to a process-private backing

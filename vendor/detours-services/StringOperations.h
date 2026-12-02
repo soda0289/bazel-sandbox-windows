@@ -26,8 +26,6 @@ typedef const PathChar* PCPathChar;
 // INLINE FUNCTION DEFINITIONS
 // ----------------------------------------------------------------------------
 
-extern _locale_t g_invariantLocale;
-
 // warning C26481: Don't use pointer arithmetic. Use span instead (bounds.1).
 // warning C6011: Dereferencing NULL pointer 'path'.
 #pragma warning( disable : 26481 6011 )
@@ -173,18 +171,6 @@ DWORD WINAPI HashPath(
     __in_ecount(nLength)        PCPathChar pPath,
     __in                        size_t nLength) noexcept;
 
-// NormalizeAndHashPath applies NormalizePathChar to all characters, storing the result in a buffer, and computes a hash code of the path in the same way as HashPath
-DWORD WINAPI NormalizeAndHashPath(
-    __in                            PCPathChar pPath,
-    __out_ecount(nBufferLength)     PBYTE pBuffer,
-    __in                            DWORD nBufferLength) noexcept;
-
-// Fast check if two buffers are equal (for use by managed code where memcmp isn't directly available)
-BOOL WINAPI AreBuffersEqual(
-    __in_ecount(nBufferLength)    PBYTE pBuffer1,
-    __in_ecount(nBufferLength)    PBYTE pBuffer2,
-    __in                          DWORD nBufferLength) noexcept;
-
 // Check if a path is equal to a normalized path, after applying NormalizePathChar to all characters of the un-normalized path
 BOOL WINAPI ArePathsEqual(
     __in_ecount(nLength)        PCPathChar pPath,
@@ -221,18 +207,6 @@ bool IsPathToNamedStream(PCPathChar const path, size_t pathLength) noexcept;
 // Gets root length of a path.
 size_t GetRootLength(PCPathChar path) noexcept;
 
-// Compares two strings in a case-insensitive manner
-bool AreEqualCaseInsensitively(const std::basic_string<PathChar>& s1, const std::basic_string<PathChar>& s2);
-
-// Finds value in string in a case-insensitive manner
-std::basic_string<PathChar>::const_iterator FindCaseInsensitively(const std::basic_string<PathChar>& string, const std::basic_string<PathChar>& value);
-
-// Converts an argument vector containing the command line into a single string.
-std::basic_string<PathChar> GetCommandLineFromArgv(const PathChar * const * argv);
-
-// Returns a collection of all path atoms of the given path
-int TryDecomposePath(const std::wstring& path, std::vector<std::wstring>& elements);
-
 // Combines two path fragments into a single path separated by a directory separator.
 std::wstring PathCombine(const std::wstring& fragment1, const std::wstring& fragment2) noexcept;
 
@@ -240,9 +214,4 @@ std::wstring PathCombine(const std::wstring& fragment1, const std::wstring& frag
 // When the path is a relative path, then the path is returned as is.
 // When the path is an absolute path, then the normalization uses PathCchCanonicalizeEx with PATHCCH_ALLOW_LONG_PATHS
 // to normalize the path.
-__declspec( dllexport )
 std::wstring NormalizePath(const std::wstring& path);
-
-// Removes NT or local device prefix from path.
-__declspec(dllexport)
-PCPathChar GetPathWithoutPrefix(PCPathChar path) noexcept;

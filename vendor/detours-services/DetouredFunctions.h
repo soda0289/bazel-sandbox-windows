@@ -138,11 +138,6 @@ HANDLE WINAPI Detoured_CreateFileA(
     __in_opt HANDLE hTemplateFile
     );
 
-// See CloseHandle on MSDN: https://msdn.microsoft.com/en-us/library/windows/desktop/ms724211%28v=vs.85%29.aspx
-BOOL WINAPI Detoured_CloseHandle(
-    __in    HANDLE handle
-    );
-
 // See GetVolumePathName on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa364996(v=vs.85).aspx
 BOOL WINAPI Detoured_GetVolumePathNameW(
     __in                          LPCWSTR lpszFileName,
@@ -443,38 +438,6 @@ BOOL WINAPI Detoured_SetFileInformationByHandle(
     __in  DWORD dwBufferSize
     );
 
-// TODO:add CreateFileMapping*
-
-// See OpenFileMapping on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa366791(v=vs.85).aspx
-HANDLE WINAPI Detoured_OpenFileMappingW(
-    __in  DWORD dwDesiredAccess,
-    __in  BOOL bInheritHandle,
-    __in  LPCWSTR lpName
-    );
-
-// See OpenFileMapping on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa366791(v=vs.85).aspx
-HANDLE WINAPI Detoured_OpenFileMappingA(
-    __in  DWORD dwDesiredAccess,
-    __in  BOOL bInheritHandle,
-    __in  LPCSTR lpName
-    );
-
-// See GetTempFileName on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa364991(v=vs.85).aspx
-UINT WINAPI Detoured_GetTempFileNameW(
-    __in   LPCWSTR lpPathName,
-    __in   LPCWSTR lpPrefixString,
-    __in   UINT uUnique,
-    __out  LPTSTR lpTempFileName
-    );
-
-// See GetTempFileName on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa364991(v=vs.85).aspx
-UINT WINAPI Detoured_GetTempFileNameA(
-    __in   LPCSTR lpPathName,
-    __in   LPCSTR lpPrefixString,
-    __in   UINT uUnique,
-    __out  LPSTR lpTempFileName
-    );
-
 // See CreateDirectory on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa363855(v=vs.85).aspx
 BOOL WINAPI Detoured_CreateDirectoryW(
     __in      LPCWSTR lpPathName,
@@ -510,52 +473,6 @@ BOOL WINAPI Detoured_RemoveDirectoryW(
 // See RemoveDirectory on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa365488(v=vs.85).aspx
 BOOL WINAPI Detoured_RemoveDirectoryA(
     __in  LPCSTR lpPathName
-    );
-
-// See DecryptFile on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa363903(v=vs.85).aspx
-BOOL WINAPI Detoured_DecryptFileW(
-    __in        LPCWSTR lpFileName,
-    __reserved  DWORD dwReserved
-    );
-
-// See DecryptFile on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa363903(v=vs.85).aspx
-BOOL WINAPI Detoured_DecryptFileA(
-    __in        LPCSTR lpFileName,
-    __reserved  DWORD dwReserved
-    );
-
-// See EncryptFile on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa364021(v=vs.85).aspx
-BOOL WINAPI Detoured_EncryptFileW(
-    __in  LPCWSTR lpFileName
-    );
-
-// See EncryptFile on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa364021(v=vs.85).aspx
-BOOL WINAPI Detoured_EncryptFileA(
-    __in  LPCSTR lpFileName
-    );
-
-// See OpenEncryptedFileRaw on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa365429(v=vs.85).aspx
-DWORD WINAPI Detoured_OpenEncryptedFileRawW(
-    __in   LPCWSTR lpFileName,
-    __in   ULONG ulFlags,
-    __out  PVOID *pvContext
-    );
-
-// See OpenEncryptedFileRaw on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa365429(v=vs.85).aspx
-DWORD WINAPI Detoured_OpenEncryptedFileRawA(
-    __in   LPCSTR lpFileName,
-    __in   ULONG ulFlags,
-    __out  PVOID *pvContext
-    );
-
-// See OpenFileById on MSDN: http://msdn.microsoft.com/en-us/library/windows/desktop/aa365432(v=vs.85).aspx
-HANDLE WINAPI Detoured_OpenFileById(
-    __in      HANDLE hFile,
-    __in      LPFILE_ID_DESCRIPTOR lpFileID,
-    __in      DWORD dwDesiredAccess,
-    __in      DWORD dwShareMode,
-    __in_opt  LPSECURITY_ATTRIBUTES lpSecurityAttributes,
-    __in      DWORD dwFlags
     );
 
 // See GetFinalPathNameByHandle on MSDN: https://msdn.microsoft.com/en-us/library/windows/desktop/aa364962(v=vs.85).aspx
@@ -604,21 +521,6 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
     __in ULONG QueryFlags,
     __in_opt PUNICODE_STRING FileName
     );
-
-// See ZwQueryDirectoryFile on MSDN: https://msdn.microsoft.com/en-us/library/windows/hardware/ff556633(v=vs.85).aspx
-NTSTATUS NTAPI Detoured_ZwQueryDirectoryFile(
-    __in HANDLE FileHandle,
-    __in_opt HANDLE Event,
-    __in_opt PIO_APC_ROUTINE ApcRoutine,
-    __in_opt PVOID ApcContext,
-    __out PIO_STATUS_BLOCK IoStatusBlock,
-    __out_bcount(Length) PVOID FileInformation,
-    __in ULONG Length,
-    __in FILE_INFORMATION_CLASS FileInformationClass,
-    __in BOOLEAN ReturnSingleEntry,
-    __in_opt PUNICODE_STRING FileName,
-    __in BOOLEAN RestartScan
-);
 
 // See ZwSetInformationFile on MSDN. Search for it on the Web.
 // https://msdn.microsoft.com/en-us/library/windows/hardware/ff567096(v=vs.85).aspx

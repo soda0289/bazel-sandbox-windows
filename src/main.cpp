@@ -9,12 +9,14 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cwctype>
 #include <fstream>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "manifest_builder.h"
@@ -837,6 +839,154 @@ static bool PeMachine(const std::wstring& path, USHORT* out) {
     return ok;
 }
 
+std::wstring g_tempDenialReportPath;
+
+void CleanupTempDenialReport() noexcept {
+    if (!g_tempDenialReportPath.empty()) {
+        DeleteFileW(g_tempDenialReportPath.c_str());
+        g_tempDenialReportPath.clear();
+    }
+}
+
+std::wstring CreateTempDenialReportFile(const std::wstring& debugPath,
+                                        const std::wstring& workingDir) {
+    std::wstring base;
+    if (!debugPath.empty()) {
+        const std::wstring dbgDir = ParentDir(debugPath);
+        if (!dbgDir.empty() && !IsSameOrUnder(dbgDir, workingDir) &&
+            GetFileAttributesW(dbgDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            base = dbgDir;
+        }
+    }
+    if (base.empty()) {
+        const DWORD needed = GetTempPathW(0, nullptr);
+        if (needed > 0) {
+            std::vector<wchar_t> tmp(needed + 1);
+            const DWORD n = GetTempPathW(static_cast<DWORD>(tmp.size()), tmp.data());
+            if (n > 0 && n < tmp.size()) {
+                base = ToAbsolute(std::wstring(tmp.data(), n));
+            }
+        }
+    }
+    if (base.empty()) return std::wstring();
+    if (base.back() != L'\\') base.push_back(L'\\');
+
+    const DWORD pid = GetCurrentProcessId();
+    const ULONGLONG tick = GetTickCount64();
+    for (uint32_t attempt = 0; attempt < 256; ++attempt) {
+        std::wstring candidate = base + L"bzlsbx-denials-" + std::to_wstring(pid) +
+                                 L"-" + std::to_wstring(tick);
+        if (attempt > 0) candidate += L"-" + std::to_wstring(attempt);
+        candidate += L".tmp";
+        HANDLE h = CreateFileW(candidate.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                               nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return candidate;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
+    return std::wstring();
+}
+
+// Reads the UTF-16LE report file written by DetoursServices.dll and appends a
+// human-readable, deduplicated summary of `DENY ...` entries to `dbgFp` (-D /
+// --sandbox_debug). Caps read size and unique entries so noisy actions stay
+// concise while preserving first-seen order.
+void AppendDenialSummary(FILE* dbgFp, const std::wstring& reportPath) {
+    if (dbgFp == nullptr || reportPath.empty()) return;
+
+    HANDLE h = CreateFileW(reportPath.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        fputws(L"denied accesses: unavailable\n", dbgFp);
+        return;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart <= 0) {
+        CloseHandle(h);
+        fputws(L"denied accesses: none\n", dbgFp);
+        return;
+    }
+
+    constexpr LONGLONG kMaxBytes = 16LL * 1024 * 1024;
+    const DWORD toRead = static_cast<DWORD>(
+        (fileSize.QuadPart > kMaxBytes ? kMaxBytes : fileSize.QuadPart) & ~1LL);
+    std::vector<wchar_t> buf(toRead / sizeof(wchar_t));
+    DWORD bytesRead = 0;
+    const BOOL readOk =
+        toRead > 0 ? ReadFile(h, buf.data(), toRead, &bytesRead, nullptr) : TRUE;
+    CloseHandle(h);
+    if (!readOk || bytesRead < sizeof(wchar_t)) {
+        fputws(L"denied accesses: none\n", dbgFp);
+        return;
+    }
+
+    const size_t cch = bytesRead / sizeof(wchar_t);
+    constexpr size_t kMaxUnique = 200;
+    struct DenialEntry {
+        std::wstring text;
+        size_t count = 0;
+    };
+    std::vector<DenialEntry> entries;
+    std::unordered_map<std::wstring, size_t> indexByText;
+    size_t totalDenials = 0;
+    size_t omittedUnique = 0;
+
+    size_t lineStart = 0;
+    for (size_t i = 0; i <= cch; ++i) {
+        if (i < cch && buf[i] != L'\n') continue;
+        size_t lineEnd = i;
+        if (lineEnd > lineStart && buf[lineEnd - 1] == L'\r') --lineEnd;
+        if (lineEnd > lineStart) {
+            std::wstring_view line(buf.data() + lineStart, lineEnd - lineStart);
+            // Expected format: `[pid=<N>] DENY <KIND> <Op> <Target> (err=<E>)`
+            constexpr std::wstring_view kDenyMarker = L"] DENY ";
+            const size_t pos = line.find(kDenyMarker);
+            if (pos != std::wstring_view::npos && line.substr(0, 5) == L"[pid=") {
+                std::wstring body(line.substr(pos + 2));  // `DENY ...`
+                ++totalDenials;
+                auto it = indexByText.find(body);
+                if (it != indexByText.end()) {
+                    ++entries[it->second].count;
+                } else if (entries.size() < kMaxUnique) {
+                    indexByText.emplace(body, entries.size());
+                    entries.push_back(DenialEntry{std::move(body), 1});
+                } else {
+                    indexByText.emplace(std::move(body), SIZE_MAX);
+                    ++omittedUnique;
+                }
+            }
+        }
+        lineStart = i + 1;
+    }
+
+    if (totalDenials == 0) {
+        fputws(L"denied accesses: none\n", dbgFp);
+        return;
+    }
+
+    const size_t totalUnique = entries.size() + omittedUnique;
+    fwprintf(dbgFp, L"denied accesses (%zu unique, %zu total):\n",
+             totalUnique, totalDenials);
+    for (const auto& e : entries) {
+        if (e.count > 1) {
+            fwprintf(dbgFp, L"  %s (x%zu)\n", e.text.c_str(), e.count);
+        } else {
+            fwprintf(dbgFp, L"  %s\n", e.text.c_str());
+        }
+    }
+    if (omittedUnique > 0) {
+        fwprintf(dbgFp,
+                 L"  ... (%zu more unique denied accesses omitted; pass --trace <file> for full log)\n",
+                 omittedUnique);
+    }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -956,17 +1106,25 @@ int wmain(int argc, wchar_t** argv) {
         extraFlags |= ExtraFlag_NetworkBlockAll;
     }
 
-    // --trace <file>: turn on the DLL's report channel (otherwise fully inert).
-    // We report both expected and unexpected accesses so the trace is a complete
-    // record. The DLL opens the report path itself (OPEN_ALWAYS, append) and
-    // propagates it to every child, so no pipe or reader thread is needed. We
-    // truncate the file up front so each run starts fresh (the DLL only appends).
+    // --trace <file> and/or -D <file>: wire the DLL's report channel.
+    // --trace records both allowed and denied accesses directly to `o.tracePath`;
+    // -D alone uses a temporary report file with `Flag_ReportUnexpectedFileAccesses`
+    // only so we can append a concise human-readable denial summary to `dbgFp`
+    // (`--sandbox_debug`) without recording allowed operations.
+    std::wstring reportPath = o.tracePath;
     if (!o.tracePath.empty()) {
         flags |= Flag_ReportFileAccesses | Flag_ReportUnexpectedFileAccesses;
         HANDLE ht = CreateFileW(o.tracePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (ht == INVALID_HANDLE_VALUE) Die(L"cannot open trace file: " + o.tracePath);
         CloseHandle(ht);
+    } else if (!o.debugPath.empty()) {
+        std::atexit(CleanupTempDenialReport);
+        g_tempDenialReportPath = CreateTempDenialReportFile(o.debugPath, o.workingDir);
+        if (!g_tempDenialReportPath.empty()) {
+            flags |= Flag_ReportUnexpectedFileAccesses;
+            reportPath = g_tempDenialReportPath;
+        }
     }
 
     // Pass an empty x86 DLL slot: we only build an x64 hook DLL, so if an x64
@@ -974,7 +1132,7 @@ int wmain(int argc, wchar_t** argv) {
     // detects the empty x86 slot and fails CreateProcess cleanly with
     // ERROR_BAD_EXE_FORMAT instead of injecting a 64-bit DLL into a 32-bit image.
     ManifestBuilder mb(flags, /*extraFlags*/ extraFlags, /*dllX86Ansi*/ "", dllAnsi);
-    mb.SetReportPath(o.tracePath);
+    mb.SetReportPath(reportPath);
 
     // Whole file system read-only. AllowReadIfNonExistent lets probes of files that do not exist
     // return the real "not found" status instead of a synthesized access-denied error: with plain
@@ -1403,6 +1561,10 @@ int wmain(int argc, wchar_t** argv) {
             hJobIocp = nullptr;
         }
     }
+    if (dbgFp != nullptr && !reportPath.empty()) {
+        AppendDenialSummary(dbgFp, reportPath);
+    }
+    CleanupTempDenialReport();
     dline(L"child exit code: " + std::to_wstring(exitCode));
 
     // Collect resource-usage statistics from the job before we close it.

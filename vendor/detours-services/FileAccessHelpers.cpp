@@ -71,9 +71,3 @@ void FileReadContext::InferExistenceFromNtStatus(NTSTATUS status)
 {
     InferExistenceFromError(RtlNtStatusToDosError(status));
 }
-
-unsigned long FileOperationContext::GetNextId()
-{
-    static std::atomic_ulong uid { NoId };
-    return ++uid;
-}

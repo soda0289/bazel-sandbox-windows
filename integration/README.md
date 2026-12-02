@@ -21,12 +21,12 @@ sandbox directory (`<output_base>/sandbox/windows-sandbox/<id>`):
 
 | File | Change |
 |------|--------|
-| `.../sandbox/WindowsSandboxUtil.java` | Adds `NetworkPolicy` (`-N` loopback-only / `-n` block-all), `Set<Path>` readable paths, `-D <file>` debug output path, and `-S <file>` execution statistics path. |
-| `.../sandbox/WindowsSandboxedSpawnRunner.java` | Allocates per-spawn scratch under `<sandboxBase>/windows-sandbox/<id>` (fixing the old `execRoot/windows-sandbox.*` leak); passes `-W <execRoot>`; materializes `RunfilesTree` inputs; grants both each declared input's in-place execroot path and its resolved target (covering runfiles forests + external repos) as well as unresolved symlinks and `<bin>.runfiles_manifest` / `<bin>.runfiles/MANIFEST`; wires network isolation (`-N`/`-n`), `-D`, and `-S`; spills sandbox flags before `--` to `@sandbox_args.txt` past `CreateProcessW`'s 32K command-line limit while keeping child arguments inline. |
-| `.../sandbox/WindowsSandboxedSpawn.java` | Plumbs `sandboxDebugPath` and `statisticsPath`, and deletes the per-spawn `sandboxPath` via `TreeDeleter` in `delete()`. |
+| `.../sandbox/WindowsSandboxUtil.java` | Adds `NetworkPolicy` (`-N` loopback-only / `-n` block-all), `Set<Path>` readable paths, `-D <file>` debug output path, `-S <file>` execution statistics path, backslash path normalization, and response-file spilling past `CreateProcessW`'s 32K command-line limit. |
+| `.../sandbox/WindowsSandboxedSpawnRunner.java` | Allocates per-spawn scratch under `<sandboxBase>/windows-sandbox/<id>` (fixing the old `execRoot/windows-sandbox.*` leak) and isolates `TMP`/`TEMP`/`TMPDIR` to a writable subdirectory inside it; passes `-W <execRoot>`; materializes `RunfilesTree` inputs; grants declared inputs' execroot paths, resolved targets, unresolved symlinks, and `<bin>.runfiles_manifest` / `<bin>.runfiles/MANIFEST`; wires network isolation (`-N`/`-n`), `-D` (`--sandbox_debug`), and `-S`; declines path-mapped spawns; and marks outputs in-place for dynamic-execution locking. |
+| `.../sandbox/WindowsSandboxedSpawn.java` | Plumbs `sandboxDebugPath`, `statisticsPath`, and `writesOutputsInPlace()`, and deletes the per-spawn `sandboxPath` via `TreeDeleter` in `delete()` (retained under `--sandbox_debug`). |
+| `.../sandbox/SandboxedSpawn.java` & `AbstractSandboxSpawnRunner.java` | Locks outputs up front when `context.speculating() && spawn.writesOutputsInPlace()` so in-place `windows-sandbox` cannot race with a parallel local branch under `--internal_spawn_scheduler`. |
 | `.../sandbox/SandboxModule.java` | Passes `sandboxBase` and `treeDeleter` to `WindowsSandboxedSpawnRunner`. |
-| `.../exec/local/WindowsLocalEnvProvider.java` | Also sets `TMPDIR` alongside `TMP`/`TEMP` (MSYS2/Cygwin `mktemp` honors `TMPDIR`, else falls back to a shared `/tmp` outside the sandbox writable set). |
-| `.../sandbox/BUILD` & unit tests | Adds `:sandbox_options` / `artifacts` / `runfiles_tree` / `runfiles_tree_updater` / `tree_deleter` deps and unit tests (`WindowsSandboxUtilTest`, `WindowsSandboxedSpawnTest`, `WindowsLocalEnvProviderTest`). |
+| `.../sandbox/BUILD` & unit tests | Adds sandbox dependencies and unit tests (`WindowsSandboxUtilTest`, `WindowsSandboxedSpawnTest`, `AbstractSandboxSpawnRunnerTest`). |
 
 There are **no filename special-cases** and **no Detours-specific flags** in
 Bazel — grants are driven purely by the action's declared inputs/outputs.

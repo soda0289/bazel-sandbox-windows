@@ -3,7 +3,7 @@ load("//:defs.bzl", "WIN10_DEFINES")
 
 package(default_visibility = ["//visibility:public"])
 
-# The 20 vendored BuildXL DetoursServices translation units.
+# The 17 vendored BuildXL DetoursServices translation units.
 _DETOURS_SERVICES_SRCS = [
     "detours-services/Assertions.cpp",
     "detours-services/CanonicalizedPath.cpp",
@@ -18,12 +18,9 @@ _DETOURS_SERVICES_SRCS = [
     "detours-services/StringOperations.cpp",
     "detours-services/SendReport.cpp",
     "detours-services/stdafx.cpp",
-    "detours-services/MetadataOverrides.cpp",
     "detours-services/HandleOverlay.cpp",
     "detours-services/PolicySearch.cpp",
     "detours-services/DetouredProcessInjector.cpp",
-    "detours-services/PathTree.cpp",
-    "detours-services/TreeNode.cpp",
 ]
 
 # Project-owned (NOT vendored) write-overlay engine, compiled into this library
@@ -53,7 +50,6 @@ cc_library(
     name = "detours_services",
     srcs = _DETOURS_SERVICES_SRCS + _PROJECT_OVERLAY_SRCS + glob([
         "detours-services/*.h",
-        "sandbox-common/*.h",
     ]),
     copts = [
         "/W0",
@@ -73,18 +69,11 @@ cc_library(
     # //:network_detours and //:detours_compat deps below.
     includes = [
         "detours-services",
-        "sandbox-common",
     ],
     linkopts = [
         "advapi32.lib",
-        "ole32.lib",
-        "oleaut32.lib",
         "pathcch.lib",
-        "shlwapi.lib",
-        "user32.lib",
-        "shell32.lib",
         "ntdll.lib",
-        "rpcrt4.lib",
         "ws2_32.lib",
     ],
     local_defines = [

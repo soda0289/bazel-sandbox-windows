@@ -58,12 +58,12 @@ headers remain absent.
 | Role | TUs |
 | --- | --- |
 | **Bootstrap** (rewritable seam) | `DetoursServices.cpp` |
-| **Hooks** (the 75 `Detoured_*` functions) | `DetouredFunctions.cpp` |
+| **Hooks** (the 67 `Detoured_*` file/process functions) | `DetouredFunctions.cpp` |
 | **Policy + report facade** (the "brain") | `DetoursHelpers.cpp`, `PolicyResult.cpp`, `PolicyResult_common.cpp`, `PolicySearch.cpp`, `FileAccessHelpers.cpp` |
-| **Path handling** | `CanonicalizedPath.cpp`, `StringOperations.cpp`, `PathTree.cpp`, `TreeNode.cpp` |
-| **Manifest parse + wire types** | `DetoursHelpers.cpp` (parse), `DataTypes.h`, `DetouredFunctionTypes.h`, `globals.h`, `sandbox-common/FileAccessManifest*` |
-| **Reporting** (inert for us, see §5) | `SendReport.cpp`, `DebuggingHelpers.cpp` |
-| **Support** | `DetouredScope.cpp`, `HandleOverlay.cpp`, `MetadataOverrides.cpp`, `FilesCheckedForAccess.cpp`, header-only `ResolvedPathCache.h`, `UnicodeConverter.h`, `UniqueHandle.h`, `UtilityHelpers.h`, `buildXL_mem.h`, `Assertions.cpp` |
+| **Path handling** | `CanonicalizedPath.cpp`, `StringOperations.cpp` |
+| **Manifest parse + wire types** | `DetoursHelpers.cpp` (parse), `DataTypes.h`, `DetouredFunctionTypes.h`, `globals.h` |
+| **Reporting** (`--trace` & `-D` human-readable log) | `SendReport.cpp`, `DebuggingHelpers.cpp` |
+| **Support** | `DetouredScope.cpp`, `HandleOverlay.cpp`, header-only `ResolvedPathCache.h`, `UnicodeConverter.h`, `buildXL_mem.h`, `Assertions.cpp` |
 | **Child process handling** | `DetouredProcessInjector.cpp` |
 
 ## 4. The `DetoursServices` ↔ `DetouredFunctions` contract

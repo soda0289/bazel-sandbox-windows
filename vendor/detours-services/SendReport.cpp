@@ -3,94 +3,122 @@
 
 #include "stdafx.h"
 
-#include <algorithm>
 #include <memory>
+#include <string>
 
 #include "DataTypes.h"
 #include "DebuggingHelpers.h"
+#include "DetouredScope.h"
 #include "DetoursHelpers.h"
 #include "FileAccessHelpers.h"
 #include "SendReport.h"
 #include "PolicyResult.h"
 #include "buildXL_mem.h"
-#include "ReportType.h"
+#include "globals.h"
 
-using std::unique_ptr;
+namespace {
 
-// ----------------------------------------------------------------------------
-// HELPER FUNCTION DEFINITIONS
-// ----------------------------------------------------------------------------
-
-void SendReportString(_In_z_ wchar_t const* dataString)
+void WriteReportLine(_In_z_ const wchar_t* line, size_t cch)
 {
-    if (g_reportFileHandle == NULL || g_reportFileHandle == INVALID_HANDLE_VALUE) {
+    if (g_reportFileHandle == NULL || g_reportFileHandle == INVALID_HANDLE_VALUE || cch == 0) {
         return;
     }
 
-    OVERLAPPED overlapped;
-    ZeroMemory(&overlapped, sizeof(OVERLAPPED));
-    // This offset specifies "append".
+    OVERLAPPED overlapped{};
     overlapped.Offset = 0xFFFFFFFF;
     overlapped.OffsetHigh = 0xFFFFFFFF;
 
-    size_t length = wcslen(dataString);
-    size_t reportLineLength = sizeof(wchar_t) * length;
-
-    DWORD bytesWritten;
-    DWORD lastError = GetLastError();
-    if (!WriteFile(g_reportFileHandle, dataString, (DWORD)reportLineLength, &bytesWritten, &overlapped))
+    DWORD bytesWritten = 0;
+    const DWORD lastError = GetLastError();
+    if (!WriteFile(g_reportFileHandle, line, static_cast<DWORD>(cch * sizeof(wchar_t)),
+                   &bytesWritten, &overlapped))
     {
-        DWORD error = GetLastError();
-        std::wstring errorMsg = DebugStringFormat(L"SendReportString: Failed to write file access report line '%s' (error code: 0x%08X)", dataString, (int)error);
-        Dbg(errorMsg.c_str());
-        HandleDetoursInjectionAndCommunicationErrors(DETOURS_PIPE_WRITE_ERROR_4, errorMsg.c_str(), DETOURS_WINDOWS_LOG_MESSAGE_4);
+        const DWORD error = GetLastError();
+        std::wstring errorMsg = DebugStringFormat(
+            L"WriteReportLine: Failed to write report line (error code: 0x%08X)",
+            static_cast<int>(error));
+        HandleDetoursInjectionAndCommunicationErrors(
+            DETOURS_PIPE_WRITE_ERROR_4, errorMsg.c_str(), DETOURS_WINDOWS_LOG_MESSAGE_4);
     }
-
     SetLastError(lastError);
 }
 
-/**
- ** Escapes new line characters from filenames by replacing the \ with \\
- ** Returns true if the filename needed to be escaped, with the escaped name set in escapedFileName.
- **
- ** CODESYNC: Public/Src/Engine/Processes/SandboxedProcessReports.cs
- */
-bool EscapeFileName(PCWSTR fileName, size_t fileNameLength, std::wstring &escapedFileName)
+void AppendEscapedSingleLine(const wchar_t* text, std::wstring& out)
 {
-    size_t escapeCharIndex = wcscspn(fileName, L"\r\n"); // Returns the length of fileName if \r or \n not found.
-    if (escapeCharIndex < fileNameLength)
-    {
-        size_t startIndex = 0;
-
-        while (startIndex < fileNameLength)
-        {
-            // Append the part of the string from the starting index up to the character to be escaped.
-            escapedFileName.append(fileName, startIndex, escapeCharIndex);
-
-            // Escape \r or \n
-            switch (fileName[startIndex + escapeCharIndex])
-            {
-                case L'\r':
-                    escapedFileName.append(L"/\\r");
-                    break;
-                case L'\n':
-                    escapedFileName.append(L"/\\n");
-                    break;
-            }
-
-            startIndex += escapeCharIndex + 1;
-            escapeCharIndex = startIndex < fileNameLength ? wcscspn(&fileName[startIndex], L"\r\n") : 0;
-        }
-
-        return true;
+    if (text == nullptr) {
+        return;
     }
-
-    return false;
+    for (const wchar_t* p = text; *p != L'\0'; ++p) {
+        if (*p == L'\r') {
+            out.append(L"\\r");
+        } else if (*p == L'\n') {
+            out.append(L"\\n");
+        } else {
+            out.push_back(*p);
+        }
+    }
 }
 
-// ----------------------------------------------------------------------------
-// FUNCTION DEFINITIONS
-// ----------------------------------------------------------------------------
+const wchar_t* DescribeRequestedAccess(RequestedAccess access) noexcept
+{
+    if ((access & RequestedAccess::Write) != RequestedAccess::None) {
+        return L"WRITE";
+    }
+    if ((access & RequestedAccess::Read) != RequestedAccess::None) {
+        return L"READ";
+    }
+    if ((access & RequestedAccess::Enumerate) != RequestedAccess::None) {
+        return L"ENUM";
+    }
+    if ((access & (RequestedAccess::Probe | RequestedAccess::EnumerationProbe |
+                   RequestedAccess::Lookup)) != RequestedAccess::None) {
+        return L"PROBE";
+    }
+    return L"ACCESS";
+}
+
+// True if `path` (normalized without `\??\` / `\\?\` prefix) is confirmed absent
+// on the real filesystem (so a denied read/probe in `-D` denial-only mode is just
+// an ordinary search-path miss rather than a hidden undeclared workspace file).
+// Any attribute result or permission/sharing error counts as existent so real
+// undeclared files are always surfaced.
+bool IsAbsentOnRealDisk(const wchar_t* path) noexcept
+{
+    if (path == nullptr || path[0] == L'\0') {
+        return true;
+    }
+    std::wstring extPath;
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0 || wcsncmp(path, L"\\\\.\\", 4) == 0) {
+        extPath.assign(path);
+    } else if (wcsncmp(path, L"\\??\\", 4) == 0) {
+        extPath = L"\\\\?\\" + std::wstring(path + 4);
+    } else if (_wcsnicmp(path, L"UNC\\", 4) == 0) {
+        extPath = L"\\\\?\\" + std::wstring(path);
+    } else if (wcsncmp(path, L"\\\\", 2) == 0) {
+        extPath = L"\\\\?\\UNC\\" + std::wstring(path + 2);
+    } else {
+        extPath = L"\\\\?\\" + std::wstring(path);
+    }
+
+    DetouredScope scope;
+    const DWORD savedErr = GetLastError();
+    const DWORD attrs = (Real_GetFileAttributesW != nullptr)
+                            ? Real_GetFileAttributesW(extPath.c_str())
+                            : GetFileAttributesW(extPath.c_str());
+    const DWORD attrErr = GetLastError();
+    SetLastError(savedErr);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    return attrErr == ERROR_FILE_NOT_FOUND ||
+           attrErr == ERROR_PATH_NOT_FOUND ||
+           attrErr == ERROR_INVALID_NAME ||
+           attrErr == ERROR_BAD_PATHNAME ||
+           attrErr == ERROR_DIRECTORY;
+}
+
+} // namespace
+
 void ReportFileAccess(
     FileOperationContext const& fileOperationContext,
     FileAccessStatus status,
@@ -108,100 +136,115 @@ void ReportFileAccess(
     PolicyResult const& policyResult,
     AccessCheckResult const& accessCheckResult,
     DWORD error,
-    DWORD rawError,
+    DWORD /*rawError*/,
     wchar_t const* filter)
 {
     if (g_reportFileHandle == NULL || g_reportFileHandle == INVALID_HANDLE_VALUE) {
         return;
     }
 
-    PCWSTR fileName, filterStr;
-    std::wstring escapedFileName;
-
-    if (policyResult.IsIndeterminate()) {
-        fileName = fileOperationContext.NoncanonicalPath;
-    }
-    else {
-        fileName = policyResult.GetCanonicalizedPath().GetPathString();
-    }
-
+    const wchar_t* fileName = policyResult.IsIndeterminate()
+                                  ? fileOperationContext.NoncanonicalPath
+                                  : policyResult.GetTranslatedPathWithoutTypePrefix();
     if (fileName == nullptr) {
         fileName = L"";
     }
+    std::wstring uncDisplay;
+    if (_wcsnicmp(fileName, L"UNC\\", 4) == 0) {
+        uncDisplay = L"\\\\" + std::wstring(fileName + 4);
+        fileName = uncDisplay.c_str();
+    }
 
-    size_t fileNameLength = wcslen(fileName); // in characters
-
-    if (EscapeFileName(fileName, fileNameLength, escapedFileName))
+    const bool isDenied = (status != FileAccessStatus::FileAccessStatus_Allowed);
+    // In `-D` denial-only mode (`Flag_ReportUnexpectedFileAccesses` set without
+    // `Flag_ReportFileAccesses`), tools routinely probe dozens of non-existent
+    // search-path candidates inside `-W`. Suppress read/probe denials for paths
+    // that do not exist on disk unless the path was explicitly blocked via `-b`,
+    // so `--sandbox_debug` highlights real undeclared inputs, `-b` blocks, and
+    // denied writes without search-path noise.
+    if (isDenied &&
+        !CheckReportAllFileAccesses(g_fileAccessManifestFlags) &&
+        accessCheckResult.IsReadOnlyAccess() &&
+        !policyResult.IsExplicitlyBlocked() &&
+        IsAbsentOnRealDisk(fileName))
     {
-        fileName = escapedFileName.c_str();
-        fileNameLength = wcslen(fileName);
+        return;
     }
 
-    if (filter == nullptr || accessCheckResult.Access != RequestedAccess::Enumerate) {
-        filterStr = L"";
+    const wchar_t* verdict = isDenied ? L"DENY" : L"ALLOW";
+    const wchar_t* kind = DescribeRequestedAccess(accessCheckResult.Access);
+    const wchar_t* op = (fileOperationContext.Operation != nullptr &&
+                         fileOperationContext.Operation[0] != L'\0')
+                            ? fileOperationContext.Operation
+                            : L"FileOp";
+
+    wchar_t header[128];
+    const int headerLen = swprintf_s(header, L"[pid=%lu] %s %s %s ",
+                                     static_cast<unsigned long>(g_currentProcessId),
+                                     verdict, kind, op);
+    if (headerLen <= 0) {
+        return;
     }
-    else {
-        filterStr = filter;
-    }
 
-    size_t filterLength = wcslen(filterStr); // in characters
-    size_t operationLen = wcslen(fileOperationContext.Operation); // in characters
-    size_t reportBufferSize = fileNameLength + filterLength + operationLen + 124; // in characters
+    std::wstring line;
+    line.reserve(static_cast<size_t>(headerLen) + wcslen(fileName) + 32);
+    line.append(header, static_cast<size_t>(headerLen));
+    AppendEscapedSingleLine(fileName, line);
 
-    // Adding 124 should be enough for now since the max values for the members of the message are:
-    // buildxl::common::ReportType::kFileAccess - 1 char
-    // g_currentProcessId - 8 chars
-    // FileOperationContext.Id - 8 chars
-    // FileOperationContext.CorrelationId - 8 chars
-    // accessCheckResult.RequestedAccess - 1 char
-    // status - 1 char
-    // (int)(accessCheckResult.ReportLevel == ReportLevel::ReportExplicit) - 1 char(0 or 1)
-    // Error - 8 chars
-    // RawError - 8 chars
-    // fileOperationContext.DesiredAccess - 8 chars
-    // fileOperationContext.ShareMode - 8 chars
-    // fileOperationContext.CreationDisposition - 8 chars,
-    // fileOperationContext.FlagsAndAttributes - 8 chars
-    // 0 (PathId, always 0) - 8 chars
-    // filename separately added
-    // filterStr separately added
-    // fileOrDirectoryAttribute - 8 chars
-    // 15 chars for | chars
-    // 5 chars for ',', ':', '\r', '\n', '\0' chars
-    // Total : 128 characters.
-
-    unique_ptr<wchar_t[]> report(new wchar_t[reportBufferSize]);
-    assert(report.get());
-
-    // The process command-line-args reporting path (ReportProcessArgs) was removed
-    // as dead: this launcher never sets that flag.
-    int constructReportResult = swprintf_s(report.get(), reportBufferSize, L"%d,%s:%lx|%lx|%lx|%x|%x|%x|%lx|%lx|%lx|%lx|%lx|%lx|%lx|%lx|%s|%s\r\n",
-        buildxl::common::ReportType::kFileAccess,
-        fileOperationContext.Operation,
-        g_currentProcessId,
-        fileOperationContext.Id,
-        fileOperationContext.CorrelationId,
-        accessCheckResult.Access,
-        status,
-        (int)(accessCheckResult.Level == ReportLevel::ReportExplicit),
-        error,
-        rawError,
-        fileOperationContext.DesiredAccess,
-        fileOperationContext.ShareMode,
-        fileOperationContext.CreationDisposition,
-        fileOperationContext.FlagsAndAttributes,
-        fileOperationContext.OpenedFileOrDirectoryAttributes,
-        0,  // PathId (always 0; retained for report-line column stability)
-        fileName,
-        filterStr);
-
-    if (constructReportResult <= 0)
+    if (filter != nullptr && filter[0] != L'\0' &&
+        accessCheckResult.Access == RequestedAccess::Enumerate)
     {
-        Dbg(L"ReportFileAccess:swprintf_s: %d <= 0", constructReportResult);
-        assert(!L"ReportFileAccess:swprintf_s: %d <= 0");
+        line.append(L" (filter=");
+        AppendEscapedSingleLine(filter, line);
+        line.push_back(L')');
     }
-    else
-    {
-        SendReportString(report.get());
+
+    if (isDenied) {
+        wchar_t errSuffix[32];
+        const int errLen = swprintf_s(errSuffix, L" (err=%lu)", static_cast<unsigned long>(error));
+        if (errLen > 0) {
+            line.append(errSuffix, static_cast<size_t>(errLen));
+        }
     }
+
+    line.append(L"\r\n");
+    WriteReportLine(line.c_str(), line.size());
+}
+
+void ReportNetworkDenial(
+    const wchar_t* operation,
+    const wchar_t* target,
+    unsigned long error)
+{
+    if (g_reportFileHandle == NULL || g_reportFileHandle == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    if (!CheckReportAllFileUnexpectedAccesses(g_fileAccessManifestFlags)) {
+        return;
+    }
+
+    const wchar_t* op = (operation != nullptr && operation[0] != L'\0') ? operation : L"socket";
+    const wchar_t* tgt = (target != nullptr && target[0] != L'\0') ? target : L"<unspecified>";
+
+    wchar_t header[128];
+    const int headerLen = swprintf_s(header, L"[pid=%lu] DENY NET %s ",
+                                     static_cast<unsigned long>(g_currentProcessId), op);
+    if (headerLen <= 0) {
+        return;
+    }
+
+    std::wstring line;
+    line.reserve(static_cast<size_t>(headerLen) + wcslen(tgt) + 32);
+    line.append(header, static_cast<size_t>(headerLen));
+    AppendEscapedSingleLine(tgt, line);
+
+    wchar_t errSuffix[32];
+    const int errLen = swprintf_s(errSuffix, L" (err=%lu)\r\n", error);
+    if (errLen > 0) {
+        line.append(errSuffix, static_cast<size_t>(errLen));
+    } else {
+        line.append(L"\r\n");
+    }
+
+    WriteReportLine(line.c_str(), line.size());
 }

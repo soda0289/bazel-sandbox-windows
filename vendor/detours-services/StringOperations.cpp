@@ -41,33 +41,6 @@ constexpr inline static DWORD Fold(DWORD hash, WORD value) noexcept
     return _Fold(_Fold(hash, (BYTE)value), (BYTE)(((WORD)value) >> 8));
 }
 
-#pragma warning( push )
-#pragma warning( disable : 4100) // 'nBufferLength' : unreferenced formal parameter // in Release builds
-DWORD WINAPI NormalizeAndHashPath(
-    __in                            PCPathChar pPath,
-    __out_ecount(nBufferLength)     PBYTE pBuffer,
-    __in                            DWORD nBufferLength) noexcept
-{
-    assert(pPath != nullptr);
-    assert(pBuffer != nullptr);
-    assert((pathlen(pPath) + 1)*sizeof(PathChar) == nBufferLength);
-
-    // not the fastest hashing implementation, but gives awesome distribution
-    DWORD hash = Fnv1Basis32;
-    size_t i;
-    for (i = 0; pPath[i]; i++) {
-        const PathChar c = NormalizePathChar(pPath[i]);
-        ((PPathChar)pBuffer)[i] = c;
-        hash = Fold(hash, c);
-    }
-
-    ((PPathChar)pBuffer)[i] = 0;
-    assert((i + 1)*sizeof(PathChar) == nBufferLength);
-    assert(hash == HashPath(pPath, i));
-    return hash;
-}
-#pragma warning( pop )
-
 DWORD WINAPI HashPath(
     __in_ecount(nLength)        PCPathChar pPath,
     __in                        size_t nLength) noexcept
@@ -83,14 +56,6 @@ DWORD WINAPI HashPath(
     }
 
     return hash;
-}
-
-BOOL WINAPI AreBuffersEqual(
-    __in_ecount(nBufferLength)    PBYTE pBuffer1,
-    __in_ecount(nBufferLength)    PBYTE pBuffer2,
-    __in                          DWORD nBufferLength) noexcept
-{
-    return memcmp(pBuffer1, pBuffer2, nBufferLength) == 0;
 }
 
 BOOL WINAPI ArePathsEqual(
@@ -326,50 +291,6 @@ bool IsPathToNamedStream(PCPathChar const path, size_t pathLength) noexcept {
     }
 }
 
-bool AreEqualCaseInsensitively(const std::basic_string<PathChar>& s1, const std::basic_string<PathChar>& s2)
-{
-    return s1.size() == s2.size() && std::equal(s1.begin(), s1.end(), s2.begin(),
-        [](wchar_t a, wchar_t b) {
-            return std::towlower(a) == std::towlower(b);
-        }
-    );
-}
-
-std::basic_string<PathChar>::const_iterator FindCaseInsensitively(const std::basic_string<PathChar>& string, const std::basic_string<PathChar>& value)
-{
-    return std::search(
-                    string.begin(), 
-                    string.end(), 
-                    value.begin(), 
-                    value.end(), 
-                    [](PathChar c1, PathChar c2) {
-                        return std::towlower(c1) == std::towlower(c2);
-                    }
-                );
-}
-
-std::basic_string<PathChar> GetCommandLineFromArgv(const PathChar * const * argv) 
-{
-    std::basic_string<PathChar> cmd_line;
-    int arg_counter = 0;
-
-    if (argv == nullptr)
-    {
-        return cmd_line;
-    }
-
-    while(argv[arg_counter] != nullptr) {
-        if (arg_counter > 0) {
-            cmd_line.append(L" ");
-        }
-
-        cmd_line.append(argv[arg_counter]);
-        arg_counter++;
-    }
-
-    return cmd_line;
-}
-
 size_t GetRootLength(PCPathChar path) noexcept
 {
     if (path == nullptr)
@@ -431,72 +352,9 @@ size_t GetRootLength(PCPathChar path) noexcept
     return i;
 }
 
-PCPathChar GetPathWithoutPrefix(PCPathChar path) noexcept
-{
-    assert(path != nullptr);
-
-    return HasPrefix(path, NT_LONG_PATH_PREFIX)
-        || HasPrefix(path, NT_PATH_PREFIX)
-        || HasPrefix(path, LONG_UNC_PATH_PREFIX)
-        || HasPrefix(path, L"\\\\.\\")
-        ? path + 4
-        : path;
-}
-
 #pragma warning( push )
-// warning C26414: Move, copy, reassign or reset a local smart pointer 'drive' (r.5).
 // warning C26485: Expression 'buffer': No array to pointer decay (bounds.3).
-#pragma warning( disable : 26414 26485 )
-// Returns a collection of all path atoms of the given path
-int TryDecomposePath(const std::wstring& path, std::vector<std::wstring>& elements)
-{
-    auto drive = std::make_unique<wchar_t[]>(_MAX_DRIVE);
-    auto directory = std::make_unique<wchar_t[]>(_MAX_EXTENDED_DIR_LENGTH);
-    auto file_name = std::make_unique<wchar_t[]>(_MAX_FNAME);
-    auto extension = std::make_unique<wchar_t[]>(_MAX_EXT);
-
-    const errno_t err = _wsplitpath_s(
-        path.c_str(),
-        drive.get(), _MAX_DRIVE,
-        directory.get(), _MAX_EXTENDED_DIR_LENGTH,
-        file_name.get(), _MAX_FNAME,
-        extension.get(), _MAX_EXT);
-
-    if (err != 0)
-    {
-        return err;
-    }
-
-    std::wstring wdrive = drive.get();
-    if (wdrive.size() > 0)
-    {
-        elements.push_back(std::move(wdrive));
-    }
-
-    wchar_t* context = nullptr;
-    wchar_t* next = wcstok_s(directory.get(), L"\\/", &context);
-    while (next)
-    {
-        std::wstring dirAtom = next;
-        if (dirAtom.size() > 0)
-        {
-            elements.push_back(std::move(next));
-        }
-
-        next = wcstok_s(nullptr, L"\\/", &context);
-    }
-
-    std::wstring filenameAndExtension = file_name.get();
-    filenameAndExtension.append(extension.get());
-
-    if (filenameAndExtension.size() > 0)
-    {
-        elements.push_back(std::move(filenameAndExtension));
-    }
-
-    return 0;
-}
-
+#pragma warning( disable : 26485 )
 std::wstring NormalizePath(const std::wstring& path)
 {
     if (GetRootLength(path.c_str()) == 0)

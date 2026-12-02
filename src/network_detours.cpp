@@ -24,6 +24,7 @@ namespace {
 // The policy in effect for this process. Written once during attach (before any
 // child code runs) and only read afterwards, so no synchronization is needed.
 NetworkPolicy g_policy = NetworkPolicy::Allow;
+NetworkDenialCallback g_onDeny = nullptr;
 bool g_attached = false;
 
 // ---- real function pointers -------------------------------------------------
@@ -158,10 +159,74 @@ bool NameResolutionAllowed(bool isLocalName) {
     }
 }
 
+void ReportSockaddrDenied(const wchar_t* op, const sockaddr* sa, int len,
+                          unsigned long err) {
+    if (g_onDeny == nullptr) return;
+    wchar_t buf[128];
+    buf[0] = L'\0';
+    if (sa == nullptr || len < static_cast<int>(sizeof(sa->sa_family))) {
+        wcscpy_s(buf, L"<unspecified>");
+    } else if (sa->sa_family == AF_INET &&
+               len >= static_cast<int>(sizeof(sockaddr_in))) {
+        const auto* s4 = reinterpret_cast<const sockaddr_in*>(sa);
+        wchar_t ip[INET_ADDRSTRLEN] = {};
+        if (InetNtopW(AF_INET, &s4->sin_addr, ip, INET_ADDRSTRLEN) != nullptr) {
+            swprintf_s(buf, L"%s:%u", ip,
+                       static_cast<unsigned>(ntohs(s4->sin_port)));
+        } else {
+            wcscpy_s(buf, L"af_inet");
+        }
+    } else if (sa->sa_family == AF_INET6 &&
+               len >= static_cast<int>(sizeof(sockaddr_in6))) {
+        const auto* s6 = reinterpret_cast<const sockaddr_in6*>(sa);
+        wchar_t ip[INET6_ADDRSTRLEN] = {};
+        if (InetNtopW(AF_INET6, &s6->sin6_addr, ip, INET6_ADDRSTRLEN) != nullptr) {
+            swprintf_s(buf, L"[%s]:%u", ip,
+                       static_cast<unsigned>(ntohs(s6->sin6_port)));
+        } else {
+            wcscpy_s(buf, L"af_inet6");
+        }
+    } else if (sa->sa_family == AF_UNIX) {
+        wcscpy_s(buf, L"af_unix");
+    } else {
+        swprintf_s(buf, L"af=%u", static_cast<unsigned>(sa->sa_family));
+    }
+    g_onDeny(op, buf, err);
+}
+
+void ReportHostDeniedW(const wchar_t* op, const wchar_t* host,
+                       const wchar_t* service, unsigned long err) {
+    if (g_onDeny == nullptr) return;
+    wchar_t buf[256];
+    const wchar_t* h = (host != nullptr && host[0] != L'\0') ? host : L"<local>";
+    if (service != nullptr && service[0] != L'\0') {
+        _snwprintf_s(buf, _TRUNCATE, L"%s:%s", h, service);
+    } else {
+        _snwprintf_s(buf, _TRUNCATE, L"%s", h);
+    }
+    g_onDeny(op, buf, err);
+}
+
+void ReportHostDeniedA(const wchar_t* op, const char* host, const char* service,
+                       unsigned long err) {
+    if (g_onDeny == nullptr) return;
+    wchar_t whost[192] = {};
+    wchar_t wsvc[64] = {};
+    if (host != nullptr && host[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 191);
+    }
+    if (service != nullptr && service[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, service, -1, wsvc, 63);
+    }
+    ReportHostDeniedW(op, whost[0] != L'\0' ? whost : nullptr,
+                      wsvc[0] != L'\0' ? wsvc : nullptr, err);
+}
+
 // ---- detour implementations -------------------------------------------------
 
 int WSAAPI Detoured_connect(SOCKET s, const sockaddr* name, int namelen) {
     if (!AddrAllowed(name, namelen)) {
+        ReportSockaddrDenied(L"connect", name, namelen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -172,6 +237,7 @@ int WSAAPI Detoured_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
                                LPWSABUF lpCallerData, LPWSABUF lpCalleeData,
                                LPQOS lpSQOS, LPQOS lpGQOS) {
     if (!AddrAllowed(name, namelen)) {
+        ReportSockaddrDenied(L"WSAConnect", name, namelen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -182,6 +248,7 @@ int WSAAPI Detoured_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
 int WSAAPI Detoured_sendto(SOCKET s, const char* buf, int len, int flags,
                            const sockaddr* to, int tolen) {
     if (!AddrAllowed(to, tolen)) {
+        ReportSockaddrDenied(L"sendto", to, tolen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -194,6 +261,7 @@ int WSAAPI Detoured_WSASendTo(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                               LPWSAOVERLAPPED lpOverlapped,
                               LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
     if (!AddrAllowed(lpTo, iTolen)) {
+        ReportSockaddrDenied(L"WSASendTo", lpTo, iTolen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -207,6 +275,7 @@ int WSAAPI Detoured_bind(SOCKET s, const sockaddr* name, int namelen) {
         return Real_bind(s, name, namelen);
     }
     if (g_policy == NetworkPolicy::BlockAll) {
+        ReportSockaddrDenied(L"bind", name, namelen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -244,6 +313,7 @@ int WSAAPI Detoured_bind(SOCKET s, const sockaddr* name, int namelen) {
         }
     }
     if (!AddrAllowed(name, namelen)) {
+        ReportSockaddrDenied(L"bind", name, namelen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -254,6 +324,7 @@ int WSAAPI Detoured_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName,
                                 const ADDRINFOA* pHints, PADDRINFOA* ppResult) {
     if (!NameResolutionAllowed(IsLocalNameA(pNodeName))) {
         if (ppResult != nullptr) *ppResult = nullptr;
+        ReportHostDeniedA(L"getaddrinfo", pNodeName, pServiceName, WSAHOST_NOT_FOUND);
         WSASetLastError(WSAHOST_NOT_FOUND);
         return WSAHOST_NOT_FOUND;
     }
@@ -264,6 +335,7 @@ int WSAAPI Detoured_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName,
                                  const ADDRINFOW* pHints, PADDRINFOW* ppResult) {
     if (!NameResolutionAllowed(IsLocalNameW(pNodeName))) {
         if (ppResult != nullptr) *ppResult = nullptr;
+        ReportHostDeniedW(L"GetAddrInfoW", pNodeName, pServiceName, WSAHOST_NOT_FOUND);
         WSASetLastError(WSAHOST_NOT_FOUND);
         return WSAHOST_NOT_FOUND;
     }
@@ -278,6 +350,7 @@ BOOL WSAAPI Detoured_WSAConnectByNameW(SOCKET s, LPWSTR nodename,
                                        const struct timeval* timeout,
                                        LPWSAOVERLAPPED Reserved) {
     if (!NameResolutionAllowed(IsLocalNameW(nodename))) {
+        ReportHostDeniedW(L"WSAConnectByNameW", nodename, servicename, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return FALSE;
     }
@@ -294,6 +367,7 @@ BOOL WSAAPI Detoured_WSAConnectByNameA(SOCKET s, LPCSTR nodename,
                                        const struct timeval* timeout,
                                        LPWSAOVERLAPPED Reserved) {
     if (!NameResolutionAllowed(IsLocalNameA(nodename))) {
+        ReportHostDeniedA(L"WSAConnectByNameA", nodename, servicename, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return FALSE;
     }
@@ -311,6 +385,7 @@ BOOL WSAAPI Detoured_WSAConnectByList(SOCKET s, PSOCKET_ADDRESS_LIST SocketAddre
                                       LPWSAOVERLAPPED Reserved) {
     if (SocketAddress == nullptr || SocketAddress->iAddressCount <= 0) {
         if (g_policy == NetworkPolicy::BlockAll) {
+            ReportSockaddrDenied(L"WSAConnectByList", nullptr, 0, WSAEACCES);
             WSASetLastError(WSAEACCES);
             return FALSE;
         }
@@ -318,6 +393,8 @@ BOOL WSAAPI Detoured_WSAConnectByList(SOCKET s, PSOCKET_ADDRESS_LIST SocketAddre
         for (INT i = 0; i < SocketAddress->iAddressCount; i++) {
             const SOCKET_ADDRESS& a = SocketAddress->Address[i];
             if (!AddrAllowed(a.lpSockaddr, a.iSockaddrLength)) {
+                ReportSockaddrDenied(L"WSAConnectByList", a.lpSockaddr,
+                                     a.iSockaddrLength, WSAEACCES);
                 WSASetLastError(WSAEACCES);
                 return FALSE;
             }
@@ -335,6 +412,9 @@ int WSAAPI Detoured_WSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
     if (g_policy == NetworkPolicy::BlockAll ||
         (lpMsg != nullptr && lpMsg->name != nullptr &&
          !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
+        ReportSockaddrDenied(L"WSASendMsg",
+                             lpMsg != nullptr ? lpMsg->name : nullptr,
+                             lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -346,6 +426,7 @@ BOOL PASCAL Detoured_ConnectEx(SOCKET s, const sockaddr* name, int namelen,
                                PVOID lpSendBuffer, DWORD dwSendDataLength,
                                LPDWORD lpdwBytesSent, LPOVERLAPPED lpOverlapped) {
     if (!AddrAllowed(name, namelen)) {
+        ReportSockaddrDenied(L"ConnectEx", name, namelen, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return FALSE;
     }
@@ -365,6 +446,9 @@ INT PASCAL Detoured_ExtWSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
     if (g_policy == NetworkPolicy::BlockAll ||
         (lpMsg != nullptr && lpMsg->name != nullptr &&
          !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
+        ReportSockaddrDenied(L"WSASendMsg",
+                             lpMsg != nullptr ? lpMsg->name : nullptr,
+                             lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -425,6 +509,7 @@ INT WSAAPI Detoured_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName,
                                    LPHANDLE lpNameHandle) {
     if (!NameResolutionAllowed(IsLocalNameW(pName))) {
         if (ppResult != nullptr) *ppResult = nullptr;
+        ReportHostDeniedW(L"GetAddrInfoExW", pName, pServiceName, WSAHOST_NOT_FOUND);
         WSASetLastError(WSAHOST_NOT_FOUND);
         return WSAHOST_NOT_FOUND;
     }
@@ -443,6 +528,7 @@ INT WSAAPI Detoured_GetAddrInfoExA(PCSTR pName, PCSTR pServiceName,
                                    LPHANDLE lpNameHandle) {
     if (!NameResolutionAllowed(IsLocalNameA(pName))) {
         if (ppResult != nullptr) *ppResult = nullptr;
+        ReportHostDeniedA(L"GetAddrInfoExA", pName, pServiceName, WSAHOST_NOT_FOUND);
         WSASetLastError(WSAHOST_NOT_FOUND);
         return WSAHOST_NOT_FOUND;
     }
@@ -453,6 +539,7 @@ INT WSAAPI Detoured_GetAddrInfoExA(PCSTR pName, PCSTR pServiceName,
 
 hostent* WSAAPI Detoured_gethostbyname(const char* name) {
     if (!NameResolutionAllowed(IsLocalNameA(name))) {
+        ReportHostDeniedA(L"gethostbyname", name, nullptr, WSAHOST_NOT_FOUND);
         WSASetLastError(WSAHOST_NOT_FOUND);
         return nullptr;
     }
@@ -481,8 +568,10 @@ bool IsAfdDeviceName(const wchar_t* ntPath) {
     return p[3] == L'\0' || p[3] == L'\\';
 }
 
-bool InitializeAndAttachNetworkDetours(NetworkPolicy policy) {
+bool InitializeAndAttachNetworkDetours(NetworkPolicy policy,
+                                       NetworkDenialCallback onDeny) {
     g_policy = policy;
+    g_onDeny = onDeny;
 
     // No restriction -> attach nothing (zero overhead in the common case).
     if (g_policy == NetworkPolicy::Allow || g_attached) {

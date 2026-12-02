@@ -78,28 +78,6 @@ typedef HANDLE (WINAPI *CreateFileW_t)(
     __in_opt HANDLE hTemplateFile
     );
 
-typedef BOOLEAN (NTAPI *RtlFreeHeap_t)(
-    _In_     PVOID HeapHandle,
-    _In_opt_ ULONG Flags,
-    _In_     PVOID HeapBase);
-
-typedef PVOID(NTAPI *RtlAllocateHeap_t)(
-    _In_ PVOID HeapHandle,
-    _In_opt_ ULONG Flags,
-    _In_ SIZE_T Size);
-
-typedef PVOID(NTAPI *RtlReAllocateHeap_t)(
-    _In_ PVOID HeapHandle,
-    _In_ ULONG Flags,
-    _In_opt_ PVOID BaseAddress,
-    _In_ SIZE_T Size);
-
-typedef LPVOID(NTAPI *VirtualAlloc_t)(
-    _In_opt_ LPVOID lpAddress,
-    _In_ SIZE_T dwSize,
-    _In_ DWORD flAllocationType,
-    _In_ DWORD flProtect);
-
 typedef HANDLE (WINAPI *CreateFileA_t)(
     __in     LPCSTR lpFileName,
     __in     DWORD dwDesiredAccess,
@@ -108,10 +86,6 @@ typedef HANDLE (WINAPI *CreateFileA_t)(
     __in     DWORD dwCreationDisposition,
     __in     DWORD dwFlagsAndAttributes,
     __in_opt HANDLE hTemplateFile
-    );
-
-typedef BOOL (WINAPI *CloseHandle_t)(
-    __in     HANDLE handle
     );
 
 typedef BOOL (WINAPI *GetVolumePathNameW_t)(
@@ -374,32 +348,6 @@ typedef BOOL (WINAPI *SetFileInformationByHandle_t)(
     __in  DWORD dwBufferSize
     );
 
-typedef HANDLE (WINAPI *OpenFileMappingW_t)(
-    __in  DWORD dwDesiredAccess,
-    __in  BOOL bInheritHandle,
-    __in  LPCWSTR lpName
-    );
-
-typedef HANDLE (WINAPI *OpenFileMappingA_t)(
-    __in  DWORD dwDesiredAccess,
-    __in  BOOL bInheritHandle,
-    __in  LPCSTR lpName
-    );
-
-typedef UINT (WINAPI *GetTempFileNameW_t)(
-    __in   LPCWSTR lpPathName,
-    __in   LPCWSTR lpPrefixString,
-    __in   UINT uUnique,
-    __out  LPWSTR lpTempFileName
-    );
-
-typedef UINT (WINAPI *GetTempFileNameA_t)(
-    __in   LPCSTR lpPathName,
-    __in   LPCSTR lpPrefixString,
-    __in   UINT uUnique,
-    __out  LPSTR lpTempFileName
-    );
-
 typedef BOOL (WINAPI *CreateDirectoryW_t)(
     __in      LPCWSTR lpPathName,
     __in_opt  LPSECURITY_ATTRIBUTES lpSecurityAttributes
@@ -430,45 +378,6 @@ typedef BOOL (WINAPI *RemoveDirectoryA_t)(
     __in  LPCSTR lpPathName
     );
 
-typedef BOOL (WINAPI *DecryptFileW_t)(
-    __in        LPCWSTR lpFileName,
-    __reserved  DWORD dwReserved
-    );
-
-typedef BOOL (WINAPI *DecryptFileA_t)(
-    __in        LPCSTR lpFileName,
-    __reserved  DWORD dwReserved
-    );
-
-typedef BOOL (WINAPI *EncryptFileW_t)(
-    __in  LPCWSTR lpFileName
-    );
-
-typedef BOOL (WINAPI *EncryptFileA_t)(
-    __in  LPCSTR lpFileName
-    );
-
-typedef DWORD (WINAPI *OpenEncryptedFileRawW_t)(
-    __in   LPCWSTR lpFileName,
-    __in   ULONG ulFlags,
-    __out  PVOID *pvContext
-    );
-
-typedef DWORD (WINAPI *OpenEncryptedFileRawA_t)(
-    __in   LPCSTR lpFileName,
-    __in   ULONG ulFlags,
-    __out  PVOID *pvContext
-    );
-
-typedef HANDLE (WINAPI *OpenFileById_t)(
-    __in      HANDLE hFile,
-    __in      LPFILE_ID_DESCRIPTOR lpFileID,
-    __in      DWORD dwDesiredAccess,
-    __in      DWORD dwShareMode,
-    __in_opt  LPSECURITY_ATTRIBUTES lpSecurityAttributes,
-    __in      DWORD dwFlags
-    );
-
 typedef DWORD(WINAPI *GetFinalPathNameByHandleW_t)(
     __in  HANDLE hFile,
     __out LPTSTR lpszFilePath,
@@ -484,20 +393,6 @@ typedef DWORD(WINAPI *GetFinalPathNameByHandleA_t)(
     );
 
 typedef NTSTATUS (NTAPI *NtQueryDirectoryFile_t)(
-    __in HANDLE FileHandle,
-    __in_opt HANDLE Event,
-    __in_opt PIO_APC_ROUTINE ApcRoutine,
-    __in_opt PVOID ApcContext,
-    __out PIO_STATUS_BLOCK IoStatusBlock,
-    __out_bcount(Length) PVOID FileInformation,
-    __in ULONG Length,
-    __in FILE_INFORMATION_CLASS FileInformationClass,
-    __in BOOLEAN ReturnSingleEntry,
-    __in_opt PUNICODE_STRING FileName,
-    __in BOOLEAN RestartScan
-    );
-
-typedef NTSTATUS(NTAPI *ZwQueryDirectoryFile_t)(
     __in HANDLE FileHandle,
     __in_opt HANDLE Event,
     __in_opt PIO_APC_ROUTINE ApcRoutine,

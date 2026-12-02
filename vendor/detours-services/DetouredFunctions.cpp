@@ -6,7 +6,6 @@
 #include "DetouredFunctions.h"
 #include "DetouredScope.h"
 #include "HandleOverlay.h"
-#include "MetadataOverrides.h"
 #include "SendReport.h"
 #include "StringOperations.h"
 #include "UnicodeConverter.h"
@@ -207,8 +206,7 @@ static bool ValidateMoveDirectory(
     _In_      LPCWSTR                  sourceContext,
     _In_      LPCWSTR                  destinationContext,
     _In_      LPCWSTR                  lpExistingFileName,
-    _In_opt_  LPCWSTR                  lpNewFileName,
-    _Out_     vector<ReportData>&      filesAndDirectoriesToReport)
+    _In_opt_  LPCWSTR                  lpNewFileName)
 {
     DWORD error = GetLastError();
 
@@ -248,12 +246,8 @@ static bool ValidateMoveDirectory(
         }
     }
 
-    PolicyResult policyResult;
-    policyResult.Initialize(lpExistingFileName);
-
-    for (auto entry : filesAndDirectories)
+    for (const auto& elem : filesAndDirectories)
     {
-        const std::pair<wstring, DWORD>& elem = entry;
         wstring file = elem.first;
         const DWORD& fileAttributes = elem.second;
 
@@ -264,8 +258,6 @@ static bool ValidateMoveDirectory(
             DELETE,
             0,
             OPEN_EXISTING,
-            // We are interested in knowing whether the source path is a directory, so make sure
-            // we reflect that in the report
             FILE_ATTRIBUTE_NORMAL | (fileAttributes & FILE_ATTRIBUTE_DIRECTORY),
             normalizedSourceFile.c_str());
 
@@ -286,11 +278,7 @@ static bool ValidateMoveDirectory(
             return false;
         }
 
-
-        filesAndDirectoriesToReport.push_back(ReportData(sourceAccessCheck, sourceOpContext, sourcePolicyResult));
-
         // Validate creation of target.
-
         if (lpNewFileName != NULL)
         {
             file.replace(0, sourceDirectory.length(), targetDirectory);
@@ -302,11 +290,8 @@ static bool ValidateMoveDirectory(
                 GENERIC_WRITE,
                 0,
                 CREATE_ALWAYS,
-                // We are interested in knowing whether the source path is a directory, so make sure
-                // we reflect that in the report
                 FILE_ATTRIBUTE_NORMAL | (fileAttributes & FILE_ATTRIBUTE_DIRECTORY),
                 normalizedTargetFile.c_str());
-            destinationOpContext.Correlate(sourceOpContext);
 
             PolicyResult destPolicyResult;
 
@@ -322,14 +307,11 @@ static bool ValidateMoveDirectory(
 
             if (destAccessCheck.ShouldDenyAccess())
             {
-                // We report the destination access here since we are returning early. Otherwise it is deferred until post-read.
                 DWORD denyError = destAccessCheck.DenialError();
                 ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, denyError);
                 destAccessCheck.SetLastErrorToDenialError();
                 return false;
             }
-
-            filesAndDirectoriesToReport.push_back(ReportData(destAccessCheck, destinationOpContext, destPolicyResult));
         }
     }
 
@@ -668,21 +650,20 @@ NTSTATUS HandleFileRenameInformation(
         std::wstring srcBacking;
         if (ResolveOverlayDelete(sourcePolicyResult, srcBacking) == OverlayDeleteAction::DenyAccess)
         {
-            ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return DETOURS_STATUS_ACCESS_DENIED;
         }
     }
 
-    vector<ReportData> filesAndDirectoriesToReport;
     if (renameDirectory)
     {
         if (!ValidateMoveDirectory(
             L"ZwSetRenameInformationFile_Source",
             L"ZwSetRenameInformationFile_Dest",
             sourcePath.c_str(),
-            targetPath.c_str(),
-            filesAndDirectoriesToReport))
+            targetPath.c_str()))
         {
             return DETOURS_STATUS_ACCESS_DENIED;
         }
@@ -736,14 +717,6 @@ NTSTATUS HandleFileRenameInformation(
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ntError, lastError);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ntError, lastError);
-
-    if (renameDirectory)
-    {
-        for (auto& entry : filesAndDirectoriesToReport)
-        {
-            ReportIfNeeded(entry.GetAccessCheckResult(), entry.GetFileOperationContext(), entry.GetPolicyResult(), ntError, lastError);
-        }
-    }
 
     SetLastError(lastError);
 
@@ -850,7 +823,7 @@ NTSTATUS HandleFileLinkInformation(
             {
                 FileOperationContext srcOpCtx = FileOperationContext::CreateForRead(L"ZwSetLinkInformationFile_Source", linkSourcePath.c_str());
                 DWORD denyErr = srcCheck.DenialError(ShouldDeniedReadsAsNotFound());
-                ReportIfNeeded(srcCheck, srcOpCtx, linkSourcePolicy, denyErr);
+                ReportIfNeeded(srcCheck, srcOpCtx, linkSourcePolicy, denyErr, static_cast<DWORD>(ERROR_SUCCESS));
                 SetLastError(denyErr);
                 return srcCheck.DenialNtStatus(ShouldDeniedReadsAsNotFound());
             }
@@ -1046,7 +1019,8 @@ NTSTATUS HandleFileDispositionInformation(
         std::wstring srcBacking;
         if (ResolveOverlayDelete(sourcePolicyResult, srcBacking) == OverlayDeleteAction::DenyAccess)
         {
-            ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return DETOURS_STATUS_ACCESS_DENIED;
         }
@@ -1276,15 +1250,13 @@ NTSTATUS HandleFileNameInformation(
         return destAccessCheck.DenialNtStatus();
     }
 
-    vector<ReportData> filesAndDirectoriesToReport;
     if (renameDirectory)
     {
         if (!ValidateMoveDirectory(
             L"ZwSetFileNameInformationFile_Source",
             L"ZwSetFileNameInformationFile_Dest",
             sourcePath.c_str(),
-            targetPath.c_str(),
-            filesAndDirectoriesToReport))
+            targetPath.c_str()))
         {
             return FALSE;
         }
@@ -1304,14 +1276,6 @@ NTSTATUS HandleFileNameInformation(
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ntError, lastError);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ntError, lastError);
-
-    if (renameDirectory)
-    {
-        for (auto entry : filesAndDirectoriesToReport)
-        {
-            ReportIfNeeded(entry.GetAccessCheckResult(), entry.GetFileOperationContext(), entry.GetPolicyResult(), ntError, lastError);
-        }
-    }
 
     SetLastError(lastError);
 
@@ -1465,7 +1429,8 @@ BOOL WINAPI Detoured_CreateProcessCommonW(
         {
             const bool maskRead = ShouldDeniedReadsAsNotFound();
             DWORD denyError = readCheck.DenialError(maskRead);
-            ReportIfNeeded(readCheck, operationContext, policyResult, denyError);
+            DWORD rawError = (readContext.Existence == FileExistence::Existent) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+            ReportIfNeeded(readCheck, operationContext, policyResult, denyError, rawError);
             readCheck.SetLastErrorToDenialError(maskRead);
             return FALSE;
         }
@@ -1943,6 +1908,7 @@ HANDLE WINAPI Detoured_CreateFileW(
             policyResult.GetCanonicalizedPath().GetPathString(), dwDesiredAccess, policyResult.GetPolicy());
     }
 
+    const DWORD rawError = reportedError;
     if (accessCheck.ShouldDenyAccess())
     {
         // When write access was allowed and redirected to an absent overlay backing
@@ -1974,29 +1940,12 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     if (shouldReportAccessCheck)
     {
-        ReportIfNeeded(accessCheck, opContext, policyResult, reportedError, error);
+        ReportIfNeeded(accessCheck, opContext, policyResult, reportedError, rawError);
     }
 
     // Propagate the correct error code to the caller.
     SetLastError(error);
     return handle;
-}
-
-IMPLEMENTED(Detoured_CloseHandle)
-BOOL WINAPI Detoured_CloseHandle(_In_ HANDLE handle)
-{
-    DetouredScope scope;
-
-    if (scope.Detoured_IsDisabled() || IsNullOrInvalidHandle(handle))
-    {
-        return Real_CloseHandle(handle);
-    }
-
-    // Make sure the handle is closed after the object is removed from the map.
-    // This way the handle will never be assigned to a another object before removed from the table.
-    CloseHandleOverlay(handle, true);
-
-    return Real_CloseHandle(handle);
 }
 
 IMPLEMENTED(Detoured_CreateFileA)
@@ -2287,6 +2236,7 @@ DWORD WINAPI Detoured_GetFileAttributesW(_In_  LPCWSTR lpFileName)
         TryRescueProbeViaDeclaredTarget(attrTarget, policyResult, fileReadContext, accessCheck);
     }
 
+    const DWORD rawError = reportedError;
     if (accessCheck.ShouldDenyAccess())
     {
         error = accessCheck.DenialError(ShouldDeniedReadsAsNotFound());
@@ -2294,7 +2244,7 @@ DWORD WINAPI Detoured_GetFileAttributesW(_In_  LPCWSTR lpFileName)
         attributes = INVALID_FILE_ATTRIBUTES;
     }
 
-    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, error);
+    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, rawError);
 
     SetLastError(error);
     return attributes;
@@ -2392,6 +2342,7 @@ BOOL WINAPI Detoured_GetFileAttributesExW(
 
     // No need to enforce chain of reparse point accesess because if the path points to a symbolic link,
     // then GetFileAttributes returns attributes for the symbolic link.
+    const DWORD rawError = reportedError;
     if (accessCheck.ShouldDenyAccess())
     {
         // Mask denied read/probes as NOT_FOUND under --filter-inputs, matching
@@ -2406,7 +2357,7 @@ BOOL WINAPI Detoured_GetFileAttributesExW(
         querySucceeded = FALSE;
     }
 
-    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, error);
+    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, rawError);
 
     SetLastError(error);
     return querySucceeded;
@@ -2684,7 +2635,8 @@ static BOOL WINAPI DetoursCopyFileEx(
         sourceOpContext.OpenedFileOrDirectoryAttributes =
             GetAttributesForFileOrDirectory(preSourceReadContext.OpenedDirectory);
         DWORD denyError = preSourceCheck.DenialError(ShouldDeniedReadsAsNotFound());
-        ReportIfNeeded(preSourceCheck, sourceOpContext, sourcePolicyResult, denyError, denyError);
+        DWORD rawError = (preSourceReadContext.Existence == FileExistence::Existent) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        ReportIfNeeded(preSourceCheck, sourceOpContext, sourcePolicyResult, denyError, rawError);
         SetLastError(denyError);
         return FALSE;
     }
@@ -2940,7 +2892,8 @@ HRESULT WINAPI Detoured_CopyFile2(
         sourceOpContext.OpenedFileOrDirectoryAttributes =
             GetAttributesForFileOrDirectory(preCopy2ReadCtx.OpenedDirectory);
         DWORD denied = preCopy2Check.DenialError(ShouldDeniedReadsAsNotFound());
-        ReportIfNeeded(preCopy2Check, sourceOpContext, sourcePolicyResult, denied, denied);
+        DWORD rawError = (preCopy2ReadCtx.Existence == FileExistence::Existent) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        ReportIfNeeded(preCopy2Check, sourceOpContext, sourcePolicyResult, denied, rawError);
         SetLastError(denied);
         return HRESULT_FROM_WIN32(denied);
     }
@@ -3188,7 +3141,6 @@ BOOL WINAPI DetoursMoveFileWithProgress(
         }
     }
 
-    vector<ReportData> filesAndDirectoriesToReport;
     if (moveDirectory)
     {
         // Verify move directory.
@@ -3197,8 +3149,7 @@ BOOL WINAPI DetoursMoveFileWithProgress(
             L"MoveFileWithProgress_Source",
             L"MoveFileWithProgress_Dest",
             sourcePolicyResult.GetCanonicalizedPath().GetPathString(),
-            destPolicyResult.GetCanonicalizedPath().GetPathString(),
-            filesAndDirectoriesToReport))
+            destPolicyResult.GetCanonicalizedPath().GetPathString()))
         {
             return FALSE;
         }
@@ -3232,9 +3183,12 @@ BOOL WINAPI DetoursMoveFileWithProgress(
         switch (ResolveOverlayDelete(sourcePolicyResult, overlaySourceBacking))
         {
         case OverlayDeleteAction::DenyAccess:
-            ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
+        {
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
+        }
         case OverlayDeleteAction::NotFound:
             SetLastError(ERROR_FILE_NOT_FOUND);
             return FALSE;
@@ -3275,14 +3229,6 @@ BOOL WINAPI DetoursMoveFileWithProgress(
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, error);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, reportedError, error);
-
-    if (moveDirectory)
-    {
-        for (auto& entry : filesAndDirectoriesToReport)
-        {
-            ReportIfNeeded(entry.GetAccessCheckResult(), entry.GetFileOperationContext(), entry.GetPolicyResult(), reportedError, error);
-        }
-    }
 
     SetLastError(error);
 
@@ -3507,7 +3453,8 @@ BOOL WINAPI Detoured_ReplaceFileW(
         std::wstring replDelBacking;
         if (ResolveOverlayDelete(replacementPolicy, replDelBacking) == OverlayDeleteAction::DenyAccess)
         {
-            ReportIfNeeded(replacementWriteAccess, replacementOpContext, replacementPolicy, ERROR_ACCESS_DENIED);
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, replacementOpContext, replacementPolicy, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -3544,7 +3491,8 @@ BOOL WINAPI Detoured_ReplaceFileW(
     if (replacementReadAccess.ShouldDenyAccess())
     {
         DWORD denyError = replacementReadAccess.DenialError(ShouldDeniedReadsAsNotFound());
-        ReportIfNeeded(replacementReadAccess, replacementOpContext, replacementPolicy, denyError, denyError);
+        DWORD rawError = (replacementReadCtx.Existence == FileExistence::Existent) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        ReportIfNeeded(replacementReadAccess, replacementOpContext, replacementPolicy, denyError, rawError);
         SetLastError(denyError);
         return FALSE;
     }
@@ -3901,7 +3849,8 @@ BOOL WINAPI Detoured_CreateHardLinkW(
     if (preHlSourceCheck.ShouldDenyAccess())
     {
         DWORD denyError = preHlSourceCheck.DenialError(ShouldDeniedReadsAsNotFound());
-        ReportIfNeeded(preHlSourceCheck, sourceOpContext, sourcePolicyResult, denyError, denyError);
+        DWORD rawError = (preHlReadContext.Existence == FileExistence::Existent) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        ReportIfNeeded(preHlSourceCheck, sourceOpContext, sourcePolicyResult, denyError, rawError);
         SetLastError(denyError);
         return FALSE;
     }
@@ -3950,6 +3899,7 @@ BOOL WINAPI Detoured_CreateHardLinkW(
         ? preHlSourceCheck
         : sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
 
+    const DWORD rawSourceError = reportedError;
     if (sourceAccessCheck.ShouldDenyAccess())
     {
         result = FALSE;
@@ -3960,7 +3910,7 @@ BOOL WINAPI Detoured_CreateHardLinkW(
         reportedError = error;
     }
 
-    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, error);
+    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, rawSourceError);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, reportedError, error);
 
     SetLastError(error);
@@ -4344,6 +4294,7 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
             TryRescueProbeViaDeclaredTarget(findTarget, filePolicyResult, readContext, fileAccessCheck);
         }
 
+        const DWORD rawFileError = reportedError;
         if (fileAccessCheck.ShouldDenyAccess())
         {
             // Note that we won't hard-deny enumeration probes (isEnumeration == true, requested EnumerationProbe). See CheckReadAccess.
@@ -4386,7 +4337,7 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
             ScrubShortFileName(findFileDataAtLevel);
         }
 
-        ReportIfNeeded(fileAccessCheck, fileOperationContext, filePolicyResult, reportedError, error);
+        ReportIfNeeded(fileAccessCheck, fileOperationContext, filePolicyResult, reportedError, rawFileError);
     }
 
     // Model W write-overlay (gap #2): a narrow wildcard that matches ONLY overlay-only
@@ -4858,7 +4809,8 @@ static BOOL DeleteUsingSetFileInformationByHandle(
         std::wstring srcBacking;
         if (ResolveOverlayDelete(sourcePolicyResult, srcBacking) == OverlayDeleteAction::DenyAccess)
         {
-            ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -4982,21 +4934,20 @@ static BOOL RenameUsingSetFileInformationByHandle(
         std::wstring srcBacking;
         if (ResolveOverlayDelete(sourcePolicyResult, srcBacking) == OverlayDeleteAction::DenyAccess)
         {
-            ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
     }
 
-    vector<ReportData> filesAndDirectoriesToReport;
     if (renameDirectory)
     {
         if (!ValidateMoveDirectory(
             L"SetFileInformationByHandle_Source",
             L"SetFileInformationByHandle_Dest",
             fullPath.c_str(),
-            targetFileName.c_str(),
-            filesAndDirectoriesToReport))
+            targetFileName.c_str()))
         {
             return FALSE;
         }
@@ -5040,14 +4991,6 @@ static BOOL RenameUsingSetFileInformationByHandle(
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, error);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, reportedError, error);
-
-    if (renameDirectory)
-    {
-        for (auto& entry : filesAndDirectoriesToReport)
-        {
-            ReportIfNeeded(entry.GetAccessCheckResult(), entry.GetFileOperationContext(), entry.GetPolicyResult(), reportedError, error);
-        }
-    }
 
     SetLastError(error);
 
@@ -5157,73 +5100,6 @@ BOOL WINAPI Detoured_SetFileInformationByHandle(
             lpFileInformation,
             dwBufferSize,
             srcPath);
-}
-
-HANDLE WINAPI Detoured_OpenFileMappingW(
-    _In_ DWORD   dwDesiredAccess,
-    _In_ BOOL    bInheritHandle,
-    _In_ LPCWSTR lpName)
-{
-    // TODO:implement detours logic
-    return Real_OpenFileMappingW(
-        dwDesiredAccess,
-        bInheritHandle,
-        lpName);
-}
-
-HANDLE WINAPI Detoured_OpenFileMappingA(
-    _In_  DWORD  dwDesiredAccess,
-    _In_  BOOL   bInheritHandle,
-    _In_  LPCSTR lpName)
-{
-    {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled() || IsNullOrEmptyA(lpName))
-        {
-            return Real_OpenFileMappingA(
-                dwDesiredAccess,
-                bInheritHandle,
-                lpName);
-        }
-    }
-
-    UnicodeConverter name(lpName);
-    return Detoured_OpenFileMappingW(
-        dwDesiredAccess,
-        bInheritHandle,
-        name);
-}
-
-// Detoured_GetTempFileNameW
-//
-// lpPathName is typically "." or result of GetTempPath (which doesn't need to be detoured, itself)
-// lpPrefixString is allowed to be empty.
-UINT WINAPI Detoured_GetTempFileNameW(
-    _In_  LPCWSTR lpPathName,
-    _In_  LPCWSTR lpPrefixString,
-    _In_  UINT    uUnique,
-    _Out_ LPTSTR  lpTempFileName)
-{
-    // TODO:implement detours logic
-    return Real_GetTempFileNameW(
-        lpPathName,
-        lpPrefixString,
-        uUnique,
-        lpTempFileName);
-}
-
-UINT WINAPI Detoured_GetTempFileNameA(
-    _In_  LPCSTR lpPathName,
-    _In_  LPCSTR lpPrefixString,
-    _In_  UINT   uUnique,
-    _Out_ LPSTR  lpTempFileName)
-{
-    // TODO:implement detours logic
-    return Real_GetTempFileNameA(
-        lpPathName,
-        lpPrefixString,
-        uUnique,
-        lpTempFileName);
 }
 
 /// <summary>
@@ -5467,18 +5343,14 @@ BOOL WINAPI Detoured_RemoveDirectoryW(_In_ LPCWSTR lpPathName)
         return FALSE;
     }
 
-    vector<ReportData> filesAndDirectoriesToReport;
-
     if (!ValidateMoveDirectory(
         L"RemoveDirectory_Source",
         nullptr,
         policyResult.GetCanonicalizedPath().GetPathString(),
-        nullptr,
-        filesAndDirectoriesToReport))
+        nullptr))
     {
         return FALSE;
     }
-
 
     // Model W (write-overlay): mirror DeleteFileW. Without this the real execroot
     // would be mutated - an overlay-only scratch dir (created via CreateDirectoryW,
@@ -5494,9 +5366,12 @@ BOOL WINAPI Detoured_RemoveDirectoryW(_In_ LPCWSTR lpPathName)
         switch (ResolveOverlayDelete(policyResult, overlayBacking))
         {
         case OverlayDeleteAction::DenyAccess:
-            ReportIfNeeded(accessCheck, opContext, policyResult, ERROR_ACCESS_DENIED);
+        {
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, opContext, policyResult, ERROR_ACCESS_DENIED);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
+        }
         case OverlayDeleteAction::NotFound:
             SetLastError(ERROR_FILE_NOT_FOUND);
             return FALSE;
@@ -5514,11 +5389,6 @@ BOOL WINAPI Detoured_RemoveDirectoryW(_In_ LPCWSTR lpPathName)
 
     ReportIfNeeded(accessCheck, opContext, policyResult, reportedError, error);
 
-    for (auto& entry : filesAndDirectoriesToReport)
-    {
-        ReportIfNeeded(entry.GetAccessCheckResult(), entry.GetFileOperationContext(), entry.GetPolicyResult(), reportedError, error);
-    }
-
     return result;
 }
 
@@ -5535,114 +5405,6 @@ BOOL WINAPI Detoured_RemoveDirectoryA(_In_ LPCSTR lpPathName)
 
     UnicodeConverter pathName(lpPathName);
     return Detoured_RemoveDirectoryW(pathName);
-}
-
-BOOL WINAPI Detoured_DecryptFileW(
-    _In_       LPCWSTR lpFileName,
-    __reserved DWORD dwReserved)
-{
-    // TODO:implement detours logic
-    return Real_DecryptFileW(
-        lpFileName,
-        dwReserved);
-}
-
-BOOL WINAPI Detoured_DecryptFileA(
-    _In_       LPCSTR lpFileName,
-    __reserved DWORD dwReserved)
-{
-    {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled() || IsNullOrEmptyA(lpFileName))
-        {
-            return Real_DecryptFileA(
-                lpFileName,
-                dwReserved);
-        }
-    }
-
-    UnicodeConverter fileName(lpFileName);
-    return Detoured_DecryptFileW(
-        fileName,
-        dwReserved);
-}
-
-BOOL WINAPI Detoured_EncryptFileW(_In_ LPCWSTR lpFileName)
-{
-    // TODO:implement detours logic
-    return Real_EncryptFileW(lpFileName);
-}
-
-BOOL WINAPI Detoured_EncryptFileA(_In_ LPCSTR lpFileName)
-{
-    {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled() || IsNullOrEmptyA(lpFileName))
-        {
-            return Real_EncryptFileA(lpFileName);
-        }
-    }
-
-    UnicodeConverter fileName(lpFileName);
-    return Detoured_EncryptFileW(fileName);
-}
-
-DWORD WINAPI Detoured_OpenEncryptedFileRawW(
-    _In_  LPCWSTR lpFileName,
-    _In_  ULONG   ulFlags,
-    _Out_ PVOID*  pvContext)
-{
-    // TODO:implement detours logic
-    return Real_OpenEncryptedFileRawW(
-        lpFileName,
-        ulFlags,
-        pvContext);
-}
-
-DWORD WINAPI Detoured_OpenEncryptedFileRawA(
-    _In_  LPCSTR lpFileName,
-    _In_  ULONG  ulFlags,
-    _Out_ PVOID* pvContext)
-{
-    {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled() || IsNullOrEmptyA(lpFileName))
-        {
-            return Real_OpenEncryptedFileRawA(
-                lpFileName,
-                ulFlags,
-                pvContext);
-        }
-    }
-
-    UnicodeConverter fileName(lpFileName);
-    return Detoured_OpenEncryptedFileRawW(
-        fileName,
-        ulFlags,
-        pvContext);
-}
-
-// Detoured_OpenFileById
-//
-// hFile is needed to get access to the drive or volume. It doesn't matter what
-//      file is requested, but it cannot be NULL or INVALID.
-// lpFileID must not be null because it contains the ID of the file to open.
-HANDLE WINAPI Detoured_OpenFileById(
-    _In_     HANDLE                hFile,
-    _In_     LPFILE_ID_DESCRIPTOR  lpFileID,
-    _In_     DWORD                 dwDesiredAccess,
-    _In_     DWORD                 dwShareMode,
-    _In_opt_ LPSECURITY_ATTRIBUTES lpSecurityAttributes,
-    _In_     DWORD                 dwFlags)
-{
-    // TODO:implement detours logic
-    return Real_OpenFileById(
-        hFile,
-        lpFileID,
-        dwDesiredAccess,
-        dwShareMode,
-        lpSecurityAttributes,
-        dwFlags);
 }
 
 IMPLEMENTED(Detoured_GetFinalPathNameByHandleA)
@@ -5985,39 +5747,6 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
     return result;
 }
 
-// Detoured_ZwQueryDirectoryFile
-// See comments for Detoured_NtQueryDirectoryFile
-IMPLEMENTED(Detoured_ZwQueryDirectoryFile)
-NTSTATUS NTAPI Detoured_ZwQueryDirectoryFile(
-    _In_     HANDLE                 FileHandle,
-    _In_opt_ HANDLE                 Event,
-    _In_opt_ PIO_APC_ROUTINE        ApcRoutine,
-    _In_opt_ PVOID                  ApcContext,
-    _Out_    PIO_STATUS_BLOCK       IoStatusBlock,
-    _Out_    PVOID                  FileInformation,
-    _In_     ULONG                  Length,
-    _In_     FILE_INFORMATION_CLASS FileInformationClass,
-    _In_     BOOLEAN                ReturnSingleEntry,
-    _In_opt_ PUNICODE_STRING        FileName,
-    _In_     BOOLEAN                RestartScan)
-{
-    // ZwQueryDirectoryFile is a pass-through: MonitorZwCreateOpenQueryFile is always
-    // enabled, which disables detouring of this Zw alias. Enumeration filtering and
-    // enforcement are handled by the Nt* directory-query variants instead.
-    return Real_ZwQueryDirectoryFile(
-        FileHandle,
-        Event,
-        ApcRoutine,
-        ApcContext,
-        IoStatusBlock,
-        FileInformation,
-        Length,
-        FileInformationClass,
-        ReturnSingleEntry,
-        FileName,
-        RestartScan);
-}
-
 // Detoured_NtQueryDirectoryFileEx
 //
 // The modern successor to NtQueryDirectoryFile: FindFirstFileEx and
@@ -6227,7 +5956,7 @@ static bool PathFromObjectAttributesViaId(POBJECT_ATTRIBUTES objectAttributes, U
     return true;
 }
 
-static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
+static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes, wstring* outTarget = nullptr)
 {
     if (!bazelsandbox::IsAllNetworkBlocked() ||
         objectAttributes == nullptr ||
@@ -6242,6 +5971,7 @@ static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
         (size_t)(objectAttributes->ObjectName->Length / sizeof(wchar_t)));
     if (bazelsandbox::IsAfdDeviceName(rawName.c_str()))
     {
+        if (outTarget != nullptr) *outTarget = std::move(rawName);
         return true;
     }
     if (objectAttributes->RootDirectory != nullptr)
@@ -6250,6 +5980,7 @@ static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
         if (DetourGetFinalPathByHandle(objectAttributes->RootDirectory, rootName) == ERROR_SUCCESS &&
             bazelsandbox::IsAfdDeviceName(rootName.c_str()))
         {
+            if (outTarget != nullptr) *outTarget = std::move(rootName);
             return true;
         }
         // Also resolve NT object-directory handles (e.g. NtOpenDirectoryObject("\Device")
@@ -6277,6 +6008,7 @@ static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
                     combined += rawName;
                     if (bazelsandbox::IsAfdDeviceName(combined.c_str()))
                     {
+                        if (outTarget != nullptr) *outTarget = std::move(combined);
                         return true;
                     }
                 }
@@ -6404,14 +6136,7 @@ static bool CheckIfNtCreateDispositionImpliesWriteOrDelete(ULONG ntDisposition)
     }
 }
 
-// If FILE_DIRECTORY_FILE is specified, then only a directory will be opened / created (not a file).
-static bool CheckIfNtCreateFileOptionsExcludeOpeningFiles(ULONG createOptions)
-{
-    return (createOptions & FILE_DIRECTORY_FILE) != 0;
-}
-
-IMPLEMENTED(Detoured_ZwCreateFile)
-NTSTATUS NTAPI Detoured_ZwCreateFile(
+static NTSTATUS DetoursNtCreateFileCommon(
     _Out_    PHANDLE            FileHandle,
     _In_     ACCESS_MASK        DesiredAccess,
     _In_     POBJECT_ATTRIBUTES ObjectAttributes,
@@ -6422,7 +6147,9 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     _In_     ULONG              CreateDisposition,
     _In_     ULONG              CreateOptions,
     _In_opt_ PVOID              EaBuffer,
-    _In_     ULONG              EaLength)
+    _In_     ULONG              EaLength,
+    _In_     LPCWSTR            operationName,
+    _In_     NtCreateFile_t     realFn)
 {
     DetouredScope scope;
 
@@ -6431,8 +6158,10 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     // expected, even in very low memory conditions.
     CreateOptions &= ~FILE_RANDOM_ACCESS;
 
-    if (!scope.Detoured_IsDisabled() && IsBlockedAfdObjectAttributes(ObjectAttributes))
+    wstring afdTarget;
+    if (!scope.Detoured_IsDisabled() && IsBlockedAfdObjectAttributes(ObjectAttributes, &afdTarget))
     {
+        ReportNetworkDenial(operationName, afdTarget.c_str(), ERROR_ACCESS_DENIED);
         SetLastError(ERROR_ACCESS_DENIED);
         return DETOURS_STATUS_ACCESS_DENIED;
     }
@@ -6444,7 +6173,7 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
         !PathFromObjectAttributes(ObjectAttributes, FileAttributes, CreateOptions, path) ||
         IsSpecialDeviceName(path.GetPathString()))
     {
-        return Real_ZwCreateFile(
+        return realFn(
             FileHandle,
             DesiredAccess,
             ObjectAttributes,
@@ -6458,8 +6187,13 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
             EaLength);
     }
 
-    // BazelSandbox write-overlay: reverse-map a top-level backing-rooted open back to
-    // its virtual execroot path (see Detoured_NtCreateFile for the full rationale).
+    // BazelSandbox write-overlay: reverse-map a TOP-LEVEL backing-rooted open (produced
+    // by ntdll pre-joining a RELATIVE path against an overlay-only cwd) back to its
+    // virtual execroot path, so policy + overlay resolution run on the logical path.
+    // See ReverseMapOverlayBackingOpen (overlay_engine.h). The rewritten ObjectAttributes
+    // becomes the base for the rest of this call, so both the overlay redirect and the
+    // real-fallback open target the virtual namespace. Our own nested redirects call
+    // Real_ with DetouredScope disabled, so they never re-enter here (top-level only).
     UNICODE_STRING revNtName;
     OBJECT_ATTRIBUTES revObjectAttributes;
     std::wstring revVirtualNt;
@@ -6475,24 +6209,28 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
         path = CanonicalizedPath::Canonicalize(revVirtualNt.c_str());
     }
 
+    // BazelSandbox: under -n (all network blocked) deny socket creation at the
+    // syscall layer. Winsock opens the AFD device to create a socket, so
+    // blocking \Device\Afd here stops even code that bypasses ws2_32 and talks
+    // to AFD directly. Under -N sockets must still be creatable (loopback), so
+    // this hard block is limited to the all-blocked policy.
+    if (bazelsandbox::IsAllNetworkBlocked() && bazelsandbox::IsAfdDeviceName(path.GetPathString()))
+    {
+        ReportNetworkDenial(operationName, path.GetPathString(), ERROR_ACCESS_DENIED);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return DETOURS_STATUS_ACCESS_DENIED;
+    }
+
     DWORD win32Disposition = MapNtCreateDispositionToWin32Disposition(CreateDisposition);
     DWORD win32Options = MapNtCreateOptionsToWin32FileFlags(CreateOptions);
 
     FileOperationContext opContext(
-        L"ZwCreateFile",
+        operationName,
         DesiredAccess,
         ShareAccess,
         win32Disposition,
         win32Options,
         path.GetPathString());
-
-    // BazelSandbox: under -n (all network blocked) deny socket creation via the
-    // AFD device (see the matching check in Detoured_NtCreateFile).
-    if (bazelsandbox::IsAllNetworkBlocked() && bazelsandbox::IsAfdDeviceName(path.GetPathString()))
-    {
-        SetLastError(ERROR_ACCESS_DENIED);
-        return DETOURS_STATUS_ACCESS_DENIED;
-    }
 
     PolicyResult policyResult;
     if (!policyResult.Initialize(path.GetPathString()))
@@ -6501,15 +6239,13 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
         return DETOURS_STATUS_ACCESS_DENIED;
     }
 
-    bool isDirectoryCreation = CheckIfNtCreateFileOptionsExcludeOpeningFiles(CreateOptions);
-
     // We start with allow / ignore (no access requested) and then restrict based on read / write (maybe both, maybe neither!)
     AccessCheckResult accessCheck(RequestedAccess::None, ResultAction::Allow, ReportLevel::Ignore);
     DWORD error = ERROR_SUCCESS;
 
     // Note that write operations are quite sneaky, and can perhaps be implied by any of options, dispositions, or desired access.
     // (consider FILE_DELETE_ON_CLOSE and FILE_OVERWRITE).
-    // If we are operating on a directory, allow access - BuildXL allows accesses to directories (creation/deletion/etc.) always, as long as they are on a readable mount (at lease).
+    // If we are operating on a directory, allow access - BuildXL allows accesses to directories (creation/deletion/etc.) always, as long as they are on a readable mount (at least).
     if ((WantsWriteAccess(opContext.DesiredAccess) ||
         CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
         CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess)) &&
@@ -6552,9 +6288,12 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     }
 
     // Model W (write-overlay): redirect the open to the process-private backing store
-    // by rewriting ObjectAttributes to an absolute NT-form backing path (\??\...), as
-    // in Detoured_NtCreateFile. Only reached for direct ZwCreateFile callers; Win32
-    // opens are redirected one layer up and suppressed here by the DetouredScope.
+    // when this path is in the redirect cone, by rewriting ObjectAttributes to an
+    // absolute NT-form backing path (\??\...). Policy/reporting above ran on the
+    // virtual path; only the path handed to the OS is swapped, mirroring the Win32
+    // CreateFileW redirect. This layer is only reached for tools that call NtCreateFile
+    // directly - Win32 opens are redirected one layer up and suppressed here by the
+    // DetouredScope. Empty => open unchanged.
     POBJECT_ATTRIBUTES effectiveObjectAttributes = ObjectAttributes;
     UNICODE_STRING overlayNtName;
     OBJECT_ATTRIBUTES overlayObjectAttributes;
@@ -6574,7 +6313,7 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
         effectiveObjectAttributes = &overlayObjectAttributes;
     }
 
-    NTSTATUS result = Real_ZwCreateFile(
+    NTSTATUS result = realFn(
         FileHandle,
         desiredAccess,
         effectiveObjectAttributes,
@@ -6591,7 +6330,6 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
 
     if (!NT_SUCCESS(result))
     {
-        // If we failed, just report. No need to execute anything below.
         FileReadContext readContext;
         readContext.InferExistenceFromNtStatus(result);
         readContext.OpenedDirectory = IsHandleOrPathToDirectory(
@@ -6600,17 +6338,13 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
             /*treatReparsePointAsFile*/ false,
             /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
 
+        if (WantsReadAccess(opContext.DesiredAccess))
         {
-            if (WantsReadAccess(opContext.DesiredAccess))
-            {
-                // We've now established all of the read context, which can further inform the access decision.
-                // (e.g. maybe we we allow read only if the file doesn't exist).
-                accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
-            }
-            else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
-            {
-                accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
-            }
+            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
+        }
+        else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
+        {
+            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
         }
 
         ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), error);
@@ -6623,27 +6357,21 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     readContext.InferExistenceFromNtStatus(result);
     readContext.OpenedDirectory = IsHandleOrPathToDirectory(*FileHandle, path.GetPathString(), /*treatReparsePointAsFile*/ false, /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
 
+    if (WantsReadAccess(opContext.DesiredAccess))
     {
-        if (WantsReadAccess(opContext.DesiredAccess))
-        {
-            // We've now established all of the read context, which can further inform the access decision.
-            // (e.g. maybe we we allow read only if the file doesn't exist).
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
-        }
-        else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
-        {
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
-        }
+        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
+    }
+    else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
+    {
+        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
     }
 
     bool isHandleToReparsePoint = (CreateOptions & FILE_OPEN_REPARSE_POINT) != 0;
-    bool shouldReportAccessCheck = true;
     bool hasValidHandle = NT_SUCCESS(result) && !IsNullOrInvalidHandle(*FileHandle);
 
-    // Handle-resolution read fallback (bazel-sandbox-windows). See Detoured_CreateFileW for the full
-    // rationale: honor the resolved-target policy for a denied read when the real file behind the
-    // reparse chain is a granted input. Reads only; name-agnostic; no less hermetic than the literal
-    // check. Only DECLARED inputs (carrying the DeclaredInput marker) are rescued.
+    // Handle-resolution read fallback (bazel-sandbox-windows). See Detoured_CreateFileW:
+    // a denied literal path may be a symlink/junction (or reached through one) whose real
+    // target IS a granted input. Only DECLARED inputs (carrying DeclaredInput) are rescued.
     if (accessCheck.ShouldDenyAccess()
         && !policyResult.IsExplicitlyBlocked()
         && hasValidHandle
@@ -6690,13 +6418,30 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
         RegisterHandleOverlay(*FileHandle, accessCheck, policyResult, handleType);
     }
 
-    if (shouldReportAccessCheck)
-    {
-        ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), error);
-    }
+    ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), static_cast<DWORD>(ERROR_SUCCESS));
 
     SetLastError(error);
     return result;
+}
+
+IMPLEMENTED(Detoured_ZwCreateFile)
+NTSTATUS NTAPI Detoured_ZwCreateFile(
+    _Out_    PHANDLE            FileHandle,
+    _In_     ACCESS_MASK        DesiredAccess,
+    _In_     POBJECT_ATTRIBUTES ObjectAttributes,
+    _Out_    PIO_STATUS_BLOCK   IoStatusBlock,
+    _In_opt_ PLARGE_INTEGER     AllocationSize,
+    _In_     ULONG              FileAttributes,
+    _In_     ULONG              ShareAccess,
+    _In_     ULONG              CreateDisposition,
+    _In_     ULONG              CreateOptions,
+    _In_opt_ PVOID              EaBuffer,
+    _In_     ULONG              EaLength)
+{
+    return DetoursNtCreateFileCommon(
+        FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+        AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+        CreateOptions, EaBuffer, EaLength, L"ZwCreateFile", Real_ZwCreateFile);
 }
 
 // Shared implementation for the two handle-less metadata probes NtQueryAttributesFile
@@ -6792,6 +6537,7 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
 
     AccessCheckResult accessCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext);
 
+    const DWORD rawError = RtlNtStatusToDosError(result);
     if (accessCheck.ShouldDenyAccess())
     {
         // Mask denied read/probes as NOT_FOUND under --filter-inputs, matching the
@@ -6800,7 +6546,7 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
         result = accessCheck.DenialNtStatus(ShouldDeniedReadsAsNotFound());
     }
 
-    ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result));
+    ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), rawError);
 
     return result;
 }
@@ -6839,302 +6585,10 @@ NTSTATUS NTAPI Detoured_NtCreateFile(
     _In_opt_ PVOID              EaBuffer,
     _In_     ULONG              EaLength)
 {
-    DetouredScope scope;
-
-    // As a performance workaround, neuter the FILE_RANDOM_ACCESS hint (even if Detoured_IsDisabled() and there's another detoured API higher on the stack).
-    // Prior investigations have shown that some tools do mention this hint, and as a result the cache manager holds on to pages more aggressively than
-    // expected, even in very low memory conditions.
-    CreateOptions &= ~FILE_RANDOM_ACCESS;
-
-    if (!scope.Detoured_IsDisabled() && IsBlockedAfdObjectAttributes(ObjectAttributes))
-    {
-        SetLastError(ERROR_ACCESS_DENIED);
-        return DETOURS_STATUS_ACCESS_DENIED;
-    }
-
-    CanonicalizedPath path;
-
-    if (scope.Detoured_IsDisabled() ||
-        ObjectAttributes == nullptr ||
-        !PathFromObjectAttributes(ObjectAttributes, FileAttributes, CreateOptions, path) ||
-        IsSpecialDeviceName(path.GetPathString()))
-    {
-        return Real_NtCreateFile(
-            FileHandle,
-            DesiredAccess,
-            ObjectAttributes,
-            IoStatusBlock,
-            AllocationSize,
-            FileAttributes,
-            ShareAccess,
-            CreateDisposition,
-            CreateOptions,
-            EaBuffer,
-            EaLength);
-    }
-
-    // BazelSandbox write-overlay: reverse-map a TOP-LEVEL backing-rooted open (produced
-    // by ntdll pre-joining a RELATIVE path against an overlay-only cwd) back to its
-    // virtual execroot path, so policy + overlay resolution run on the logical path.
-    // See ReverseMapOverlayBackingOpen (overlay_engine.h). The rewritten ObjectAttributes
-    // becomes the base for the rest of this call, so both the overlay redirect and the
-    // real-fallback open target the virtual namespace. Our own nested redirects call
-    // Real_ with DetouredScope disabled, so they never re-enter here (top-level only).
-    UNICODE_STRING revNtName;
-    OBJECT_ATTRIBUTES revObjectAttributes;
-    std::wstring revVirtualNt;
-    if (ReverseMapOverlayBackingOpen(path.GetPathStringWithoutTypePrefix(), revVirtualNt))
-    {
-        revNtName.Buffer = (PWSTR)revVirtualNt.c_str();
-        revNtName.Length = (USHORT)(revVirtualNt.size() * sizeof(wchar_t));
-        revNtName.MaximumLength = (USHORT)((revVirtualNt.size() + 1) * sizeof(wchar_t));
-        revObjectAttributes = *ObjectAttributes;
-        revObjectAttributes.RootDirectory = nullptr;  // virtual path is absolute
-        revObjectAttributes.ObjectName = &revNtName;
-        ObjectAttributes = &revObjectAttributes;
-        path = CanonicalizedPath::Canonicalize(revVirtualNt.c_str());
-    }
-
-    DWORD error = ERROR_SUCCESS;
-
-    // BazelSandbox: under -n (all network blocked) deny socket creation at the
-    // syscall layer. Winsock opens the AFD device to create a socket, so
-    // blocking \Device\Afd here stops even code that bypasses ws2_32 and talks
-    // to AFD directly. Under -N sockets must still be creatable (loopback), so
-    // this hard block is limited to the all-blocked policy.
-    if (bazelsandbox::IsAllNetworkBlocked() && bazelsandbox::IsAfdDeviceName(path.GetPathString()))
-    {
-        SetLastError(ERROR_ACCESS_DENIED);
-        return DETOURS_STATUS_ACCESS_DENIED;
-    }
-
-    DWORD win32Disposition = MapNtCreateDispositionToWin32Disposition(CreateDisposition);
-    DWORD win32Options = MapNtCreateOptionsToWin32FileFlags(CreateOptions);
-
-    FileOperationContext opContext(
-        L"NtCreateFile",
-        DesiredAccess,
-        ShareAccess,
-        win32Disposition,
-        win32Options,
-        path.GetPathString());
-
-    PolicyResult policyResult;
-    if (!policyResult.Initialize(path.GetPathString()))
-    {
-        policyResult.ReportIndeterminatePolicyAndSetLastError(opContext);
-        return DETOURS_STATUS_ACCESS_DENIED;
-    }
-
-    bool isDirectoryCreation = CheckIfNtCreateFileOptionsExcludeOpeningFiles(CreateOptions);
-
-    // We start with allow / ignore (no access requested) and then restrict based on read / write (maybe both, maybe neither!)
-    AccessCheckResult accessCheck(RequestedAccess::None, ResultAction::Allow, ReportLevel::Ignore);
-
-    // Note that write operations are quite sneaky, and can perhaps be implied by any of options, dispositions, or desired access.
-    // (consider FILE_DELETE_ON_CLOSE and FILE_OVERWRITE).
-    // If we are operating on a directory, allow access - BuildXL allows accesses to directories (creation/deletion/etc.) always, as long as they are on a readable mount (at least).
-    // TODO: Directory operation through NtCreateFile needs to be reviewed based on olkonone's work.
-    //  - Users can call NtCreateFile directly to create directory.
-    //  - Commit 86e8274b by olkonone changes the way Detours validates directory creation. But the new validation is only applied to CreateDirectoryW.
-    //  - Perhaps the validation should be done in NtCreateFile instead of in CreateDirectoryW.
-    if ((WantsWriteAccess(opContext.DesiredAccess) ||
-        CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
-        CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess)) &&
-        // Force directory checking using path, instead of handle, because the value of *FileHandle is still undefined, i.e., neither valid nor not valid.
-        !IsHandleOrPathToDirectory(INVALID_HANDLE_VALUE, path.GetPathString(), /*treatReparsePointAsFile*/ false, /*ref*/opContext.OpenedFileOrDirectoryAttributes))
-    {
-        error = GetLastError();
-        accessCheck = policyResult.CheckWriteAccess();
-
-        if (accessCheck.ShouldDenyAccess())
-        {
-            const bool maskRead = ShouldDeniedReadsAsNotFound();
-            ReportIfNeeded(accessCheck, opContext, policyResult, accessCheck.DenialError(maskRead));
-            accessCheck.SetLastErrorToDenialError(maskRead);
-            return accessCheck.DenialNtStatus(maskRead);
-        }
-
-        SetLastError(error);
-    }
-
-    // At this point and beyond, we know we are either dealing with a write request that has been approved, or a
-    // read request which may or may not have been approved (due to special exceptions for directories and non-existent files).
-    // It is safe to go ahead and perform the real NtCreateFile() call, and then to reason about the results after the fact.
-
-    // Note that we need to add FILE_SHARE_DELETE to dwShareMode to leverage NTFS hardlinks to avoid copying cache
-    // content, i.e., we need to be able to delete one of many links to a file. Unfortunately, share-mode is aggregated only per file
-    // rather than per-link, so in order to keep unused links delete-able, we should ensure in-use links are delete-able as well.
-    // However, adding FILE_SHARE_DELETE may be unexpected, for example, some unit tests may test for sharing violation. Thus,
-    // we only add FILE_SHARE_DELETE if the file is tracked.
-
-    // We also add FILE_SHARE_READ when it is safe to do so, since some tools accidentally ask for exclusive access on their inputs.
-
-    DWORD desiredAccess = DesiredAccess;
-    DWORD sharedAccess = ShareAccess;
-
-    if (!policyResult.IndicateUntracked())
-    {
-        DWORD readSharingIfNeeded = policyResult.ShouldForceReadSharing(accessCheck) ? FILE_SHARE_READ : 0UL;
-        sharedAccess = sharedAccess | readSharingIfNeeded;
-
-        sharedAccess |= FILE_SHARE_DELETE;
-    }
-
-    // Model W (write-overlay): redirect the open to the process-private backing store
-    // when this path is in the redirect cone, by rewriting ObjectAttributes to an
-    // absolute NT-form backing path (\??\...). Policy/reporting above ran on the
-    // virtual path; only the path handed to the OS is swapped, mirroring the Win32
-    // CreateFileW redirect. This layer is only reached for tools that call NtCreateFile
-    // directly - Win32 opens are redirected one layer up and suppressed here by the
-    // DetouredScope. Empty => open unchanged.
-    POBJECT_ATTRIBUTES effectiveObjectAttributes = ObjectAttributes;
-    UNICODE_STRING overlayNtName;
-    OBJECT_ATTRIBUTES overlayObjectAttributes;
-    std::wstring overlayBackingNt = ResolveOverlayOpenPath(policyResult, DesiredAccess, win32Disposition);
-    if (!overlayBackingNt.empty())
-    {
-        if (overlayBackingNt.compare(0, 4, L"\\\\?\\") == 0)
-        {
-            overlayBackingNt.replace(0, 4, L"\\??\\");
-        }
-        overlayNtName.Buffer = (PWSTR)overlayBackingNt.c_str();
-        overlayNtName.Length = (USHORT)(overlayBackingNt.size() * sizeof(wchar_t));
-        overlayNtName.MaximumLength = (USHORT)((overlayBackingNt.size() + 1) * sizeof(wchar_t));
-        overlayObjectAttributes = *ObjectAttributes;
-        overlayObjectAttributes.RootDirectory = nullptr; // backing path is absolute
-        overlayObjectAttributes.ObjectName = &overlayNtName;
-        effectiveObjectAttributes = &overlayObjectAttributes;
-    }
-
-    NTSTATUS result = Real_NtCreateFile(
-        FileHandle,
-        desiredAccess,
-        effectiveObjectAttributes,
-        IoStatusBlock,
-        AllocationSize,
-        FileAttributes,
-        sharedAccess,
-        CreateDisposition,
-        CreateOptions,
-        EaBuffer,
-        EaLength);
-
-    error = GetLastError();
-
-    if (!NT_SUCCESS(result))
-    {
-        // If we failed, just report. No need to execute anything below.
-        FileReadContext readContext;
-        readContext.InferExistenceFromNtStatus(result);
-        readContext.OpenedDirectory = IsHandleOrPathToDirectory(
-            INVALID_HANDLE_VALUE, // Do not use *FileHandle because even though it is not NT_SUCCESS, *FileHandle can be different from INVALID_HANDLE_VALUE
-            path.GetPathString(),
-            /*treatReparsePointAsFile*/ false,
-            /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
-
-        {
-            if (WantsReadAccess(opContext.DesiredAccess))
-            {
-                // We've now established all of the read context, which can further inform the access decision.
-                // (e.g. maybe we we allow read only if the file doesn't exist).
-                accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
-            }
-            else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
-            {
-                accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
-            }
-        }
-
-        ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result));
-
-        SetLastError(error);
-
-        return result;
-    }
-
-    FileReadContext readContext;
-    readContext.InferExistenceFromNtStatus(result);
-    readContext.OpenedDirectory = IsHandleOrPathToDirectory(*FileHandle, path.GetPathString(), /*treatReparsePointAsFile*/ false, /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
-
-    {
-        if (WantsReadAccess(opContext.DesiredAccess))
-        {
-            // We've now established all of the read context, which can further inform the access decision.
-            // (e.g. maybe we we allow read only if the file doesn't exist).
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
-        }
-        else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
-        {
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
-        }
-    }
-
-    bool isHandleToReparsePoint = (CreateOptions & FILE_OPEN_REPARSE_POINT) != 0;
-    bool shouldReportAccessCheck = true;
-
-    bool hasValidHandle = NT_SUCCESS(result) && !IsNullOrInvalidHandle(*FileHandle);
-
-    // Handle-resolution read fallback (bazel-sandbox-windows). See the detailed rationale in
-    // Detoured_CreateFileW: a denied literal path may be a symlink/junction (or reached through one)
-    // whose real target IS a granted input. NtCreateFile already followed the reparse chain, so
-    // resolve the handle to its final path and re-check policy there; honor the resolved-path policy
-    // if it allows the read. Reads only; name-agnostic; no less hermetic than the literal check.
-    // Only DECLARED inputs (carrying the DeclaredInput marker) are rescued.
-    if (accessCheck.ShouldDenyAccess()
-        && !policyResult.IsExplicitlyBlocked()
-        && hasValidHandle
-        && !WantsWriteAccess(opContext.DesiredAccess)
-        && (WantsReadAccess(opContext.DesiredAccess) || WantsProbeOnlyAccess(opContext.DesiredAccess))
-        && !isHandleToReparsePoint)
-    {
-        wstring resolvedPath;
-        if (DetourGetFinalPathByHandle(*FileHandle, resolvedPath) == ERROR_SUCCESS && !resolvedPath.empty())
-        {
-            PolicyResult resolvedPolicy;
-            if (resolvedPolicy.Initialize(resolvedPath.c_str()))
-            {
-                RequestedReadAccess requested =
-                    WantsReadAccess(opContext.DesiredAccess) ? RequestedReadAccess::Read : RequestedReadAccess::Probe;
-                AccessCheckResult resolvedCheck = resolvedPolicy.CheckReadAccess(requested, readContext);
-                if (!resolvedCheck.ShouldDenyAccess() && resolvedPolicy.IsDeclaredInput())
-                {
-                    Dbg(L"Handle-resolution read fallback: allowing '%s' via resolved target '%s'.",
-                        policyResult.GetCanonicalizedPath().GetPathString(),
-                        resolvedPolicy.GetCanonicalizedPath().GetPathString());
-                    accessCheck = resolvedCheck;
-                }
-            }
-        }
-    }
-
-    if (accessCheck.ShouldDenyAccess())
-    {
-        const bool maskRead = ShouldDeniedReadsAsNotFound();
-        error = accessCheck.DenialError(maskRead);
-
-        if (hasValidHandle)
-        {
-            NtClose(*FileHandle);
-        }
-
-        *FileHandle = INVALID_HANDLE_VALUE;
-        result = accessCheck.DenialNtStatus(maskRead);
-    }
-    else if (hasValidHandle)
-    {
-        HandleType handleType = readContext.OpenedDirectory ? HandleType::Directory : HandleType::File;
-        RegisterHandleOverlay(*FileHandle, accessCheck, policyResult, handleType);
-    }
-
-    if (shouldReportAccessCheck)
-    {
-        ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), error);
-    }
-
-    SetLastError(error);
-
-    return result;
+    return DetoursNtCreateFileCommon(
+        FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+        AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+        CreateOptions, EaBuffer, EaLength, L"NtCreateFile", Real_NtCreateFile);
 }
 
 IMPLEMENTED(Detoured_ZwOpenFile)
@@ -7292,6 +6746,7 @@ BOOL WINAPI Detoured_GetFileInformationByName(
         TryRescueProbeViaDeclaredTarget(FileName, policyResult, fileReadContext, accessCheck);
     }
 
+    const DWORD rawError = reportedError;
     if (accessCheck.ShouldDenyAccess())
     {
         error = accessCheck.DenialError(ShouldDeniedReadsAsNotFound());
@@ -7299,7 +6754,7 @@ BOOL WINAPI Detoured_GetFileInformationByName(
         querySucceeded = FALSE;
     }
 
-    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, error);
+    ReportIfNeeded(accessCheck, fileOperationContext, policyResult, reportedError, rawError);
 
     SetLastError(error);
     return querySucceeded;

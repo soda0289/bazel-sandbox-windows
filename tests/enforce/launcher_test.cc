@@ -151,11 +151,135 @@ TEST_F(EnforceTest, DebugAndTraceDoNotChangeEnforcement) {
     ASSERT_TRUE(Exists(dbgFile));
     std::string dbg = ReadText(dbgFile);
     EXPECT_GT(dbg.size(), 0u);
+    EXPECT_NE(dbg.find("denied accesses: none"), std::string::npos);
     EXPECT_NE(dbg.find("child exit code: 0"), std::string::npos);
     ASSERT_TRUE(Exists(traceFile));
     std::wstring trace = ReadWideText(traceFile);
     EXPECT_GT(trace.size(), 0u);
+    EXPECT_NE(trace.find(L"ALLOW READ "), std::wstring::npos);
     EXPECT_NE(trace.find(L"a.txt"), std::wstring::npos);
+}
+
+// -D (`--sandbox_debug`) suppresses absent search-path misses inside -W while
+// reporting genuine undeclared existing inputs and explicit -b blocks.
+TEST_F(EnforceTest, DebugLogReportsUndeclaredReadAndExplicitBlockWithoutAbsentNoise) {
+    auto ws = NewWorkspace();
+    auto outDir = NewWorkspace();
+    auto aTxt = Join(ws, L"a.txt");
+    auto missingInWs = Join(ws, L"missing_header_candidate.h");
+
+    // 1. Probing a genuinely absent path inside -W must NOT pollute -D with a
+    //    false-positive denial entry (under default --filter-inputs).
+    auto dbgAbsent = Join(outDir, L"dbg_absent.log");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgAbsent,
+                          L"--", ProbePath(), L"read", missingInWs}));
+    std::string absentLog = ReadText(dbgAbsent);
+    EXPECT_NE(absentLog.find("denied accesses: none"), std::string::npos) << absentLog;
+
+    // 2. Reading or probing an existing undeclared workspace file (masked as
+    //    NOT_FOUND by default --filter-inputs) MUST be surfaced in -D across
+    //    Win32 CreateFileW, GetFileAttributesW, and native NtCreateFile.
+    auto dbgUndeclared = Join(outDir, L"dbg_undeclared.log");
+    auto seedTxt = Join(ws, L"seed.txt");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgUndeclared,
+                          L"--", ProbePath(), L"read", seedTxt}));
+    std::string undeclaredLog = ReadText(dbgUndeclared);
+    EXPECT_NE(undeclaredLog.find("denied accesses ("), std::string::npos) << undeclaredLog;
+    EXPECT_NE(undeclaredLog.find("DENY READ "), std::string::npos) << undeclaredLog;
+    EXPECT_NE(undeclaredLog.find("seed.txt"), std::string::npos) << undeclaredLog;
+
+    auto dbgNtRead = Join(outDir, L"dbg_ntread.log");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgNtRead,
+                          L"--", ProbePath(), L"ntread", seedTxt}));
+    std::string ntReadLog = ReadText(dbgNtRead);
+    EXPECT_NE(ntReadLog.find("denied accesses ("), std::string::npos) << ntReadLog;
+    EXPECT_NE(ntReadLog.find("DENY READ "), std::string::npos) << ntReadLog;
+    EXPECT_NE(ntReadLog.find("seed.txt"), std::string::npos) << ntReadLog;
+
+    auto dbgStat = Join(outDir, L"dbg_stat.log");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgStat,
+                          L"--", ProbePath(), L"stat", seedTxt}));
+    std::string statLog = ReadText(dbgStat);
+    EXPECT_NE(statLog.find("denied accesses ("), std::string::npos) << statLog;
+    EXPECT_NE(statLog.find("DENY PROBE "), std::string::npos) << statLog;
+    EXPECT_NE(statLog.find("seed.txt"), std::string::npos) << statLog;
+
+    // 3. An explicit -b block MUST be logged in -D even when the target path
+    //    does not exist on disk.
+    auto dbgBlocked = Join(outDir, L"dbg_blocked.log");
+    auto blockedAbsent = Join(outDir, L"blocked_nonexistent.cfg");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", blockedAbsent, L"-D", dbgBlocked},
+                       {L"read", blockedAbsent}));
+    std::string blockedLog = ReadText(dbgBlocked);
+    EXPECT_NE(blockedLog.find("DENY "), std::string::npos) << blockedLog;
+    EXPECT_NE(blockedLog.find("blocked_nonexistent.cfg"), std::string::npos) << blockedLog;
+}
+
+// -D (`--sandbox_debug`) logs denied writes outside -W as well as denied
+// renames/deletes of real lower files inside --write-overlay.
+TEST_F(EnforceTest, DebugLogReportsDeniedWritesAndOverlayLowerMutation) {
+    auto ws = NewWorkspace();
+    auto outside = NewWorkspace();
+    auto logDir = NewWorkspace();
+
+    // 1. Write outside -W / -w.
+    auto dbgOutside = Join(logDir, L"dbg_outside_write.log");
+    auto outsideTarget = Join(outside, L"escaped_out.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-D", dbgOutside},
+                       {L"write", outsideTarget}));
+    std::string outsideLog = ReadText(dbgOutside);
+    EXPECT_NE(outsideLog.find("DENY WRITE "), std::string::npos) << outsideLog;
+    EXPECT_NE(outsideLog.find("escaped_out.txt"), std::string::npos) << outsideLog;
+
+    // 2. Rename of a real pre-existing workspace file under --write-overlay
+    //    (denied via ResolveOverlayDelete == DenyAccess).
+    auto dbgOverlayRename = Join(logDir, L"dbg_overlay_rename.log");
+    auto seedTxt = Join(ws, L"seed.txt");
+    auto movedTxt = Join(ws, L"seed_moved.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", seedTxt, L"-D", dbgOverlayRename},
+                       {L"rename", seedTxt, movedTxt}));
+    std::string overlayRenameLog = ReadText(dbgOverlayRename);
+    EXPECT_NE(overlayRenameLog.find("DENY WRITE "), std::string::npos) << overlayRenameLog;
+    EXPECT_NE(overlayRenameLog.find("seed.txt"), std::string::npos) << overlayRenameLog;
+}
+
+// -D (`--sandbox_debug`) logs denied Winsock and raw AFD operations across child
+// processes under -N and -n.
+TEST_F(EnforceTest, DebugLogReportsNetworkDenialsAcrossChildProcesses) {
+    auto logDir = NewWorkspace();
+
+    // 1. Grandchild external TCP connect under -N.
+    auto dbgConnect = Join(logDir, L"dbg_net_connect.log");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-N", L"-D", dbgConnect},
+                       {L"spawn", ProbePath(), L"connect", L"8.8.8.8", L"53"}));
+    std::string connectLog = ReadText(dbgConnect);
+    EXPECT_NE(connectLog.find("DENY NET connect 8.8.8.8:53"), std::string::npos)
+        << connectLog;
+
+    // 2. Non-local DNS resolution under -N.
+    auto dbgDns = Join(logDir, L"dbg_net_dns.log");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-N", L"-D", dbgDns},
+                       {L"checklocalname", L"127.leak.invalid"}));
+    std::string dnsLog = ReadText(dbgDns);
+    EXPECT_NE(dnsLog.find("DENY NET "), std::string::npos) << dnsLog;
+    EXPECT_NE(dnsLog.find("127.leak.invalid"), std::string::npos) << dnsLog;
+
+    // 3. Direct AFD device open under -n.
+    auto dbgAfd = Join(logDir, L"dbg_net_afd.log");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-n", L"-D", dbgAfd}, {L"openafd"}));
+    std::string afdLog = ReadText(dbgAfd);
+    EXPECT_NE(afdLog.find("DENY NET "), std::string::npos) << afdLog;
+    EXPECT_NE(afdLog.find("Afd"), std::string::npos) << afdLog;
 }
 
 // -S writes child resource-usage statistics as a tools.protos.ExecutionStatistics

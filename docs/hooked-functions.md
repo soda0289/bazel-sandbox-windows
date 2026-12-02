@@ -16,22 +16,22 @@ the original trampoline, and `DetourAttach()` redirects the function body to
 
 | Module | Hooked functions |
 | --- | ---: |
-| `kernel32.dll` (Win32 file/process API) | 62 |
-| `ntdll.dll` (native syscall layer) | 11 |
-| `advapi32.dll` (EFS encryption API) | 6 |
-| **Total** | **79** |
+| `kernel32.dll` (Win32 file/process API) | 57 |
+| `ntdll.dll` (native syscall layer) | 10 |
+| `ws2_32.dll` (Winsock network policy under `-N` / `-n`) | 15 |
+| **Total** | **67** (82 with `-N`/`-n`) |
 
 Notes on the count:
 
-* 77 functions are hooked unconditionally via the `ATTACH()` macro; 2 more
-  (`GetFileInformationByName`, `CopyFile2`) are resolved dynamically with
-  `GetProcAddress` and hooked only when present (they are Win8+/Win11 APIs and may
-  be absent on older OSes / missing from the import lib). Both are counted under
-  `kernel32.dll` above; at runtime they are resolved preferring `kernelbase.dll`
-  and falling back to `kernel32.dll`.
-* "Owning module" is the DLL that exports the symbol we bind to (`::<Name>`).
-  Many `kernel32.dll` entry points are thin forwarders to `kernelbase.dll`, but we
-  attach to the `kernel32.dll` surface, so that is what is listed.
+* 63 file/process functions are hooked unconditionally via the `ATTACH()` macro;
+  2 (`ZwCreateFile`, `ZwOpenFile`) are attached only when their `ntdll.dll` export
+  address differs from `NtCreateFile` / `NtOpenFile` (avoiding a redundant
+  double-trampoline hop on standard Windows where `Zw*` and `Nt*` alias the same
+  stub); and 2 more (`GetFileInformationByName`, `CopyFile2`) are resolved
+  dynamically with `GetProcAddress` and hooked when present (preferring
+  `kernelbase.dll` and falling back to `kernel32.dll`).
+* Under `-N` (loopback-only) or `-n` (block all network), `src/network_detours.cpp`
+  additionally hooks 15 Winsock entry points in `ws2_32.dll`.
 * **WinDbg exception:** only the four `CreateProcess*` hooks are installed when the
   host process is WinDbg (`GetProcessKind() == WinDbg`); all file hooks below are
   skipped in that case so the debugger is not disturbed. Child processes are still
@@ -47,28 +47,27 @@ the policy, `--filter-inputs`, and `--write-overlay` mechanics referenced below.
 
 ---
 
-## `ntdll.dll` — native syscall layer (11)
+## `ntdll.dll` — native syscall layer (10)
 
 These sit *beneath* the Win32 wrappers and are the real enforcement backstop:
 direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here.
 
 | Function | Role in the sandbox |
 | --- | --- |
-| `NtCreateFile` | Native create/open backstop: read/write policy enforcement + `--write-overlay` redirect for opens that bypass `CreateFileW`. |
-| `NtOpenFile` | As `NtCreateFile` for the open-only native path. |
-| `ZwCreateFile` | `Zw` alias of `NtCreateFile` (same behavior; different export used from kernel-mode-style callers). |
-| `ZwOpenFile` | `Zw` alias of `NtOpenFile`. |
+| `NtCreateFile` | Native create/open backstop: read/write policy enforcement, `--write-overlay` redirect, and `\Device\Afd` block under `-n` (shared `DetoursNtCreateFileCommon`). |
+| `NtOpenFile` | Open-only native path (delegates to `Detoured_NtCreateFile`). |
+| `ZwCreateFile` | `Zw` alias of `NtCreateFile`; attached only if its `ntdll` stub address differs from `NtCreateFile`. |
+| `ZwOpenFile` | `Zw` alias of `NtOpenFile`; attached only if its `ntdll` stub address differs from `NtOpenFile`. |
 | `NtQueryAttributesFile` | Handle-less native attribute probe: masks undeclared inputs as `NOT_FOUND` under `--filter-inputs`. |
 | `NtQueryFullAttributesFile` | As above, full-attribute variant. |
 | `NtQueryDirectoryFile` | Directory enumeration backstop: applies the enumeration input filter (`ApplyEnumerationFilterNt`) and the write-overlay splice (`InsertOverlayEntries`). This is where **all** `FindFirst/FindNext` enumeration is actually virtualized. |
 | `NtQueryDirectoryFileEx` | Modern enumeration successor; same filter + overlay-splice logic. |
-| `ZwQueryDirectoryFile` | `Zw` alias of `NtQueryDirectoryFile`. |
 | `NtClose` | Handle-tracking teardown: keeps the handle→overlay map consistent when tracked handles close (see the `Detoured_NtClose` comment in the source). |
 | `ZwSetInformationFile` | Rename / delete-on-close (`FILE_RENAME_INFORMATION`, `FILE_DISPOSITION`): enforces write policy and applies the overlay redirect to the rename target. |
 
 ---
 
-## `kernel32.dll` — Win32 file & process API (62)
+## `kernel32.dll` — Win32 file & process API (57)
 
 ### Process creation (4)
 
@@ -107,7 +106,7 @@ direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here
 | `GetCurrentDirectoryW` | Reverse-maps an overlay backing-store cwd back to the virtual execroot so an overlay-only working directory is not leaked. |
 | `GetCurrentDirectoryA` | Delegates to the wide hook, then narrows to ANSI (the PEB read has no `Nt*` backstop, so the A variant needs its own hook). |
 
-### Copy / move / replace / delete (23)
+### Copy / move / replace / delete (19)
 
 | Function | Role |
 | --- | --- |
@@ -150,28 +149,29 @@ direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here
 | `CreateDirectoryExW` / `CreateDirectoryExA` | Create-with-template; same. |
 | `RemoveDirectoryW` / `RemoveDirectoryA` | Remove; write policy. |
 
-### Temp files, mappings & misc (7)
+### Pipes, final-path & device IOCTLs (4)
 
 | Function | Role |
 | --- | --- |
-| `GetTempFileNameW` | Creates a uniquely-named temp file → subject to write policy. |
-| `GetTempFileNameA` | Widens + delegates. |
-| `OpenFileMappingW` / `OpenFileMappingA` | Named section open; access reporting. |
-| `OpenFileById` | Open-by-file-ID; policy on the resolved path. |
 | `CreatePipe` | Anonymous pipe creation (tracked for std-handle plumbing). |
 | `GetFinalPathNameByHandleW` | Reverse-maps a resolved handle path from the overlay backing store back to the virtual execroot. |
 | `GetFinalPathNameByHandleA` | Delegates to the wide hook (gated on `--write-overlay`), converts to ANSI. |
-| `DeviceIoControl` | Hooked passthrough (kept attached for reparse/volume IOCTL coverage). |
+| `DeviceIoControl` | Blocks `FSCTL_SET_REPARSE_POINT` on unwritable handles; passes other IOCTLs through. |
 
 ---
 
-## `advapi32.dll` — EFS encryption API (6)
+## `ws2_32.dll` — Winsock network policy under `-N` / `-n` (15)
+
+Attached by `src/network_detours.cpp` only when the manifest sets `NetworkLoopbackOnly` (`-N`) or `NetworkBlockAll` (`-n`):
 
 | Function | Role |
 | --- | --- |
-| `EncryptFileW` / `EncryptFileA` | EFS encrypt-in-place; write policy. |
-| `DecryptFileW` / `DecryptFileA` | EFS decrypt-in-place; write policy. |
-| `OpenEncryptedFileRawW` / `OpenEncryptedFileRawA` | Raw encrypted-file backup/restore open; policy on the target. |
+| `connect` / `WSAConnect` | Enforces loopback-only (`127.0.0.0/8`, `::1`) under `-N` or blocks all connections under `-n`; emits `DENY NET` report on block. |
+| `WSAConnectByNameW` / `WSAConnectByNameA` / `WSAConnectByList` | Hostname/address-list connect variants; loopback-only under `-N`, blocked under `-n`. |
+| `sendto` / `WSASendTo` / `WSASendMsg` | Destination-addressed datagram sends; enforced identically to `connect`. |
+| `WSAIoctl` | Wraps `SIO_GET_EXTENSION_FUNCTION_POINTER` for `WSAID_CONNECTEX` (`ConnectEx`) and `WSAID_WSASENDMSG` (`WSASendMsg`) so extension pointers cannot bypass Winsock hooks. |
+| `bind` | Under `-N`, blocks binding explicit external interface addresses (allowing loopback and wildcard `INADDR_ANY`/`in6addr_any` for local server binding); under `-n`, blocks all binds. |
+| `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` / `GetAddrInfoExA` / `gethostbyname` | Restricts name resolution to loopback literals / `localhost` under `-N` and blocks resolution under `-n`. |
 
 ---
 

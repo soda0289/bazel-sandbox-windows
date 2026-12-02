@@ -2,11 +2,9 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 #pragma once
-#include "UniqueHandle.h"
 #include "DebuggingHelpers.h"
 
 using std::unique_ptr;
-using std::vector;
 using std::string;
 
 // This class injects the payload and the detours DLL into a process. It may
@@ -28,16 +26,10 @@ private:
     // A flag set for 64 bit process
     static bool s_is64BitProcess;
 
-    // Minimum number of handles required. The injector no longer passes any
-    // fixed handles (device map / remote-injector pipe / report pipe were all
-    // removed); only optional "other" handles remain in the wire format.
-    static const uint32_t c_minHandleCount = 0;
-
     static const uint32_t c_buildxlInjectorTag = 0xD031B09E;      // DOMIno BONE
 
     unique_ptr<unsigned char[]> _payload = nullptr;
     uint32_t _payloadSize = 0;
-    vector<HANDLE> _otherHandles;
     string _dllX86;
     string _dllX64;
     GUID _payloadGuid;
@@ -57,40 +49,12 @@ private:
         LockGuard& operator=(LockGuard const &) = delete;
     };
 
-    // Convert uint64 to HANDLE
-    static inline HANDLE Uint64ToHandle(uint64_t value)
-    {
-        if (s_is64BitProcess)
-        {
-            return reinterpret_cast<HANDLE>(value);
-        }
-        else {
-#pragma warning( push )
-#pragma warning( disable: 4312 )
-            return reinterpret_cast<HANDLE>(static_cast<uint32_t>(value & UINT32_MAX));
-#pragma warning( pop )
-        }
-    }
-
-    // Duplicate handle for the specified process and convert the new handle to uint64
-    static inline uint64_t DuplicateHandleToUint64(HANDLE processHandle, HANDLE value)
-    {
-        HANDLE targetValue;
-        if (value == INVALID_HANDLE_VALUE ||
-                !DuplicateHandle(GetCurrentProcess(), value, processHandle, &targetValue, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
-            targetValue = INVALID_HANDLE_VALUE;
-        }
-
-        return HandleToUint64(targetValue);
-    }
-
-    // Given all data, compute the size of the wrapped payload
+    // Given all data, compute the size of the wrapped payload:
+    // [uint32_t size][uint32_t handleCount=0][payload]
     uint32_t inline WrapperSize() const
     {
-        // The data must contain the size, handle count, the handles, and the payload
-        return static_cast<uint32_t>(2 * sizeof(uint32_t) + (c_minHandleCount + _otherHandles.size()) * sizeof(uint64_t) + _payloadSize);
+        return static_cast<uint32_t>(2 * sizeof(uint32_t) + _payloadSize);
     }
-
 
     // Clear the object (free memory, etc.)
     void Clear();
@@ -130,41 +94,17 @@ public:
         return _tag == c_buildxlInjectorTag && _initialized;
     }
 
-    // This method will inject the data stored in the object into the specified process.
-    //   processHandle - the process to inject
-    //   inheritedHandles - when true, all handles are inherited.
-    //                      When false, none or only some handles
-    //                      are inherited. The handles stored in
-    //                      the object need to be duplicated.
-    DWORD LocalInjectProcess(HANDLE processHandle, bool inheritedHandles);
+    // Inject the hook DLL and manifest payload stored in the object into the specified process.
+    DWORD LocalInjectProcess(HANDLE processHandle);
 
-    // Remote injection (WOW64 -> Native64 via a top-of-process-tree server pipe)
-    // was removed with the injector handshake; all injection is now local.
-    DWORD InjectProcess(HANDLE processHandle, bool inheritedHandles)
+    DWORD InjectProcess(HANDLE processHandle, bool /*inheritedHandles*/ = false)
     {
-        return LocalInjectProcess(processHandle, inheritedHandles);
+        return LocalInjectProcess(processHandle);
     }
 
     // No default constructor, no copies
     DetouredProcessInjector() = delete;
     DetouredProcessInjector(const DetouredProcessInjector &) = delete;
     DetouredProcessInjector& operator=(DetouredProcessInjector const &) = delete;
-
-#pragma warning( push )
-#pragma warning( disable: 4302 4310 4311 4826 )
-    // Convert a handle to uint64_t
-    static inline uint64_t HandleToUint64(HANDLE value)
-    {
-        if (s_is64BitProcess)
-        {
-            return static_cast<uint64_t>(reinterpret_cast<int64_t>(value));
-        }
-        else {
-            // Generally we don't want to sign extend the handle, only in case of the INVALID_HANDLE_VALUE. The compiler
-            // helpfully provides a warning when sign-extending pointers, therefore disable above warnings
-            return value == INVALID_HANDLE_VALUE ? (uint64_t)(int64_t)(int32_t)INVALID_HANDLE_VALUE : (uint64_t)value;
-        }
-    }
-#pragma warning( pop )
 };
 

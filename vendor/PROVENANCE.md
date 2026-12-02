@@ -14,13 +14,11 @@ files can be stripped. See the repository `README.md` for why we keep it vendore
 | Local path                 | Upstream path                                  |
 | -------------------------- | ---------------------------------------------- |
 | `detours-services/`        | `Public/Src/Sandbox/Windows/DetoursServices/`  |
-| `sandbox-common/`          | `Public/Src/Sandbox/Common/` (selected headers)|
 
-Only one header is taken from `Common/`: `ReportType.h`. We do **not** vendor
-`Common/FileAccessManifest.{h,cpp}`; the manifest blob is built by our own
-`src/manifest_builder.cpp` instead. (`ConcurrentQueue.h` and
-`FileAccessManifest.h` were previously vendored but are unused and were
-removed.)
+We do **not** vendor `Public/Src/Sandbox/Common/`; the manifest blob is built by
+our own `src/manifest_builder.cpp` instead (`sandbox-common/ReportType.h`,
+`ConcurrentQueue.h`, and `FileAccessManifest.h` were removed post-fork along
+with BuildXL's pipe-delimited report format).
 
 ## Divergence from upstream
 
@@ -633,3 +631,24 @@ report-file append) is deliberately **retained**.
   probe verb: allowed with `-w`, denied without, mirroring the wide `tempfile`
   cases) and `GetVolumePathNameW` (`volumepath` probe verb: read-only volume mount
   query succeeds under the sandbox), in `filesystem_test.cc`. Build + 10/10 pass.
+- **Phase 2 dead-code pruning, NT hook consolidation, and human-readable `-D` /
+  `--trace` denial log** — deleted 8 unreferenced vendored files
+  (`PathTree.{h,cpp}`, `TreeNode.{h,cpp}`, `UniqueHandle.h`, `UtilityHelpers.h`,
+  `MetadataOverrides.{h,cpp}` — inlining 1-line `ScrubShortFileName` into
+  `FileAccessHelpers.h`) plus `vendor/sandbox-common/ReportType.h` (eliminating
+  `vendor/sandbox-common/`). Removed 12 pure passthrough hooks that relied solely
+  on lower-layer `CreateFileW`/`NtCreateFile`/`NtQueryDirectoryFile` enforcement
+  (`OpenFileMappingW/A`, `GetTempFileNameW/A`, `OpenFileById`, `EncryptFileW/A`,
+  `DecryptFileW/A`, `OpenEncryptedFileRawW/A`, `ZwQueryDirectoryFile`), unattached
+  `CloseHandle` and heap/locale globals (`g_invariantLocale`, `Rtl*Heap`), dead
+  `_otherHandles` duplication plumbing in `DetouredProcessInjector`, and 6 unused
+  Win32 `linkopts` in `vendor/BUILD.bazel`. Consolidated duplicate 310-line
+  `Detoured_ZwCreateFile` and `Detoured_NtCreateFile` into
+  `DetoursNtCreateFileCommon` and guarded `ATTACH(ZwCreateFile)` /
+  `ATTACH(ZwOpenFile)` so aliased `ntdll` stubs are not double-detoured. Removed
+  `FileOperationContext::GetNextId()` (`atomic_ulong` `LOCK XADD` per file op),
+  `Id`, `CorrelationId`, and `ReportData`, and replaced BuildXL's 17-column
+  pipe-delimited reporter (`SendReport.{h,cpp}`) with human-readable UTF-16LE
+  `[pid=...] ALLOW|DENY <READ|WRITE|PROBE|NET>` lines, wired into both `--trace`
+  and `-D` (`--sandbox_debug` deduplicated `denied accesses` summary in
+  `src/main.cpp`). Build + 10/10 tests pass.

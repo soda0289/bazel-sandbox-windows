@@ -29,3 +29,10 @@ void ReportFileAccess(
     DWORD error,
     DWORD rawError,
     wchar_t const* filter = nullptr);
+
+// Emits a human-readable network-isolation denial line (`DENY NET <op> <target>`)
+// when unexpected-access reporting (`-D` or `--trace`) is active.
+void ReportNetworkDenial(
+    const wchar_t* operation,
+    const wchar_t* target,
+    unsigned long error);

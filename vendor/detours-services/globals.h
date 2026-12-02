@@ -6,7 +6,6 @@
 #include "DataTypes.h"
 #include "DetouredFunctionTypes.h"
 #include "DetouredProcessInjector.h"
-#include "UtilityHelpers.h"
 #include <vector>
 
 using std::vector;
@@ -66,12 +65,6 @@ extern CreateProcessA_t Real_CreateProcessA;
 extern CreateProcessAsUserW_t Real_CreateProcessAsUserW;
 extern CreateProcessAsUserA_t Real_CreateProcessAsUserA;
 extern CreateFileW_t Real_CreateFileW;
-
-extern RtlFreeHeap_t Real_RtlFreeHeap;
-extern RtlAllocateHeap_t Real_RtlAllocateHeap;
-extern RtlReAllocateHeap_t Real_RtlReAllocateHeap;
-extern VirtualAlloc_t Real_VirtualAlloc;
-
 extern CreateFileA_t Real_CreateFileA;
 extern GetVolumePathNameW_t Real_GetVolumePathNameW;
 extern GetFileAttributesA_t Real_GetFileAttributesA;
@@ -80,7 +73,6 @@ extern GetCurrentDirectoryW_t Real_GetCurrentDirectoryW;
 extern GetCurrentDirectoryA_t Real_GetCurrentDirectoryA;
 extern GetFileAttributesExW_t Real_GetFileAttributesExW;
 extern GetFileAttributesExA_t Real_GetFileAttributesExA;
-extern CloseHandle_t Real_CloseHandle;
 
 extern GetFileInformationByHandle_t Real_GetFileInformationByHandle;
 extern GetFileInformationByHandleEx_t Real_GetFileInformationByHandleEx;
@@ -117,23 +109,12 @@ extern FindFirstFileExA_t Real_FindFirstFileExA;
 extern FindNextFileA_t Real_FindNextFileA;
 extern FindNextFileW_t Real_FindNextFileW;
 extern FindClose_t Real_FindClose;
-extern OpenFileMappingW_t Real_OpenFileMappingW;
-extern OpenFileMappingA_t Real_OpenFileMappingA;
-extern GetTempFileNameW_t Real_GetTempFileNameW;
-extern GetTempFileNameA_t Real_GetTempFileNameA;
 extern CreateDirectoryW_t Real_CreateDirectoryW;
 extern CreateDirectoryA_t Real_CreateDirectoryA;
 extern CreateDirectoryExW_t Real_CreateDirectoryExW;
 extern CreateDirectoryExA_t Real_CreateDirectoryExA;
 extern RemoveDirectoryW_t Real_RemoveDirectoryW;
 extern RemoveDirectoryA_t Real_RemoveDirectoryA;
-extern DecryptFileW_t Real_DecryptFileW;
-extern DecryptFileA_t Real_DecryptFileA;
-extern EncryptFileW_t Real_EncryptFileW;
-extern EncryptFileA_t Real_EncryptFileA;
-extern OpenEncryptedFileRawW_t Real_OpenEncryptedFileRawW;
-extern OpenEncryptedFileRawA_t Real_OpenEncryptedFileRawA;
-extern OpenFileById_t Real_OpenFileById;
 extern GetFinalPathNameByHandleW_t Real_GetFinalPathNameByHandleW;
 extern GetFinalPathNameByHandleA_t Real_GetFinalPathNameByHandleA;
 
@@ -147,7 +128,6 @@ extern ZwCreateFile_t Real_ZwCreateFile;
 extern ZwOpenFile_t Real_ZwOpenFile;
 extern NtQueryDirectoryFile_t Real_NtQueryDirectoryFile;
 extern NtQueryDirectoryFileEx_t Real_NtQueryDirectoryFileEx;
-extern ZwQueryDirectoryFile_t Real_ZwQueryDirectoryFile;
 extern ZwSetInformationFile_t Real_ZwSetInformationFile;
 
 extern CreatePipe_t Real_CreatePipe;

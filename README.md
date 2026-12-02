@@ -42,24 +42,23 @@ Two binaries are produced:
 
 | Binary                | Role |
 |-----------------------|------|
-| `DetoursServices.dll` | The hook DLL injected into every sandboxed child. Contains the ~70 detoured file-system APIs and the policy-search engine. |
+| `DetoursServices.dll` | The hook DLL injected into every sandboxed child. Contains the 67 detoured file-system/process APIs (plus 15 Winsock hooks when `-N`/`-n` is active) and the policy-search engine. |
 | `BazelSandbox.exe`     | The launcher. Parses options, builds the file-access manifest, and injects the DLL into a suspended child using **upstream Detours directly** (`DetourCreateProcessWithDllEx` + `DetourCopyPayloadToProcess`), then waits for it. No BuildXL code is linked into the launcher. |
 
 ### What was reimplemented vs. vendored
 
 * **Vendored** (`vendor/detours-services/`): the DetoursServices C++ engine from
   BuildXL — the detoured functions, `PolicySearch`, `CanonicalizedPath`,
-  `DetouredProcessInjector`, `StringOperations`, etc. Kept essentially verbatim;
-  the only local additions are two small hooks that call into
-  `src/network_detours.*` (attach the Winsock detours at DLL load, and deny
-  `\Device\Afd` socket creation under `-n`). The exact upstream commit, the full
-  list of files, and the two-file diff are recorded in
+  `DetouredProcessInjector`, `StringOperations`, etc., pruned of BuildXL-only
+  dead subsystems post-fork. The original upstream commit, file map, and
+  post-fork pruning log are recorded in
   [`vendor/PROVENANCE.md`](vendor/PROVENANCE.md) (+ `vendor/detours-services.patch`).
+* **Overlay & enumeration engine** (`src/overlay_engine.{h,cpp}`,
+  `src/enumeration_filter.cpp`): project-owned `--write-overlay` backing-store
+  redirection and `--filter-inputs` directory-enumeration filtering/splicing.
 * **Network sandboxing** (`src/network_detours.{h,cpp}`): the `-N`/`-n` Winsock
   detours (built as a separate static lib so it can include `<winsock2.h>`
   before `<windows.h>`).
-* **Vendored** (`vendor/sandbox-common/`): the handful of shared BuildXL headers
-  the engine needs (`ReportType.h`, ...).
 * **Reimplemented natively** (`src/manifest_builder.{h,cpp}`): BuildXL's C#
   `FileAccessManifest` blob serializer, including the open-addressing path
   hash-tree the DLL searches at runtime. The path hash (FNV-1 over normalized
@@ -97,12 +96,9 @@ Two binaries are produced:
   timestamps.
 * **utf8proc** — a macOS-only dependency of the engine, never used on Windows.
   On Windows the engine's paths are UTF-16 (`wchar_t`) end to end and case
-  folding uses `_towupper_l` with the invariant locale, exactly as in BuildXL;
-  utf8proc is only referenced under `MAC_OS_LIBRARY`/`MAC_OS_SANDBOX`. Dropping
-  it therefore changes nothing on Windows. (One consequence of the invariant
-  `_towupper_l` — non-ASCII case-insensitivity — is characterized under
-  [Known limitations](#known-limitations); it is inherited from BuildXL, not a
-  result of dropping utf8proc.)
+  folding uses Win32 `CharUpperW` (matching `LCMapStringEx` invariant uppercase
+  in `manifest_builder.cpp`) across both ASCII and non-ASCII BMP code points;
+  utf8proc was only referenced under `MAC_OS_LIBRARY`/`MAC_OS_SANDBOX`.
 
 For a detailed map of how the vendored engine is wired together — the
 bootstrap↔hooks contract, the policy/report facade, and exactly which
@@ -317,13 +313,16 @@ restricted:
   resolution); connections to any external address are blocked.
 * `-n` blocks **all** network access, loopback included.
 
-Enforcement is implemented by detouring Winsock (`connect`, `WSAConnect`,
-`sendto`, `WSASendTo`, `bind`, `getaddrinfo`/`GetAddrInfoW`, `gethostbyname`) in
-the injected DLL. Under `-n` we additionally deny opening the `\Device\Afd`
-socket device in the `NtCreateFile`/`ZwCreateFile` hooks, so even code that
-bypasses `ws2_32` and talks to AFD directly cannot create a socket. Like the
-file policy, the network policy propagates to the whole process tree (it is
-carried in an inherited `BAZEL_SANDBOX_NETWORK` environment variable).
+Enforcement is implemented by detouring 15 Winsock entry points (`connect`,
+`WSAConnect`, `WSAConnectByNameW/A`, `WSAConnectByList`, `sendto`, `WSASendTo`,
+`WSASendMsg`, `WSAIoctl` `ConnectEx`/`WSASendMsg`, `bind`,
+`getaddrinfo`/`GetAddrInfoW`/`GetAddrInfoExW/A`, `gethostbyname`) in the
+injected DLL. Under `-n` we additionally deny opening the `\Device\Afd` socket
+device in the `NtCreateFile`/`ZwCreateFile` hooks, so even code that bypasses
+`ws2_32` and talks to AFD directly cannot create a socket. Like the file policy,
+the network policy is carried immutably in the `FileAccessManifest` payload and
+propagates to the whole process tree (child environment modifications cannot
+relax it).
 
 This is a **cooperative, per-process** boundary (the same trust model as the
 file-access enforcement): it reliably contains build actions that reach the
@@ -337,35 +336,40 @@ boundary, a kernel-enforced mechanism (WFP, AppContainer) would be required.
 Two optional flags help diagnose sandbox problems. They are independent and can
 be used together.
 
-* **`-D <file>`** writes **launcher-side diagnostics** — what *the sandbox
-  wrapper* did: the resolved working directory, tool, and DLL paths, the network
-  policy, each manifest policy scope (`scope na/ro/rw: <path>`), the manifest
-  size, the child PID, and the child's exit code (or a timeout/failure note).
-  This mirrors Bazel's `linux-sandbox -D <file>` (which likewise records the
-  sandbox's own setup). It does **not** record the child's file accesses.
-
-* **`--trace <file>`** writes a **per-access report** — what the *sandboxed
-  process* (and every descendant) touched. This turns on the vendored engine's
-  reporting channel (otherwise fully inert): the launcher sets the report flags
-  and names the file in the manifest, and the injected DLL opens it and appends
-  one line per intercepted operation. It is the fastest way to answer "why was
-  this access denied?". Enabling it does **not** change enforcement decisions —
-  it only adds logging.
-
-  The launcher truncates the trace file at startup; the DLL then appends. Output
-  is BuildXL's native report-line format, encoded as **UTF-16LE** (no BOM). Each
-  file-access line looks like:
+* **`-D <file>`** (`--sandbox_debug` in Bazel) writes **launcher diagnostics and
+  a human-readable denial summary** — what *the sandbox wrapper* configured
+  (resolved working directory, tool, and DLL paths, network policy, each
+  manifest scope `scope na/ro/rw: <path>`, manifest size, child PID, exit code)
+  followed by a deduplicated summary of **denied file and network accesses**
+  across the entire child process tree:
 
   ```
-  <type>,<Operation>:<pid>|<id>|<corrId>|<access>|<status>|<explicit>|<error>|<rawError>|<usn>|<desiredAccess>|<shareMode>|<creationDisposition>|<flagsAndAttributes>|<openedAttrs>|<pathId>|<path>|<filter>
+  denied accesses (2 unique, 3 total):
+    DENY READ CreateFileW C:\work\undeclared.txt (err=2) (x2)
+    DENY NET connect 93.184.216.34:443 (err=10013)
   ```
 
-  The most useful fields are `Operation` (e.g. `CreateFile`,
-  `GetFileAttributes`), `access` (the requested access class), `status`
-  (`1`=allowed, `2`=denied), and the final `path`. Because reports arrive from
-  every process in the tree appending to one file, lines from concurrent
-  grandchildren can interleave; treat `--trace` as a debugging aid, not a
-  machine-parsed audit log.
+  When no operations were blocked, `-D` records `denied accesses: none`. To keep
+  `-D` actionable, harmless search-path misses for *non-existent* paths inside
+  `-W` are suppressed unless the path falls under an explicit `-b` block.
+
+* **`--trace <file>`** writes a **full per-access report** — both allowed and
+  denied file operations plus network denials across every process in the tree.
+  Enabling `--trace` (or `-D`) does **not** change enforcement decisions — it
+  only adds logging.
+
+  The launcher truncates the trace file at startup; the DLL then appends
+  human-readable **UTF-16LE** lines (no BOM):
+
+  ```
+  [pid=1234] ALLOW READ CreateFileW C:\work\in.txt (err=0)
+  [pid=1234] DENY WRITE CreateFileW C:\outside\bad.txt (err=5)
+  [pid=1234] DENY NET connect 93.184.216.34:443 (err=10013)
+  ```
+
+  Because reports arrive from every process in the tree appending to one file,
+  lines from concurrent grandchildren can interleave; treat `--trace` as a
+  debugging aid, not a machine-parsed audit log.
 
 ### Resource statistics: `-S`
 
@@ -480,15 +484,15 @@ The categories:
     (skipped otherwise). The engine enforces on the path *as requested*, not the
     resolved target.
   * **`limitations`** — characterization of the **known limitations** below:
-    directory enumeration is asserted *un*-enforced; the long-path / 8.3
-    short-name behaviors are pinned (short-name results are reported as `NOTE`
-    observations because they vary by volume); and **non-ASCII case folding** is
-    pinned in both directions (ASCII control, non-ASCII over-deny, and the
-    security-relevant non-ASCII `-b` under-deny). It also proves the > `MAX_PATH`
-    over-deny is *child-side*: a long-path-aware probe (`probe_lpa`) passes the
-    same raw >260 path and is enforced correctly (allow + deny both hold). It also
-    pins the **reparse-point escape** (a junction inside a `-w` scope reaching an
-    out-of-scope target, which a direct access is denied).
+    directory enumeration is asserted *un*-enforced in bare permissive mode; the
+    long-path / 8.3 short-name behaviors are pinned (short-name results are
+    recorded as test properties because they vary by volume); and invariant
+    Unicode case folding (`café` / `CAFÉ`) is verified across `-r` and `-b`. It
+    also proves the > `MAX_PATH` over-deny is *child-side*: a long-path-aware
+    probe (`probe_lpa`) passes the same raw >260 path and is enforced correctly
+    (allow + deny both hold). It also pins the **reparse-point escape** (a
+    junction inside a `-w` scope reaching an out-of-scope target, which a direct
+    access denies).
 
 ## Known limitations
 
@@ -542,29 +546,14 @@ bypassed by a normal long path — they are edge cases:
   `--filter-inputs` via the `DeclaredInput` marker bit (see
   [`docs/design/detours-input-filtering.md`](docs/design/detours-input-filtering.md)), so
   declared inputs stay visible while undeclared ones do not leak.
-* **Case-insensitive matching is ASCII-only.** Path fragments are upper-cased
-  with `_towupper_l` under the invariant locale, which folds `a`–`z` but not
-  non-ASCII letters, so a non-ASCII path is matched **case-sensitively**. NTFS,
-  by contrast, is case-insensitive for those characters. This produces an
-  over-deny (a differently-cased `-r`/`-w` scope stops matching) and, more
-  importantly, an **under-deny**: a `-b` block on `…\CAFÉ` is bypassed by
-  accessing `…\café`. Exact-case non-ASCII paths are enforced correctly. This
-  behavior is inherited verbatim from BuildXL's Windows engine (it also uses
-  `_towupper_l`, never utf8proc, on Windows).
 * **Only 64-bit child processes are sandboxed.** This project builds a single
-  x64 `DetoursServices.dll`, and the launcher injects it into the child (and the
-  manifest carries it in both the x86 and x64 DLL slots). The vendored engine
-  *has* the WOW64 machinery to inject a matching-bitness DLL into a differently
-  bitted child, but no x86 DLL is provided, so a **32-bit** child cannot load the
-  x64 hook DLL. Rather than let that fail late (a blocking hard-error dialog and
-  an unenforced child), the launcher **fails closed up front**: it reads the
-  target's PE machine type and refuses any non-x64 target with a clear message
-  and exit code **3**, before spawning anything (so there is no injection and no
-  dialog). Bazel's Windows toolchains are
-  64-bit, so this has not mattered in practice; supporting 32-bit tools would
-  require also building an x86 `DetoursServices.dll` and pointing the manifest's
-  x86 slot at it. (A 32-bit *grandchild* spawned by an x64 tool is a residual
-  gap the up-front check cannot see; it is bounded by the same missing x86 DLL.)
+  x64 `DetoursServices.dll`, and the launcher injects it into the child (leaving
+  the manifest's x86 DLL slot empty). Rather than let a 32-bit process run
+  unenforced or trigger a loader error, both the launcher (up front, exit code
+  **3**) and child-process `CreateProcess*` hooks fail closed on 32-bit targets.
+  Bazel's Windows toolchains are 64-bit, so this has not mattered in practice;
+  supporting 32-bit tools would require building an x86 `DetoursServices.dll`
+  and populating the manifest's x86 slot.
 
 ## Layout
 
@@ -587,6 +576,8 @@ docs/
 src/
   main.cpp                launcher (options, manifest, Detours injection, waiting)
   manifest_builder.{h,cpp} native FileAccessManifest blob + path hash-tree
+  overlay_engine.{h,cpp}  Model W write-overlay redirection & staging helpers
+  enumeration_filter.cpp  --filter-inputs directory-enumeration filter & splice
   network_detours.{h,cpp} Winsock detours for -N/-n network sandboxing
   detours_compat.h        no-op DetourInit() shim for upstream Detours
   dll_export_anchor.cpp   ensures DetoursServices.dll has an export for injection
@@ -601,11 +592,9 @@ tests/
     *_test.cc               per-category allow/deny scenarios (one TEST_F each)
 vendor/
   BUILD.bazel             //vendor:detours_services cc_library (the vendored engine)
-  detours-services/       vendored BuildXL DetoursServices engine (+ small hooks
-                          for network init and \Device\Afd hardening)
-  sandbox-common/         vendored BuildXL shared headers (ReportType.h, ...)
+  detours-services/       vendored BuildXL DetoursServices engine (pruned post-fork)
   PROVENANCE.md           upstream commit, file map, and divergence notes
-  detours-services.patch  the exact diff vs upstream (applies to a BuildXL checkout)
+  detours-services.patch  historical baseline diff vs upstream BuildXL
 integration/
   bazel-windows-sandbox.patch  Java-host patch completing Bazel's windows-sandbox
                           runner (targets recent Bazel master); build a bazel-dev.exe with it

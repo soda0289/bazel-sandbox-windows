@@ -31,10 +31,18 @@ NetworkPolicy GetNetworkPolicy();
 // creation is only denied outright when ALL network is blocked.
 inline bool IsAllNetworkBlocked() { return GetNetworkPolicy() == NetworkPolicy::BlockAll; }
 
+// Optional callback invoked whenever a Winsock call is denied by the active
+// network policy (-N / -n). Receives the API name, a formatted target endpoint
+// or hostname, and the Winsock error code.
+using NetworkDenialCallback = void (*)(const wchar_t* operation,
+                                       const wchar_t* target,
+                                       unsigned long error);
+
 // Stores the manifest-supplied policy and (if restricted) attaches the Winsock
 // detours in their own Detour transaction. Returns false if attaching fails so
 // DllProcessAttach fails closed rather than running with partial hooks.
-bool InitializeAndAttachNetworkDetours(NetworkPolicy policy);
+bool InitializeAndAttachNetworkDetours(NetworkPolicy policy,
+                                       NetworkDenialCallback onDeny = nullptr);
 
 // True if the given NT object path names the Ancillary Function Driver (AFD),
 // i.e. the kernel device Winsock opens to create a socket. Matches, case

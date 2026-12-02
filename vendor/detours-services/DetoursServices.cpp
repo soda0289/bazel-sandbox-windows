@@ -29,6 +29,7 @@
 #include "HandleOverlay.h"
 #include "DetouredProcessInjector.h"
 #include "SendReport.h"
+#include "SendReport.h"
 #include "locale.h"
 
 // BazelSandbox network sandboxing (-N / -n). Winsock-free interface; the actual
@@ -95,19 +96,6 @@ extern "C" {
         _In_     ULONG                  QueryFlags,
         _In_opt_ PUNICODE_STRING        FileName);
 
-    NTSTATUS NTAPI ZwQueryDirectoryFile(
-        _In_     HANDLE                 FileHandle,
-        _In_opt_ HANDLE                 Event,
-        _In_opt_ PIO_APC_ROUTINE        ApcRoutine,
-        _In_opt_ PVOID                  ApcContext,
-        _Out_    PIO_STATUS_BLOCK       IoStatusBlock,
-        _Out_    PVOID                  FileInformation,
-        _In_     ULONG                  Length,
-        _In_     FILE_INFORMATION_CLASS FileInformationClass,
-        _In_     BOOLEAN                ReturnSingleEntry,
-        _In_opt_ PUNICODE_STRING        FileName,
-        _In_     BOOLEAN                RestartScan);
-
     // Handle-less metadata probes (used by the image loader / LoadLibrary and other
     // callers). FileInformation is declared PVOID so we don't depend on
     // FILE_BASIC_INFORMATION / FILE_NETWORK_OPEN_INFORMATION from the SDK headers.
@@ -145,15 +133,12 @@ as UTF-8 lines via SendReport.cpp.
 
 using std::string;
 using std::vector;
-using std::unordered_set;
 using std::unique_ptr;
 using std::make_unique;
 
 // ----------------------------------------------------------------------------
 // GLOBALS
 // ----------------------------------------------------------------------------
-
-_locale_t g_invariantLocale;
 
 DWORD g_currentProcessId;
 
@@ -187,12 +172,6 @@ CreateProcessA_t Real_CreateProcessA;
 CreateProcessAsUserW_t Real_CreateProcessAsUserW;
 CreateProcessAsUserA_t Real_CreateProcessAsUserA;
 CreateFileW_t Real_CreateFileW;
-
-RtlFreeHeap_t Real_RtlFreeHeap;
-RtlAllocateHeap_t Real_RtlAllocateHeap;
-RtlReAllocateHeap_t Real_RtlReAllocateHeap;
-VirtualAlloc_t Real_VirtualAlloc;
-
 CreateFileA_t Real_CreateFileA;
 GetVolumePathNameW_t Real_GetVolumePathNameW;
 GetFileAttributesA_t Real_GetFileAttributesA;
@@ -201,7 +180,6 @@ GetCurrentDirectoryW_t Real_GetCurrentDirectoryW;
 GetCurrentDirectoryA_t Real_GetCurrentDirectoryA;
 GetFileAttributesExW_t Real_GetFileAttributesExW;
 GetFileAttributesExA_t Real_GetFileAttributesExA;
-CloseHandle_t Real_CloseHandle;
 
 CopyFileW_t Real_CopyFileW;
 CopyFileA_t Real_CopyFileA;
@@ -237,23 +215,12 @@ FindClose_t Real_FindClose;
 GetFileInformationByHandleEx_t Real_GetFileInformationByHandleEx;
 GetFileInformationByHandle_t Real_GetFileInformationByHandle;
 SetFileInformationByHandle_t Real_SetFileInformationByHandle;
-OpenFileMappingW_t Real_OpenFileMappingW;
-OpenFileMappingA_t Real_OpenFileMappingA;
-GetTempFileNameW_t Real_GetTempFileNameW;
-GetTempFileNameA_t Real_GetTempFileNameA;
 CreateDirectoryW_t Real_CreateDirectoryW;
 CreateDirectoryA_t Real_CreateDirectoryA;
 CreateDirectoryExW_t Real_CreateDirectoryExW;
 CreateDirectoryExA_t Real_CreateDirectoryExA;
 RemoveDirectoryW_t Real_RemoveDirectoryW;
 RemoveDirectoryA_t Real_RemoveDirectoryA;
-DecryptFileW_t Real_DecryptFileW;
-DecryptFileA_t Real_DecryptFileA;
-EncryptFileW_t Real_EncryptFileW;
-EncryptFileA_t Real_EncryptFileA;
-OpenEncryptedFileRawW_t Real_OpenEncryptedFileRawW;
-OpenEncryptedFileRawA_t Real_OpenEncryptedFileRawA;
-OpenFileById_t Real_OpenFileById;
 GetFinalPathNameByHandleW_t Real_GetFinalPathNameByHandleW;
 GetFinalPathNameByHandleA_t Real_GetFinalPathNameByHandleA;
 
@@ -267,7 +234,6 @@ ZwCreateFile_t Real_ZwCreateFile;
 ZwOpenFile_t Real_ZwOpenFile;
 NtQueryDirectoryFile_t Real_NtQueryDirectoryFile;
 NtQueryDirectoryFileEx_t Real_NtQueryDirectoryFileEx;
-ZwQueryDirectoryFile_t Real_ZwQueryDirectoryFile;
 ZwSetInformationFile_t Real_ZwSetInformationFile;
 
 CreatePipe_t Real_CreatePipe;
@@ -562,7 +528,6 @@ static bool DllProcessAttach()
         return false;
     }
 
-    g_invariantLocale = _wcreate_locale(LC_CTYPE, L"");
     InitializeHandleOverlay();
 
 #define ATTACH(Name) \
@@ -673,33 +638,32 @@ static bool DllProcessAttach()
             ATTACH(FindNextFileW);
             ATTACH(FindNextFileA);
             ATTACH(FindClose);
-            ATTACH(OpenFileMappingW);
-            ATTACH(OpenFileMappingA);
-            ATTACH(GetTempFileNameW);
-            ATTACH(GetTempFileNameA);
             ATTACH(CreateDirectoryW);
             ATTACH(CreateDirectoryA);
             ATTACH(CreateDirectoryExW);
             ATTACH(CreateDirectoryExA);
             ATTACH(RemoveDirectoryW);
             ATTACH(RemoveDirectoryA);
-            ATTACH(DecryptFileW);
-            ATTACH(DecryptFileA);
-            ATTACH(EncryptFileW);
-            ATTACH(EncryptFileA);
-            ATTACH(OpenEncryptedFileRawW);
-            ATTACH(OpenEncryptedFileRawA);
-            ATTACH(OpenFileById);
 
             ATTACH(NtCreateFile);
             ATTACH(NtOpenFile);
             ATTACH(NtQueryAttributesFile);
             ATTACH(NtQueryFullAttributesFile);
-            ATTACH(ZwCreateFile);
-            ATTACH(ZwOpenFile);
+            // In user-mode ntdll.dll, ZwCreateFile/ZwOpenFile normally alias the
+            // exact same syscall stub address as NtCreateFile/NtOpenFile; skip
+            // chaining a redundant second trampoline when they match.
+            if (reinterpret_cast<PVOID>(::ZwCreateFile) != reinterpret_cast<PVOID>(::NtCreateFile)) {
+                ATTACH(ZwCreateFile);
+            } else {
+                Real_ZwCreateFile = Real_NtCreateFile;
+            }
+            if (reinterpret_cast<PVOID>(::ZwOpenFile) != reinterpret_cast<PVOID>(::NtOpenFile)) {
+                ATTACH(ZwOpenFile);
+            } else {
+                Real_ZwOpenFile = Real_NtOpenFile;
+            }
             ATTACH(NtQueryDirectoryFile);
             ATTACH(NtQueryDirectoryFileEx);
-            ATTACH(ZwQueryDirectoryFile);
             // See comments in DetorsFunctions.cpp
             // on the Detoured_NtClose for more information 
             // on this function.
@@ -746,7 +710,11 @@ static bool DllProcessAttach()
     } else if (CheckNetworkLoopbackOnly(g_fileAccessManifestExtraFlags)) {
         netPolicy = bazelsandbox::NetworkPolicy::LoopbackOnly;
     }
-    if (!bazelsandbox::InitializeAndAttachNetworkDetours(netPolicy)) {
+    bazelsandbox::NetworkDenialCallback netDenyCb =
+        CheckReportAllFileUnexpectedAccesses(g_fileAccessManifestFlags)
+            ? &ReportNetworkDenial
+            : nullptr;
+    if (!bazelsandbox::InitializeAndAttachNetworkDetours(netPolicy, netDenyCb)) {
         Dbg(L"Failed to attach Winsock network detours.");
         return false;
     }

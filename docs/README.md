@@ -22,9 +22,9 @@ to build it. Use this folder for the deeper design, comparison, and testing docs
   bits `BazelSandbox` actually uses from the vendored code.
 * **Every Windows API we intercept** →
   [`hooked-functions.md`](hooked-functions.md). The authoritative, module-grouped
-  reference of all 79 detoured `kernel32.dll` / `ntdll.dll` / `advapi32.dll`
-  functions, each with its role in the sandbox, mirroring the `ATTACH()` table in
-  `DetoursServices.cpp`.
+  reference of all 67 detoured `kernel32.dll` / `ntdll.dll` file & process
+  functions (plus the 15 `ws2_32.dll` Winsock hooks when `-N`/`-n` is active),
+  mirroring the `ATTACH()` tables in `DetoursServices.cpp` and `src/network_detours.cpp`.
 
 ## `design/` — how it's built and why
 

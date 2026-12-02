@@ -37,18 +37,14 @@ void DetouredProcessInjector::Clear()
     _initialized = false;
     _payload.reset(nullptr);
     _payloadSize = 0;
-    _otherHandles.clear();
     _dllX64.clear();
     _dllX86.clear();
 }
 
-// Initialize object with the payload wrapper that has the following data:
-// uint32_t size - the size of the block
-// uint32_t handleCount - the number of handles
-// uint64_t handles - handles passed from the parent. All of these are
-//                    "other" handles now; the fixed device-map / remote-injector
-//                    / report pipe handles were removed (hard fork).
-// payload
+// Initialize object with the payload wrapper that has the following layout:
+// uint32_t size        - total byte size of the block (CODESYNC: src/main.cpp)
+// uint32_t handleCount - number of uint64_t handle slots (0 in BazelSandbox)
+// payload              - serialized FileAccessManifest bytes
 bool DetouredProcessInjector::Init(LPCBYTE payloadWrapper, std::wstring& errorMessage, _Out_ LPCBYTE* payload, _Out_ uint32_t& payloadSize)
 {
     errorMessage = L"";
@@ -70,62 +66,29 @@ bool DetouredProcessInjector::Init(LPCBYTE payloadWrapper, std::wstring& errorMe
     }
 
     const uint32_t *data = reinterpret_cast<const uint32_t *>(payloadWrapper);
-    uint32_t size = *data;
-    data++;
-
-    // The data must at least contain the size, handle count, and the
-    // minimum number of handles.
-    if (!(size >= 2 * sizeof(uint32_t) + c_minHandleCount * sizeof(uint64_t))) 
+    uint32_t size = *data++;
+    if (size < 2 * sizeof(uint32_t))
     {
-        errorMessage = L"Payload has incorrect size: ";
-        errorMessage += std::to_wstring(size);
-
+        errorMessage = L"Payload has incorrect size: " + std::to_wstring(size);
         return false;
     }
-
-    assert(size >= 2 * sizeof(uint32_t) + c_minHandleCount * sizeof(uint64_t));
     size -= 2 * sizeof(uint32_t);
 
-    // Copy known handles
-    uint32_t handleCount = *data;
-    data++;
-
-    if (!(handleCount >= c_minHandleCount && size >= handleCount * sizeof(uint64_t)))
+    uint32_t handleCount = *data++;
+    if (size < handleCount * sizeof(uint64_t))
     {
-        errorMessage = L"Payload has incorrect handle count or size: (handleCount: ";
-        errorMessage += std::to_wstring(handleCount);
-        errorMessage += L", size: ";
-        errorMessage += std::to_wstring(size);
-        errorMessage += L")";
-
+        errorMessage = L"Payload has incorrect handle count or size: (handleCount: " +
+                       std::to_wstring(handleCount) + L", size: " + std::to_wstring(size) + L")";
         return false;
     }
 
-    assert(handleCount >= c_minHandleCount && size >= handleCount * sizeof(uint64_t));
-    const uint64_t *handles = reinterpret_cast<const uint64_t *>(data);
-
-    // Compute the size remaining after the handles are copied
+    const LPCBYTE payloadStart = reinterpret_cast<LPCBYTE>(data) + handleCount * sizeof(uint64_t);
     size -= handleCount * sizeof(uint64_t);
-
-    handleCount -= c_minHandleCount;
-
-    // Copy other handles
-    if (handleCount == 0)
-    {
-        _otherHandles.clear();
-    }
-    else {
-        while (handleCount--)
-        {
-            _otherHandles.push_back(Uint64ToHandle(*handles++));
-        }
-    }
 
     // Copy payload immediately only if this process is not WOW64 process.
     if (!s_isWow64Process)
     {
         _payloadSize = size;
-
         if (size == 0)
         {
             _payload = nullptr;
@@ -133,7 +96,7 @@ bool DetouredProcessInjector::Init(LPCBYTE payloadWrapper, std::wstring& errorMe
         else
         {
             _payload = make_unique<unsigned char[]>(size);
-            memcpy_s(_payload.get(), size, handles, size);
+            memcpy_s(_payload.get(), size, payloadStart, size);
         }
 
         *payload = _payload.get();
@@ -141,7 +104,7 @@ bool DetouredProcessInjector::Init(LPCBYTE payloadWrapper, std::wstring& errorMe
     }
     else
     {
-        *payload = (LPCBYTE)handles;
+        *payload = payloadStart;
         payloadSize = size;
     }
 
@@ -171,7 +134,7 @@ void DetouredProcessInjector::SetPayload(LPCBYTE payload, uint32_t payloadSize)
 }
 
 
-DWORD DetouredProcessInjector::LocalInjectProcess(HANDLE processHandle, bool inheritedHandles)
+DWORD DetouredProcessInjector::LocalInjectProcess(HANDLE processHandle)
 {
     LockGuard lock(_injectorLock);
 
@@ -188,33 +151,19 @@ DWORD DetouredProcessInjector::LocalInjectProcess(HANDLE processHandle, bool inh
     {
         DWORD err = GetLastError();
         Dbg(L"DetouredProcessInjector::LocalInjectProcess: Failed to inject %S from %s process into %s process (error code: 0x%08x)",
-              dll, s_isWow64Process ? L"WOW64" : L"Native", isWow64Process(processHandle) ? L"WOW64" : L"Native", (int)err);
+              dll, s_isWow64Process ? L"WOW64" : L"Native", childIsWow64 ? L"WOW64" : L"Native", (int)err);
         return err;
     }
 
-    // Allocate space for the payload wrapper.
+    // Allocate space for the payload wrapper: [size][handleCount=0][payload].
     uint32_t size = WrapperSize();
     std::unique_ptr<unsigned char[]> payloadWrapper = make_unique<unsigned char[]>(size);
 
-    // Write sizes
     uint32_t *sizes = reinterpret_cast<uint32_t *>(payloadWrapper.get());
     *sizes++ = size;
-    *sizes++ = static_cast<uint32_t>(c_minHandleCount + _otherHandles.size());
+    *sizes++ = 0;
 
-    // Write handles. Only optional "other" handles remain; the fixed
-    // device-map / remote-injector-pipe / report-pipe handles were removed.
-    uint64_t *handles = reinterpret_cast<uint64_t *>(sizes);
-
-    if (!_otherHandles.empty())
-    {
-        for (auto i : _otherHandles)
-        {
-            *handles++ = inheritedHandles ? HandleToUint64(i) : DuplicateHandleToUint64(processHandle, i);
-        }
-    }
-
-    // Copy payload
-    errno_t memcpyerror = memcpy_s(handles, _payloadSize, _payload.get(), _payloadSize);
+    errno_t memcpyerror = memcpy_s(sizes, _payloadSize, _payload.get(), _payloadSize);
     if (memcpyerror != 0)
     {
         Dbg(L"DetouredProcessInjector::LocalInjectProcess: Failed to do memcpy (error code: 0x%08x)", (int)memcpyerror);
