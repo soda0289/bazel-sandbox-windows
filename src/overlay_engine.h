@@ -44,6 +44,7 @@ bool OverlayPathExists(const std::wstring& p);
 bool OverlayIsDirectory(const std::wstring& p);
 void ListBackingChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
 bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult);
+bool StageOverlayCopyFromReal(const std::wstring& realSourcePath, const std::wstring& destBacking, bool allowReplace = false);
 std::wstring ResolveOverlayOpenPath(const PolicyResult& policyResult, DWORD dwDesiredAccess, DWORD dwCreationDisposition);
 // Strips a leading \\?\ extended-length prefix from an overlay backing path so it can be
 // handed to a CHILD process (as its image path or working directory). The \\?\ form is

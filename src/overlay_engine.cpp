@@ -75,6 +75,12 @@ static void SplitNtfsStreamSuffix(
     {
         basePath = path.substr(0, colonPos);
         streamSuffix = path.substr(colonPos);
+        // Normalize the explicit default unnamed NTFS data stream ("::$DATA") to ""
+        // so collision and truncation checks treat `foo.txt::$DATA` identically to `foo.txt`.
+        if (CompareStringOrdinal(streamSuffix.c_str(), -1, L"::$DATA", -1, TRUE) == CSTR_EQUAL)
+        {
+            streamSuffix.clear();
+        }
     }
     else
     {
@@ -444,6 +450,77 @@ bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult)
     return !(policyResult.AllowRead() || policyResult.HasManifestChildNodes());
 }
 
+bool StageOverlayCopyFromReal(
+    const std::wstring& realSourcePath,
+    const std::wstring& destBacking,
+    bool allowReplace)
+{
+    if (realSourcePath.empty() || destBacking.empty())
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const std::wstring stageDir = OverlayStageDir();
+    if (stageDir.empty())
+    {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return false;
+    }
+
+    EnsureBackingParentDirs(destBacking);
+
+    std::wstring extSrc;
+    if (realSourcePath.compare(0, 4, L"\\\\?\\") == 0)
+    {
+        extSrc = realSourcePath;
+    }
+    else if (realSourcePath.compare(0, 4, L"\\??\\") == 0)
+    {
+        extSrc = L"\\\\?\\" + realSourcePath.substr(4);
+    }
+    else if (realSourcePath.compare(0, 2, L"\\\\") == 0)
+    {
+        extSrc = L"\\\\?\\UNC\\" + realSourcePath.substr(2);
+    }
+    else
+    {
+        extSrc = L"\\\\?\\" + realSourcePath;
+    }
+
+    static volatile LONG s_copyUpSeq = 0;
+    LONG seq = InterlockedIncrement(&s_copyUpSeq);
+    wchar_t leaf[64];
+    swprintf_s(leaf, L"\\stage.%lu.%lu.%ld.tmp",
+               GetCurrentProcessId(), GetCurrentThreadId(), seq);
+    std::wstring tmpStage = stageDir + leaf;
+
+    if (!CopyFileW(extSrc.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/))
+    {
+        DWORD err = GetLastError();
+        DeleteFileW(tmpStage.c_str());
+        SetLastError(err);
+        return false;
+    }
+
+    // Bazel marks bazel-out artifacts read-only on disk; strip READONLY on the
+    // private overlay shadow so subsequent in-overlay mutations succeed.
+    DWORD attrs = GetFileAttributesW(tmpStage.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0)
+    {
+        SetFileAttributesW(tmpStage.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+
+    DWORD moveFlags = allowReplace ? MOVEFILE_REPLACE_EXISTING : 0;
+    if (!MoveFileExW(tmpStage.c_str(), destBacking.c_str(), moveFlags))
+    {
+        DWORD err = GetLastError();
+        DeleteFileW(tmpStage.c_str());
+        SetLastError(err);
+        return false;
+    }
+    return true;
+}
+
 std::wstring ResolveOverlayOpenPath(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,
@@ -497,11 +574,8 @@ std::wstring ResolveOverlayOpenPath(
         EnsureBackingParentDirs(baseBacking);
 
         // Determine whether this write targets a named stream (e.g. ":Zone.Identifier")
-        // rather than the default unnamed data stream ("" or "::$DATA"). Writing a named
-        // stream on a visible lower file must preserve the base file's bytes via copy-up!
-        const bool isAlternateNamedStream =
-            !streamSuffix.empty() &&
-            CompareStringOrdinal(streamSuffix.c_str(), -1, L"::$DATA", -1, TRUE) != CSTR_EQUAL;
+        // rather than the default unnamed data stream (normalized to "" by SplitNtfsStreamSuffix).
+        const bool isAlternateNamedStream = !streamSuffix.empty();
 
         if (!backingExists && !OverlayRealFileHiddenByFilter(policyResult) &&
             OverlayPathExists(realWidePath.c_str()))
@@ -511,29 +585,7 @@ std::wstring ResolveOverlayOpenPath(
                  dwCreationDisposition != TRUNCATE_EXISTING &&
                  dwCreationDisposition != CREATE_NEW))
             {
-                // Stage in the private sibling `\stage` directory outside the enumerated
-                // overlay tree, then atomically rename into `baseBacking`.
-                const std::wstring stageDir = OverlayStageDir();
-                if (!stageDir.empty())
-                {
-                    static volatile LONG s_copyUpSeq = 0;
-                    LONG seq = InterlockedIncrement(&s_copyUpSeq);
-                    wchar_t leaf[64];
-                    swprintf_s(leaf, L"\\stage.%lu.%lu.%ld.tmp",
-                               GetCurrentProcessId(), GetCurrentThreadId(), seq);
-                    std::wstring tmpStage = stageDir + leaf;
-                    if (CopyFileW(realWidePath.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/))
-                    {
-                        if (!MoveFileExW(tmpStage.c_str(), baseBacking.c_str(), 0))
-                        {
-                            DeleteFileW(tmpStage.c_str());
-                        }
-                    }
-                    else
-                    {
-                        DeleteFileW(tmpStage.c_str());
-                    }
-                }
+                StageOverlayCopyFromReal(realWidePath, baseBacking, false);
             }
             else if (dwCreationDisposition == TRUNCATE_EXISTING)
             {

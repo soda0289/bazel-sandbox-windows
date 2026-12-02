@@ -164,6 +164,10 @@ public:
         return (m_policy & FileAccessPolicy_DeclaredInput) != 0;
     }
 
+    bool IsExplicitlyBlocked() const {
+        return (m_policy & FileAccessPolicy_ExplicitBlock) != 0;
+    }
+
     // d: is level 0, d:\office is level 1, d:\office\dev is level 2, etc...
     // Level of a policy search cursor refers to the level of the remainder of the path after this policyresult.
     // To find the level including this policy result, we subtract 1

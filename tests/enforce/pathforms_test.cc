@@ -158,5 +158,54 @@ TEST_F(EnforceTest, NativeDeviceVolumeGlobalrootAndDupRootEnforced) {
               RunProbe({L"-W", ws}, {L"write", rawVol}));
 }
 
+// Regression: Object Manager DosDevices aliases such as \\?\Global\X:\... and
+// \\?\BootPartition\... must normalize to their backing drive letter rather than
+// receiving blanket device Policy_AllowAll.
+TEST_F(EnforceTest, DosDeviceGlobalAndPartitionAliasesEnforced) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"a.txt");
+    auto out = Join(ws, L"global_out.txt");
+
+    std::wstring globalSecret = L"\\\\?\\Global\\" + secret;
+    std::wstring globalOut = L"\\\\?\\Global\\" + out;
+
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws, L"-b", secret}, {L"read", globalSecret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws}, {L"read", globalSecret}));
+    EXPECT_EQ(kNotFound,
+              RunProbe({L"--filter-inputs", L"-W", ws}, {L"read", globalSecret}));
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-r", secret}, {L"read", globalSecret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws}, {L"write", globalOut}));
+    EXPECT_FALSE(Exists(out));
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-w", out}, {L"write", globalOut}));
+    EXPECT_TRUE(Exists(out));
+
+    // Verify \\?\BootPartition\Windows\win.ini obeys -b when BootPartition maps
+    // to %SystemDrive%.
+    wchar_t sysDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(sysDir, _countof(sysDir)) >= 3 && sysDir[1] == L':') {
+        wchar_t sysDrive[3] = {sysDir[0], L':', L'\0'};
+        wchar_t sysDev[MAX_PATH * 2]{};
+        wchar_t bootDev[MAX_PATH * 2]{};
+        if (QueryDosDeviceW(sysDrive, sysDev, _countof(sysDev)) != 0 &&
+            QueryDosDeviceW(L"BootPartition", bootDev, _countof(bootDev)) != 0 &&
+            _wcsicmp(sysDev, bootDev) == 0) {
+            std::wstring winIni = std::wstring(sysDir) + L"\\win.ini";
+            if (Exists(winIni)) {
+                std::wstring bootWinIni = L"\\\\?\\BootPartition" + winIni.substr(2);
+                EXPECT_EQ(kDenied,
+                          RunProbe({L"-W", ws, L"-b", winIni}, {L"read", bootWinIni}));
+                EXPECT_EQ(kOk,
+                          RunProbe({L"-W", ws}, {L"read", bootWinIni}));
+            }
+        }
+    }
+}
+
+
 }  // namespace
 }  // namespace bsx

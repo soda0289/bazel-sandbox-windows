@@ -18,6 +18,10 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading.Tasks;
 
 internal static class Program {
     private static string ListDir(string dir) {
@@ -26,6 +30,57 @@ internal static class Program {
             Directory.GetFileSystemEntries(dir)
                 .Select(Path.GetFileName)
                 .OrderBy(name => name, StringComparer.Ordinal));
+    }
+
+    private static string ProbeTcpLoopback(IPAddress bindAddr, bool dualMode, string connectHost) {
+        TcpListener listener = null;
+        try {
+            listener = new TcpListener(bindAddr, 0);
+            if (dualMode) {
+                listener.Server.DualMode = true;
+            }
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task<string> serverTask = Task.Run(() => {
+                using (TcpClient srv = listener.AcceptTcpClient())
+                using (NetworkStream ns = srv.GetStream()) {
+                    byte[] payload = Encoding.ASCII.GetBytes("PONG");
+                    ns.Write(payload, 0, payload.Length);
+                    return "OK";
+                }
+            });
+            using (Socket client = new Socket(SocketType.Stream, ProtocolType.Tcp)) {
+                // ConnectAsync exercises Winsock ConnectEx + automatic wildcard local bind!
+                client.ConnectAsync(connectHost, port).GetAwaiter().GetResult();
+                using (NetworkStream ns = new NetworkStream(client, ownsSocket: false)) {
+                    byte[] buf = new byte[16];
+                    int n = ns.Read(buf, 0, buf.Length);
+                    serverTask.Wait(2000);
+                    return Encoding.ASCII.GetString(buf, 0, n);
+                }
+            }
+        } catch (SocketException ex) {
+            return "ERR:" + ex.SocketErrorCode;
+        } finally {
+            if (listener != null) {
+                try { listener.Stop(); } catch { }
+            }
+        }
+    }
+
+    private static string ProbeExternalDenied() {
+        try {
+            using (Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
+                IAsyncResult ar = sock.BeginConnect(IPAddress.Parse("1.1.1.1"), 80, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(1500)) {
+                    return "TIMEOUT";
+                }
+                sock.EndConnect(ar);
+                return "CONNECTED";
+            }
+        } catch (SocketException ex) {
+            return "ERR:" + ex.SocketErrorCode;
+        }
     }
 
     private static int Main(string[] args) {
@@ -46,6 +101,31 @@ internal static class Program {
             }
             string afterAppend = File.ReadAllText(target);
             Console.Write("TRUNC_LEN=" + afterTrunc.Length + " AFTER_APPEND=" + afterAppend + " LIST=" + ListDir(ws));
+            return 0;
+        }
+        if (args.Length >= 2 && args[1] == "replace") {
+            string staging = Path.Combine(ws, "staging_new.txt");
+            string target = Path.Combine(ws, "real_replace.txt");
+            string backup = Path.Combine(ws, "real_replace.bak");
+            File.WriteAllText(staging, "REPLACED-PAYLOAD");
+            File.Replace(staging, target, backup);
+            Console.Write(
+                "TARGET=" + File.ReadAllText(target) +
+                " BACKUP=" + File.ReadAllText(backup) +
+                " STAGING=" + File.Exists(staging) +
+                " LIST=" + ListDir(ws));
+            return 0;
+        }
+        if (args.Length >= 2 && args[1] == "network") {
+            string loopDual4 = ProbeTcpLoopback(IPAddress.IPv6Any, true, "127.0.0.1");
+            string loopDual6 = ProbeTcpLoopback(IPAddress.IPv6Any, true, "::1");
+            string loopHost = ProbeTcpLoopback(IPAddress.Loopback, false, "localhost");
+            string ext = ProbeExternalDenied();
+            Console.Write(
+                "LOOP4=" + loopDual4 +
+                " LOOP6=" + loopDual6 +
+                " LOCALHOST=" + loopHost +
+                " EXT=" + ext);
             return 0;
         }
         string d = Path.Combine(ws, "wd");

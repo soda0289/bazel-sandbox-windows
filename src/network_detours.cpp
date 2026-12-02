@@ -203,8 +203,46 @@ int WSAAPI Detoured_WSASendTo(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
 }
 
 int WSAAPI Detoured_bind(SOCKET s, const sockaddr* name, int namelen) {
-    // Deny binding a listener to a non-loopback interface when restricted, so a
-    // sandboxed action can't accept connections from the outside world.
+    if (g_policy == NetworkPolicy::Allow) {
+        return Real_bind(s, name, namelen);
+    }
+    if (g_policy == NetworkPolicy::BlockAll) {
+        WSASetLastError(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    // LoopbackOnly (-N): real runtimes (.NET ConnectAsync/TcpListener, Java
+    // ServerSocket, Go net.Listen, Node http.Server, Python socket) routinely
+    // bind wildcard INADDR_ANY (0.0.0.0) or in6addr_any (::) before ConnectEx
+    // or listen(). Rewrite single-stack wildcard binds to loopback (avoiding
+    // LAN exposure and Windows Defender Firewall prompts), and permit dual-stack
+    // [::] (IPV6_V6ONLY == 0) so both 127.0.0.1 and ::1 reach local test servers.
+    if (name != nullptr && namelen >= static_cast<int>(sizeof(sockaddr_in)) &&
+        name->sa_family == AF_INET) {
+        const auto* s4 = reinterpret_cast<const sockaddr_in*>(name);
+        if (s4->sin_addr.s_addr == htonl(INADDR_ANY)) {
+            sockaddr_in loop4 = *s4;
+            loop4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            return Real_bind(s, reinterpret_cast<const sockaddr*>(&loop4),
+                             sizeof(loop4));
+        }
+    } else if (name != nullptr &&
+               namelen >= static_cast<int>(sizeof(sockaddr_in6)) &&
+               name->sa_family == AF_INET6) {
+        const auto* s6 = reinterpret_cast<const sockaddr_in6*>(name);
+        if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) != 0) {
+            DWORD v6only = 1;
+            int optlen = sizeof(v6only);
+            if (getsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+                           reinterpret_cast<char*>(&v6only), &optlen) == 0 &&
+                v6only == 0) {
+                return Real_bind(s, name, namelen);
+            }
+            sockaddr_in6 loop6 = *s6;
+            loop6.sin6_addr = in6addr_loopback;
+            return Real_bind(s, reinterpret_cast<const sockaddr*>(&loop6),
+                             sizeof(loop6));
+        }
+    }
     if (!AddrAllowed(name, namelen)) {
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;

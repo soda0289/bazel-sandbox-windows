@@ -1082,28 +1082,26 @@ int wmain(int argc, wchar_t** argv) {
         dbg(L"od", p);
     }
     // Apply -b blocked paths AFTER -r, -w, and output-dir node grants so an
-    // explicit -b revokes both cone and exact-node permissions on the same path.
+    // explicit -b revokes both cone and exact-node permissions on the same path,
+    // and marks them Policy_ExplicitBlock so symlink/probe rescue cannot override -b.
     for (const auto& p : o.blockedFiles) {
-        if (!mb.AddScope(p, Policy_MaskAll, Policy_Deny) ||
-            !mb.AddNodeScope(p, Policy_MaskAll, Policy_Deny)) {
+        if (!mb.AddScope(p, Policy_MaskAll, Policy_ExplicitBlock) ||
+            !mb.AddNodeScope(p, Policy_MaskAll, Policy_ExplicitBlock)) {
             Die(L"bad -b: " + p);
         }
         dbg(L"na", p);
     }
 
     // Model W write-overlay: create the per-invocation backing store, grant its
-    // parent wrapper (covering both `\overlay` and `\stage`) as an AllowAll cone
-    // so the DLL's nested access checks on redirected backing/staging paths pass,
+    // `\overlay` subtree as an AllowAll cone (`\stage` is only accessed inside
+    // DetouredScope via Real_* calls and stays ungranted to child processes),
     // and embed its root in the manifest payload.
     std::wstring writeOverlayRoot;
     if (o.writeOverlay) {
         writeOverlayRoot = SetupWriteOverlayRoot(o.overlayDir, o.statsPath, o.workingDir);
         if (writeOverlayRoot.empty()) Die(L"cannot create write-overlay backing store");
-        const size_t ovSep = writeOverlayRoot.find_last_of(L'\\');
-        const std::wstring overlayGrantScope =
-            (ovSep != std::wstring::npos) ? writeOverlayRoot.substr(0, ovSep) : writeOverlayRoot;
-        if (!mb.AddScope(overlayGrantScope, Policy_MaskAll, Policy_AllowAll))
-            Die(L"bad write-overlay root: " + overlayGrantScope);
+        if (!mb.AddScope(writeOverlayRoot, Policy_MaskAll, Policy_AllowAll))
+            Die(L"bad write-overlay root: " + writeOverlayRoot);
         mb.SetWriteOverlayRoot(writeOverlayRoot);
         // The overlay source root is the redirect cone == the working dir. The DLL
         // strips it from a virtual path to compute the backing path.

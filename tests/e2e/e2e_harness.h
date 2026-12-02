@@ -104,6 +104,13 @@ class OverlayTest : public ::testing::Test {
     RunResult RunOverlay(const std::wstring& ws,
                          const std::vector<std::wstring>& toolCmd);
 
+    // Runs "BazelSandbox --permissive --write-overlay <netFlag> -W <ws> -- <toolCmd...>"
+    // to exercise Winsock network sandboxing (-N loopback-only / -n block-all)
+    // against real third-party runtimes.
+    RunResult RunNetwork(const std::wstring& ws,
+                         const std::wstring& netFlag,
+                         const std::vector<std::wstring>& toolCmd);
+
     // Runs "BazelSandbox --write-overlay -W <ws> -w <out> ... -- <toolCmd...>":
     // the write-overlay mode PLUS declared outputs (-w). A declared-output path is
     // NOT redirected into the backing store - it writes THROUGH to the real

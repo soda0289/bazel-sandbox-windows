@@ -219,6 +219,15 @@ RunResult OverlayTest::RunOverlay(const std::wstring& ws,
     return RunArgs(args);
 }
 
+RunResult OverlayTest::RunNetwork(const std::wstring& ws,
+                                  const std::wstring& netFlag,
+                                  const std::vector<std::wstring>& toolCmd) {
+    std::vector<std::wstring> args = {
+        L"--permissive", L"--write-overlay", netFlag, L"-W", ws, L"--"};
+    for (const auto& a : toolCmd) args.push_back(a);
+    return RunArgs(args);
+}
+
 RunResult OverlayTest::RunOverlayWithWritable(const std::wstring& ws,
                                               const std::vector<std::wstring>& writableOutputs,
                                               const std::vector<std::wstring>& toolCmd) {

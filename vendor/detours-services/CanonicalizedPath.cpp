@@ -96,12 +96,38 @@ bool TryNormalizeVolumeOrDeviceAlias(PCWSTR raw, std::wstring& rewritten)
         return false;
     }
 
+    // Unwrap any leading Global\ aliases (\GLOBAL?? mounted inside itself).
+    bool strippedGlobal = false;
+    while (body.size() >= 7 && CompareStringOrdinal(body.c_str(), 7, L"Global\\", 7, TRUE) == CSTR_EQUAL) {
+        body.erase(0, 7);
+        strippedGlobal = true;
+    }
+    if (strippedGlobal && body.size() >= 2 && IsDriveLetter(body[0]) && body[1] == L':' &&
+        (body.size() == 2 || body[2] == L'\\')) {
+        rewritten = outPrefix + body;
+        return true;
+    }
+
     // Unwrap GLOBALROOT\... -> \...
     if (body.size() >= 10 && CompareStringOrdinal(body.c_str(), 10, L"GLOBALROOT", 10, TRUE) == CSTR_EQUAL &&
         (body.size() == 10 || body[10] == L'\\')) {
         body = body.substr(10);
         if (body.empty() || body[0] != L'\\') {
             body.insert(body.begin(), L'\\');
+        }
+    }
+
+    // Resolve partition DosDevice symlinks (BootPartition / SystemPartition -> \Device\HarddiskVolumeN).
+    for (PCWSTR partAlias : { L"BootPartition", L"SystemPartition" }) {
+        std::wstring pfx(partAlias);
+        if (HasCiSegmentPrefix(body, pfx)) {
+            wchar_t targetBuf[1024];
+            if (QueryDosDeviceW(partAlias, targetBuf, ARRAYSIZE(targetBuf)) > 0) {
+                std::wstring ntTarget(targetBuf);
+                while (!ntTarget.empty() && ntTarget.back() == L'\\') ntTarget.pop_back();
+                body = ntTarget + body.substr(pfx.size());
+            }
+            break;
         }
     }
 

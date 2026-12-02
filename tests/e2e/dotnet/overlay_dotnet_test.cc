@@ -351,5 +351,59 @@ TEST_F(OverlayTest, DotnetOverlayCwdStatOpenConsistent) {
     EXPECT_FALSE(Exists(Join(ws, L"spawnstatdir"))) << "overlay cwd leaked onto real disk";
 }
 
+// File.Replace (Win32 ReplaceFileW) over a real seeded lower file in the workspace:
+// MSBuild and Visual Studio generators use ReplaceFileW for atomic write+backup.
+// Must stage the lower file into the overlay atomically, produce the backup in the
+// overlay, leave zero staging artifacts in directory listings, and keep real disk untouched.
+TEST_F(OverlayTest, DotnetFileReplaceAtomicOverlay) {
+    std::wstring launcher = OverlayTest::ToolFromEnv("E2E_DOTNET_FSOPS");
+    if (launcher.empty())
+        GTEST_SKIP() << "fs_ops csharp_binary launcher missing (E2E_DOTNET_FSOPS)";
+
+    auto ws = NewWorkspace();
+    auto lower = Join(ws, L"real_replace.txt");
+    WriteText(lower, "ORIGINAL-LOWER-BYTES");
+
+    auto r = RunOverlay(ws, {OverlayTest::CmdExe(), L"/c", launcher, ws, L"replace"});
+    EXPECT_EQ(0, r.code) << r.out;
+    EXPECT_TRUE(Contains(r.out, "TARGET=REPLACED-PAYLOAD")) << r.out;
+    EXPECT_TRUE(Contains(r.out, "BACKUP=ORIGINAL-LOWER-BYTES")) << r.out;
+    EXPECT_TRUE(Contains(r.out, "STAGING=False")) << r.out;
+    EXPECT_TRUE(Contains(r.out, "LIST=real_replace.bak,real_replace.txt")) << r.out;
+
+    EXPECT_EQ("ORIGINAL-LOWER-BYTES", ReadText(lower));
+    EXPECT_FALSE(Exists(Join(ws, L"real_replace.bak")));
+    EXPECT_FALSE(Exists(Join(ws, L"staging_new.txt")));
+}
+
+// Real-runtime Winsock sandboxing under -N (Bazel test default: loopback allowed,
+// non-loopback denied) and -n (block all network, including loopback). Exercises
+// .NET 10 dual-stack sockets (IPv4-mapped IPv6 [::ffff:127.0.0.1] + [::1] +
+// localhost DNS resolution + async ConnectEx to external 1.1.1.1:80).
+TEST_F(OverlayTest, DotnetNetworkLoopbackOnlyAndBlockAll) {
+    std::wstring launcher = OverlayTest::ToolFromEnv("E2E_DOTNET_FSOPS");
+    if (launcher.empty())
+        GTEST_SKIP() << "fs_ops csharp_binary launcher missing (E2E_DOTNET_FSOPS)";
+
+    auto wsLoop = NewWorkspace();
+    auto rLoop = RunNetwork(wsLoop, L"-N",
+                            {OverlayTest::CmdExe(), L"/c", launcher, wsLoop, L"network"});
+    EXPECT_EQ(0, rLoop.code) << rLoop.out;
+    EXPECT_TRUE(Contains(rLoop.out, "LOOP4=PONG")) << "IPv4 dual-stack loopback failed under -N:\n" << rLoop.out;
+    EXPECT_TRUE(Contains(rLoop.out, "LOOP6=PONG")) << "IPv6 loopback failed under -N:\n" << rLoop.out;
+    EXPECT_TRUE(Contains(rLoop.out, "LOCALHOST=PONG")) << "localhost loopback failed under -N:\n" << rLoop.out;
+    EXPECT_TRUE(Contains(rLoop.out, "EXT=ERR:AccessDenied"))
+        << "non-loopback connect was not blocked with WSAEACCES under -N:\n" << rLoop.out;
+
+    auto wsNone = NewWorkspace();
+    auto rNone = RunNetwork(wsNone, L"-n",
+                            {OverlayTest::CmdExe(), L"/c", launcher, wsNone, L"network"});
+    EXPECT_EQ(0, rNone.code) << rNone.out;
+    EXPECT_TRUE(Contains(rNone.out, "LOOP4=ERR:AccessDenied"))
+        << "loopback was not blocked under -n:\n" << rNone.out;
+    EXPECT_TRUE(Contains(rNone.out, "EXT=ERR:AccessDenied"))
+        << "external connect was not blocked under -n:\n" << rNone.out;
+}
+
 }  // namespace
 }  // namespace bsxe2e

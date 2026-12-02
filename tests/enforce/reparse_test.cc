@@ -127,6 +127,38 @@ TEST_F(EnforceTest, CompoundCopyAndHardlinkThroughUndeclaredJunctionToGrantedTar
     EXPECT_EQ("junction-rescued", ReadText(outHl));
 }
 
+// Regression: an explicit -b block (--sandbox_block_path) on a directory junction
+// must NEVER be rescued by reparse-target resolution even when the junction's
+// backing target is a declared -r input.
+TEST_F(EnforceTest, ExplicitBlockOnJunctionNeverRescuedByDeclaredTarget) {
+    auto root = NewWorkspace();
+    auto exec = Join(root, L"exec");
+    auto grant = Join(root, L"grant");
+    MakeDirs(exec);
+    MakeDirs(grant);
+    WriteText(Join(grant, L"f.txt"), "should-stay-blocked");
+
+    auto glink = Join(exec, L"glink");
+    ASSERT_TRUE(MakeJunction(glink, grant));
+
+    auto srcViaJunction = Join(glink, L"f.txt");
+    auto outCopy = Join(exec, L"out_copy.txt");
+
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink},
+                                {L"read", srcViaJunction}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink},
+                                {L"stat", srcViaJunction}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink},
+                                {L"statex", srcViaJunction}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink},
+                                {L"statbyname", srcViaJunction}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink},
+                                {L"findfile", srcViaJunction}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec, L"-r", grant, L"-b", glink, L"-w", outCopy},
+                                {L"copy", srcViaJunction, outCopy}));
+    EXPECT_FALSE(Exists(outCopy));
+}
+
 // --- File symlinks (require SeCreateSymbolicLinkPrivilege) ------------------
 
 class ReparseSymlinkTest : public EnforceTest {

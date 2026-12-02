@@ -103,9 +103,24 @@ Write-Host "   sandbox: $Sandbox"
 # --- Build the throwaway workspace ------------------------------------------
 $ws = Join-Path ([System.IO.Path]::GetTempPath()) ("sbx_e2e_ws_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $ws | Out-Null
-Set-Content -LiteralPath (Join-Path $ws 'MODULE.bazel') 'module(name = "sbx_e2e", version = "0.0.1")'
+Set-Content -LiteralPath (Join-Path $ws 'MODULE.bazel') @"
+module(name = "sbx_e2e", version = "0.0.1")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+"@
 Set-Content -LiteralPath (Join-Path $ws 'a.txt') 'declared-input-content'
 Set-Content -LiteralPath (Join-Path $ws 'b.txt') 'UNDECLARED-secret-content'
+Set-Content -LiteralPath (Join-Path $ws 'good_hdr.h') '#pragma once
+inline int HermeticMagic() { return 42; }'
+Set-Content -LiteralPath (Join-Path $ws 'undeclared_hdr.h') '#pragma once
+inline int SecretMagic() { return 99; }'
+Set-Content -LiteralPath (Join-Path $ws 'cc_hermetic_test.cc') @'
+#include "good_hdr.h"
+int main() { return HermeticMagic() == 42 ? 0 : 1; }
+'@
+Set-Content -LiteralPath (Join-Path $ws 'cc_bad_hdr.cc') @'
+#include "undeclared_hdr.h"
+int BadFn() { return SecretMagic(); }
+'@
 @'
 def _symlink_bundle_impl(ctx):
     # Reproduce aspect_rules_js / pnpm virtual-store layout in bazel-out:
@@ -329,8 +344,17 @@ try {
     # 7) --sandbox_block_path=<ws> must override Bazel's automatic -r <ws>\a.txt
     #    (artifact.getPath()) grant when an action reads the host workspace path
     #    directly, even though <ws>\a.txt is a more specific child of -b <ws>.
+    #    Verify positive control first (unblocked direct host-path read succeeds).
     $escapedWsFile = ($ws + '\a.txt').Replace('\', '\\')
     Add-Content -LiteralPath (Join-Path $ws 'BUILD.bazel') @"
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+genrule(
+    name = "unblocked_host_src",
+    srcs = ["a.txt"],
+    outs = ["unblocked_host_src.out"],
+    cmd_bat = "type \"$escapedWsFile\" > `$@",
+)
 
 genrule(
     name = "blocked_host_src",
@@ -338,14 +362,50 @@ genrule(
     outs = ["blocked_host_src.out"],
     cmd_bat = "type \"$escapedWsFile\" > `$@",
 )
+
+cc_test(
+    name = "cc_hermetic_test",
+    srcs = ["cc_hermetic_test.cc", "good_hdr.h"],
+)
+
+cc_library(
+    name = "cc_bad_hdr",
+    srcs = ["cc_bad_hdr.cc"],
+)
 "@
+    Write-Host "-- //:unblocked_host_src under windows-sandbox (positive control, expect success)"
+    $unblkRes = Invoke-Bazel (@('build', '//:unblocked_host_src') + $sbxFlags)
     Write-Host "-- //:blocked_host_src under windows-sandbox + --sandbox_block_path=<ws> (expect failure)"
     $blkRes = Invoke-Bazel (@('build', '//:blocked_host_src', "--sandbox_block_path=$ws") + $sbxFlags)
-    if ($blkRes.Code -ne 0) {
-        Pass '--sandbox_block_path ancestor overrides descendant -r grant'
+    if ($unblkRes.Code -eq 0 -and $blkRes.Code -ne 0) {
+        Pass '--sandbox_block_path ancestor overrides descendant -r grant (with positive control)'
+    } elseif ($unblkRes.Code -ne 0) {
+        Fail '--sandbox_block_path ancestor overrides descendant -r grant (with positive control)' "positive control failed (exit $($unblkRes.Code))"
+        Write-Host $unblkRes.Output
     } else {
-        Fail '--sandbox_block_path ancestor overrides descendant -r grant' 'build unexpectedly succeeded despite --sandbox_block_path'
+        Fail '--sandbox_block_path ancestor overrides descendant -r grant (with positive control)' 'build unexpectedly succeeded despite --sandbox_block_path'
         Write-Host $blkRes.Output
+    }
+
+    # 8) Real MSVC cl.exe + link.exe + cc_test execution under windows-sandbox:
+    #    declared header compiles, links, and passes test execution; undeclared
+    #    header fails compilation with C1083 (Cannot open include file).
+    Write-Host "-- //:cc_hermetic_test under windows-sandbox (real MSVC compile + link + test)"
+    $ccGood = Invoke-Bazel (@('test', '//:cc_hermetic_test', '--test_output=errors') + $sbxFlags)
+    if ($ccGood.Code -eq 0 -and $ccGood.Output -match 'windows-sandbox') {
+        Pass 'real MSVC cc_test compiles, links, and passes under windows-sandbox'
+    } else {
+        Fail 'real MSVC cc_test compiles, links, and passes under windows-sandbox' "exit $($ccGood.Code)"
+        Write-Host $ccGood.Output
+    }
+
+    Write-Host "-- //:cc_bad_hdr under windows-sandbox (expect MSVC C1083 missing undeclared header)"
+    $ccBad = Invoke-Bazel (@('build', '//:cc_bad_hdr') + $sbxFlags)
+    if ($ccBad.Code -ne 0 -and $ccBad.Output -match 'C1083|Cannot open include file|No such file') {
+        Pass 'real MSVC cl.exe rejects undeclared header under windows-sandbox'
+    } else {
+        Fail 'real MSVC cl.exe rejects undeclared header under windows-sandbox' "exit $($ccBad.Code)"
+        Write-Host $ccBad.Output
     }
 
     $summary = "$script:Passed passed, $script:Failed failed"

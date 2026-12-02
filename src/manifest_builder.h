@@ -44,6 +44,10 @@ enum FileAccessPolicy : uint32_t {
     // blanket root scope. <= Policy_MaskNothing so it propagates to cone descendants.
     // CODESYNC: FileAccessPolicy_DeclaredInput in DataTypes.h.
     Policy_DeclaredInput = 0x2000,
+    // Marker tagging an explicit -b (--sandbox_block_path) scope so symlink/junction
+    // target rescue never overrides an explicit user block.
+    // CODESYNC: FileAccessPolicy_ExplicitBlock in DataTypes.h.
+    Policy_ExplicitBlock = 0x4000,
     // Mask semantics: (parentPolicy & Mask) | Values.
     Policy_MaskAll = 0x0,       // mask away all inherited bits
     Policy_MaskNothing = 0xFFFF, // keep all inherited bits

@@ -82,30 +82,41 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
         // maybeStartsWithDrive => absolutePathLength >= 3
         assert(!maybeStartsWithDrive || absolutePathLength >= 3);
 
-        // We do not provide a special case for e.g. \\.\C:\foo (equivalent to the Win32 C:\foo) but we do want to allow access
-        // to genuine non-filesystem DosDevices (e.g. \\.\NUL, \\.\Nsi, \\.\pipe\...).
-        // Filesystem / volume / raw-disk aliases (UNC\, Volume{GUID}\, GLOBALROOT\, Harddisk*, PhysicalDrive*, CdRom*, Scsi*,
-        // Device\, Mup\, LanmanRedirector\) are NEVER special-cased to AllowAll.
+        // Allow access ONLY to genuine non-filesystem IPC/console/system DosDevices
+        // (NUL, CON*, AUX, PRN, COM1-9, LPT1-9, pipe\*, mailslot\*, Nsi, KsecDD,
+        // MountPointManager). All filesystem/volume/partition/disk aliases fall through
+        // to normal manifest policy rather than relying on a brittle deny-list.
         bool startsWithDriveRoot = maybeStartsWithDrive && absolutePath[2] == L'\\';
         if (!startsWithDriveRoot) {
+            auto eqCi = [&](PCWSTR name) -> bool {
+                size_t n = wcslen(name);
+                return absolutePathLength == n &&
+                       CompareStringOrdinal(absolutePath, (int)n, name, (int)n, TRUE) == CSTR_EQUAL;
+            };
             auto hasCiPrefix = [&](PCWSTR pfx) -> bool {
                 size_t n = wcslen(pfx);
                 return absolutePathLength >= n &&
                        CompareStringOrdinal(absolutePath, (int)n, pfx, (int)n, TRUE) == CSTR_EQUAL;
             };
-            const bool isFilesystemOrDiskAlias =
-                hasCiPrefix(L"UNC\\") ||
-                hasCiPrefix(L"Volume{") ||
-                hasCiPrefix(L"GLOBALROOT") ||
-                hasCiPrefix(L"Harddisk") ||
-                hasCiPrefix(L"PhysicalDrive") ||
-                hasCiPrefix(L"CdRom") ||
-                hasCiPrefix(L"Scsi") ||
-                hasCiPrefix(L"Device\\") ||
-                hasCiPrefix(L"\\Device\\") ||
-                hasCiPrefix(L"Mup\\") ||
-                hasCiPrefix(L"LanmanRedirector\\");
-            if (!isFilesystemOrDiskAlias) {
+            const bool isComOrLptPort =
+                absolutePathLength == 4 &&
+                absolutePath[3] >= L'1' && absolutePath[3] <= L'9' &&
+                (hasCiPrefix(L"COM") || hasCiPrefix(L"LPT"));
+            const bool isAllowedSpecialDevice =
+                eqCi(L"NUL") ||
+                eqCi(L"CON") ||
+                eqCi(L"CONIN$") ||
+                eqCi(L"CONOUT$") ||
+                eqCi(L"AUX") ||
+                eqCi(L"PRN") ||
+                eqCi(L"Nsi") ||
+                eqCi(L"KsecDD") ||
+                eqCi(L"MountPointManager") ||
+                isComOrLptPort ||
+                eqCi(L"pipe") || hasCiPrefix(L"pipe\\") ||
+                eqCi(L"mailslot") || hasCiPrefix(L"mailslot\\") ||
+                eqCi(L"ConDrv") || hasCiPrefix(L"ConDrv\\");
+            if (isAllowedSpecialDevice) {
                 policy = FileAccessPolicy_AllowAll;
                 return true;
             }

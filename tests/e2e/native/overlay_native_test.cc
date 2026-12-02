@@ -924,5 +924,59 @@ TEST_F(OverlayTest, NativeOverlayNtfsAdsAndClearContentPreserveRealFiles) {
     EXPECT_FALSE(Exists(lower + L":Zone.Identifier"));
 }
 
+// End-to-end regression: hardlinking a real lower file into the write-overlay
+// (both via cmd `mklink /H` -> NtSetInformationFile(FileLinkInformation) and via
+// PowerShell `New-Item -ItemType HardLink` -> Win32 CreateHardLinkW) and mutating
+// the scratch link must NEVER share the real lower file's NTFS inode or corrupt real disk!
+TEST_F(OverlayTest, NativeOverlayHardlinkRealFileAndMutatePreservesLower) {
+    auto ws = NewWorkspace();
+    auto realSeed = Join(ws, L"real_seed.txt");
+    auto scratchHl = Join(ws, L"scratch_hl.txt");
+    WriteText(realSeed, "REAL-SEED-INTACT");
+
+    // 1) cmd `mklink /H`: opens source with FILE_WRITE_ATTRIBUTES (copying up into
+    //    overlay) and links scratch_hl.txt to the overlay copy — in-process both names
+    //    reflect the hardlink mutation while real disk stays completely untouched.
+    auto r = RunOverlayBat(ws, {
+        L"mklink /H " + Q(scratchHl) + L" " + Q(realSeed) + L" >nul",
+        L"echo MUTATED-IN-OVERLAY> " + Q(scratchHl),
+        L"type " + Q(scratchHl),
+    });
+
+    EXPECT_EQ(0, r.code) << r.out;
+    EXPECT_TRUE(Contains(r.out, "MUTATED-IN-OVERLAY"))
+        << "scratch hardlink mutation did not stick in overlay:\n" << r.out;
+    EXPECT_EQ("REAL-SEED-INTACT", ReadText(realSeed))
+        << "CRITICAL: mutating mklink /H overlay hardlink corrupted real file on disk!";
+    EXPECT_FALSE(Exists(scratchHl));
+
+    // 2) PowerShell `New-Item -ItemType HardLink` (calls Win32 CreateHardLinkW directly
+    //    without opening the source via CreateFileW first): stages an independent copy
+    //    into \overlay so mutating the scratch link neither alters real_ps_seed.txt
+    //    in-process nor corrupts real disk!
+    std::wstring wps = WindowsPowerShell();
+    if (!wps.empty()) {
+        auto wsPs = NewWorkspace();
+        auto realPsSeed = Join(wsPs, L"real_ps_seed.txt");
+        auto scratchPsHl = Join(wsPs, L"scratch_ps_hl.txt");
+        WriteText(realPsSeed, "REAL-PS-SEED-INTACT");
+
+        std::wstring psScript =
+            L"$ErrorActionPreference = 'Stop'\n"
+            L"New-Item -ItemType HardLink -Path '" + scratchPsHl + L"' -Value '" + realPsSeed + L"' | Out-Null\n"
+            L"Set-Content -NoNewline -LiteralPath '" + scratchPsHl + L"' -Value 'PS-MUTATED'\n"
+            L"'SCRATCH=' + (Get-Content -Raw -LiteralPath '" + scratchPsHl + L"')\n"
+            L"'LOWER=' + (Get-Content -Raw -LiteralPath '" + realPsSeed + L"')\n";
+
+        auto rPs = RunOverlay(wsPs, {wps, L"-NoProfile", L"-NonInteractive", L"-Command", psScript});
+        EXPECT_EQ(0, rPs.code) << rPs.out;
+        EXPECT_TRUE(Contains(rPs.out, "SCRATCH=PS-MUTATED")) << rPs.out;
+        EXPECT_TRUE(Contains(rPs.out, "LOWER=REAL-PS-SEED-INTACT")) << rPs.out;
+        EXPECT_EQ("REAL-PS-SEED-INTACT", ReadText(realPsSeed))
+            << "CRITICAL: CreateHardLinkW into overlay corrupted real file on disk!";
+        EXPECT_FALSE(Exists(scratchPsHl));
+    }
+}
+
 }  // namespace
 }  // namespace bsxe2e

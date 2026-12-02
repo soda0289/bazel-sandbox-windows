@@ -827,6 +827,7 @@ NTSTATUS HandleFileLinkInformation(
     }
 
     // Verify read permission on the link source handle as well before creating any hardlink.
+    bool sourceAlreadyInOverlay = false;
     wstring linkSourcePath;
     if (DetourGetFinalPathByHandle(FileHandle, linkSourcePath) == ERROR_SUCCESS &&
         !IsNullOrEmptyW(linkSourcePath.c_str()) &&
@@ -835,6 +836,7 @@ NTSTATUS HandleFileLinkInformation(
         wstring virtualSrc;
         if (ReverseOverlayFinalPath(linkSourcePath, virtualSrc))
         {
+            sourceAlreadyInOverlay = true;
             linkSourcePath = std::move(virtualSrc);
         }
         PolicyResult linkSourcePolicy;
@@ -883,6 +885,44 @@ NTSTATUS HandleFileLinkInformation(
         std::wstring backing = ResolveOverlayRenameDest(targetPolicyResult);
         if (!backing.empty())
         {
+            // If the source handle points to a REAL lower file (outside the overlay),
+            // never create an NTFS hardlink in `\overlay` sharing the real file's inode
+            // (subsequent writes to the overlay file would mutate the real lower file!).
+            // Stage an independent copy into `\overlay` instead.
+            if (!sourceAlreadyInOverlay && !linkSourcePath.empty())
+            {
+                const NTSTATUS kNtStatusSuccess = (NTSTATUS)0x00000000L;
+                const NTSTATUS kNtStatusCollision = (NTSTATUS)0xC0000035L;
+                const bool replaceIfExists = IsExtendedFileInformation
+                    ? ((((const FILE_LINK_INFORMATION_EX*)FileInformation)->Flags & 0x00000001u) != 0)
+                    : (((const FILE_LINK_INFORMATION*)FileInformation)->ReplaceIfExists != FALSE);
+                if (!replaceIfExists && OverlayPathExists(backing))
+                {
+                    ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, ERROR_ALREADY_EXISTS, ERROR_ALREADY_EXISTS);
+                    SetLastError(ERROR_ALREADY_EXISTS);
+                    return kNtStatusCollision;
+                }
+                if (StageOverlayCopyFromReal(linkSourcePath, backing, replaceIfExists))
+                {
+                    if (IoStatusBlock != nullptr)
+                    {
+                        IoStatusBlock->Status = kNtStatusSuccess;
+                        IoStatusBlock->Information = 0;
+                    }
+                    ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, ERROR_SUCCESS, lastError);
+                    SetLastError(lastError);
+                    return kNtStatusSuccess;
+                }
+                DWORD copyErr = GetLastError();
+                ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, copyErr, copyErr);
+                SetLastError(copyErr);
+                if (copyErr == ERROR_ALREADY_EXISTS)
+                {
+                    return kNtStatusCollision;
+                }
+                return DETOURS_STATUS_ACCESS_DENIED;
+            }
+
             std::wstring nt = (backing.rfind(L"\\\\?\\", 0) == 0)
                 ? (L"\\??\\" + backing.substr(4))
                 : backing;
@@ -1861,6 +1901,7 @@ HANDLE WINAPI Detoured_CreateFileW(
     // literal check: a link whose real target is undeclared still resolves to a non-granted path and
     // stays denied. Reads only - write/create opens are never rescued.
     if (accessCheck.ShouldDenyAccess()
+        && !policyResult.IsExplicitlyBlocked()
         && handle != INVALID_HANDLE_VALUE
         && !WantsWriteAccess(dwDesiredAccess)
         && (WantsReadAccess(dwDesiredAccess) || WantsProbeOnlyAccess(dwDesiredAccess))
@@ -2158,10 +2199,13 @@ DWORD WINAPI Detoured_GetCurrentDirectoryA(
 // declared input (-r/-w). Matches Detoured_CreateFileW and CheckCompoundSourceReadPreOp.
 static void TryRescueProbeViaDeclaredTarget(
     LPCWSTR path,
+    const PolicyResult& literalPolicy,
     const FileReadContext& fileReadContext,
     AccessCheckResult& inOutCheck)
 {
-    if (!inOutCheck.ShouldDenyAccess() || path == nullptr || path[0] == L'\0')
+    if (!inOutCheck.ShouldDenyAccess() ||
+        literalPolicy.IsExplicitlyBlocked() ||
+        path == nullptr || path[0] == L'\0')
     {
         return;
     }
@@ -2240,7 +2284,7 @@ DWORD WINAPI Detoured_GetFileAttributesW(_In_  LPCWSTR lpFileName)
     AccessCheckResult accessCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, fileReadContext);
     if (attributes != INVALID_FILE_ATTRIBUTES && accessCheck.ShouldDenyAccess())
     {
-        TryRescueProbeViaDeclaredTarget(attrTarget, fileReadContext, accessCheck);
+        TryRescueProbeViaDeclaredTarget(attrTarget, policyResult, fileReadContext, accessCheck);
     }
 
     if (accessCheck.ShouldDenyAccess())
@@ -2341,6 +2385,7 @@ BOOL WINAPI Detoured_GetFileAttributesExW(
     {
         TryRescueProbeViaDeclaredTarget(
             overlayProbe.empty() ? lpFileName : overlayProbe.c_str(),
+            policyResult,
             fileReadContext,
             accessCheck);
     }
@@ -2468,7 +2513,10 @@ static AccessCheckResult CheckCompoundSourceReadPreOp(
     outReadContext.InferExistenceFromError(attrErr);
 
     AccessCheckResult check = sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, outReadContext);
-    if (check.ShouldDenyAccess() && attrs != INVALID_FILE_ATTRIBUTES && followReparse)
+    if (check.ShouldDenyAccess() &&
+        !sourcePolicyResult.IsExplicitlyBlocked() &&
+        attrs != INVALID_FILE_ATTRIBUTES &&
+        followReparse)
     {
         HANDLE hProbe = Real_CreateFileW(
             effectiveSourcePath,
@@ -3517,7 +3565,7 @@ BOOL WINAPI Detoured_ReplaceFileW(
                         : (L"\\\\?\\" + vpath);
                     if (OverlayPathExists(realWide.c_str()))
                     {
-                        Real_CopyFileW(realWide.c_str(), ovReplaced.c_str(), TRUE);
+                        StageOverlayCopyFromReal(realWide, ovReplaced, false);
                     }
                 }
                 effReplaced = ovReplaced.c_str();
@@ -3867,11 +3915,31 @@ BOOL WINAPI Detoured_CreateHardLinkW(
         }
     }
 
-    BOOL result = Real_CreateHardLinkW(
-        effFileName,
-        effExistingFileName,
-        lpSecurityAttributes);
-    DWORD error = GetLastError();
+    BOOL result = FALSE;
+    DWORD error = ERROR_SUCCESS;
+    if (!overlayLinkDest.empty() && overlayLinkSource.empty())
+    {
+        // Source is a real lower file while destination is redirected into `\overlay`:
+        // stage an independent copy so writes to the scratch link never mutate the real file.
+        if (OverlayPathExists(overlayLinkDest))
+        {
+            result = FALSE;
+            error = ERROR_ALREADY_EXISTS;
+        }
+        else
+        {
+            result = StageOverlayCopyFromReal(effExistingFileName, overlayLinkDest, false) ? TRUE : FALSE;
+            error = result ? ERROR_SUCCESS : GetLastError();
+        }
+    }
+    else
+    {
+        result = Real_CreateHardLinkW(
+            effFileName,
+            effExistingFileName,
+            lpSecurityAttributes);
+        error = GetLastError();
+    }
     DWORD reportedError = GetReportedError(result, error);
 
     FileReadContext sourceReadContext;
@@ -4273,7 +4341,7 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
             readContext);
         if (success && isProbeOfLastComponent && fileAccessCheck.ShouldDenyAccess())
         {
-            TryRescueProbeViaDeclaredTarget(findTarget, readContext, fileAccessCheck);
+            TryRescueProbeViaDeclaredTarget(findTarget, filePolicyResult, readContext, fileAccessCheck);
         }
 
         if (fileAccessCheck.ShouldDenyAccess())
@@ -6577,6 +6645,7 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     // reparse chain is a granted input. Reads only; name-agnostic; no less hermetic than the literal
     // check. Only DECLARED inputs (carrying the DeclaredInput marker) are rescued.
     if (accessCheck.ShouldDenyAccess()
+        && !policyResult.IsExplicitlyBlocked()
         && hasValidHandle
         && !WantsWriteAccess(opContext.DesiredAccess)
         && (WantsReadAccess(opContext.DesiredAccess) || WantsProbeOnlyAccess(opContext.DesiredAccess))
@@ -7013,6 +7082,7 @@ NTSTATUS NTAPI Detoured_NtCreateFile(
     // if it allows the read. Reads only; name-agnostic; no less hermetic than the literal check.
     // Only DECLARED inputs (carrying the DeclaredInput marker) are rescued.
     if (accessCheck.ShouldDenyAccess()
+        && !policyResult.IsExplicitlyBlocked()
         && hasValidHandle
         && !WantsWriteAccess(opContext.DesiredAccess)
         && (WantsReadAccess(opContext.DesiredAccess) || WantsProbeOnlyAccess(opContext.DesiredAccess))
@@ -7219,37 +7289,7 @@ BOOL WINAPI Detoured_GetFileInformationByName(
     // and stays denied, so hermeticity is preserved.
     if (accessCheck.ShouldDenyAccess() && querySucceeded)
     {
-        HANDLE probeHandle = Real_CreateFileW(
-            FileName,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            nullptr);
-        if (probeHandle != INVALID_HANDLE_VALUE)
-        {
-            wstring resolvedPath;
-            if (DetourGetFinalPathByHandle(probeHandle, resolvedPath) == ERROR_SUCCESS && !resolvedPath.empty())
-            {
-                PolicyResult resolvedPolicy;
-                if (resolvedPolicy.Initialize(resolvedPath.c_str()))
-                {
-                    AccessCheckResult resolvedCheck = resolvedPolicy.CheckReadAccess(RequestedReadAccess::Probe, fileReadContext);
-                    // Only rescue links to DECLARED inputs (carrying the DeclaredInput marker) - not files merely
-                    // readable via the whole-filesystem root scope. See Detoured_CreateFileW for the
-                    // execroot-symlink leak this guards against (_main -> real source tree).
-                    if (!resolvedCheck.ShouldDenyAccess() && resolvedPolicy.IsDeclaredInput())
-                    {
-                        Dbg(L"Handle-resolution probe fallback: allowing '%s' via resolved target '%s'.",
-                            policyResult.GetCanonicalizedPath().GetPathString(),
-                            resolvedPolicy.GetCanonicalizedPath().GetPathString());
-                        accessCheck = resolvedCheck;
-                    }
-                }
-            }
-            CloseHandle(probeHandle);
-        }
+        TryRescueProbeViaDeclaredTarget(FileName, policyResult, fileReadContext, accessCheck);
     }
 
     if (accessCheck.ShouldDenyAccess())

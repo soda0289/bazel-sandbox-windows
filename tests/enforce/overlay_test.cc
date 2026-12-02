@@ -898,5 +898,48 @@ TEST_F(EnforceTest, OverlayTruncateExistingOnLowerFile) {
     EXPECT_TRUE(StartsWithSeedData(hiddenSeed));
 }
 
+// Regression: explicit default NTFS stream syntax (file.txt::$DATA) must honor
+// CREATE_NEW collision checks against visible lower files just like file.txt,
+// while succeeding into the overlay when the lower file is masked by --filter-inputs.
+TEST_F(EnforceTest, OverlayCreateNewExplicitDefaultStreamCollidesWithLowerFile) {
+    SetOverlayNames(L"");
+    auto ws = NewWorkspace();
+    auto col = Join(ws, L"col.txt");
+    WriteText(col, "LOWER-COLLIDE");
+
+    EXPECT_EQ(kOtherError, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                                       {L"createnew", col + L"::$DATA"}));
+    EXPECT_EQ("LOWER-COLLIDE", ReadText(col));
+
+    auto wsFiltered = NewWorkspace();
+    auto hiddenCol = Join(wsFiltered, L"col.txt");
+    WriteText(hiddenCol, "HIDDEN-LOWER");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", wsFiltered, L"--filter-inputs", L"--write-overlay"},
+                               {L"createnew", hiddenCol + L"::$DATA"}));
+    EXPECT_EQ("HIDDEN-LOWER", ReadText(hiddenCol));
+}
+
+// Regression: Bazel marks bazel-out lower artifacts FILE_ATTRIBUTE_READONLY.
+// Staging a copy-up into \overlay must strip FILE_ATTRIBUTE_READONLY on the
+// private shadow copy while leaving the real lower file read-only and intact.
+TEST_F(EnforceTest, OverlayReadOnlyLowerFileCopiedUpStripsReadOnlyAttribute) {
+    SetOverlayNames(L"");
+    auto ws = NewWorkspace();
+    auto ro = Join(ws, L"ro_seed.txt");
+    WriteText(ro, "seed-data-readonly");
+    ASSERT_TRUE(SetFileAttributesW(ro.c_str(), FILE_ATTRIBUTE_READONLY));
+
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"writeadskeepbase", ro}));
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"trunclower", ro}));
+    DWORD attrs = GetFileAttributesW(ro.c_str());
+    EXPECT_NE(INVALID_FILE_ATTRIBUTES, attrs);
+    EXPECT_NE(0u, attrs & FILE_ATTRIBUTE_READONLY);
+    EXPECT_EQ("seed-data-readonly", ReadText(ro));
+
+    SetFileAttributesW(ro.c_str(), FILE_ATTRIBUTE_NORMAL);
+}
+
 }  // namespace
 }  // namespace bsx

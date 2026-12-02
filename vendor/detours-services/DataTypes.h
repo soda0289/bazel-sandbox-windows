@@ -203,6 +203,10 @@ enum FileAccessPolicy
     // etc.) never inspect this bit, so it is inert for access decisions.
     FileAccessPolicy_DeclaredInput = 0x2000,
 
+    // Tags an explicit -b (--sandbox_block_path) scope so reparse-target rescue never
+    // overrides an explicit block. CODESYNC: Policy_ExplicitBlock in manifest_builder.h.
+    FileAccessPolicy_ExplicitBlock = 0x4000,
+
     // FileAccessPolicy_ReportAccess (the ReportAccessIfExistent|ReportAccessIfNonExistent
     // combo) removed with those bits: per-scope explicit reporting is never set here.
 
