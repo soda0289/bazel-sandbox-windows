@@ -52,7 +52,8 @@ TEST_F(EnforceTest, ReadThroughUndeclaredJunctionToDeniedTargetDenied) {
     EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"read", Join(link, L"f.txt")}));
 }
 
-// Handle-less stat parity (GetFileInformationByName, libuv's fast fs.stat path).
+// Handle-less + Win32 stat parity (GetFileInformationByName, GetFileAttributesW,
+// GetFileAttributesExW, and exact FindFirstFileExW).
 TEST_F(EnforceTest, StatByNameThroughUndeclaredJunctionToGrantedTargetAllowed) {
     auto ws = NewWorkspace();
     auto exec = Join(ws, L"jexec");
@@ -62,6 +63,9 @@ TEST_F(EnforceTest, StatByNameThroughUndeclaredJunctionToGrantedTargetAllowed) {
     WriteText(Join(grant, L"f.txt"), "payload");
     ASSERT_TRUE(MakeJunction(glink, grant));
     EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant}, {L"statbyname", Join(glink, L"f.txt")}));
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant}, {L"stat", Join(glink, L"f.txt")}));
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant}, {L"statex", Join(glink, L"f.txt")}));
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant}, {L"findfile", Join(glink, L"f.txt")}));
 }
 
 TEST_F(EnforceTest, StatByNameThroughUndeclaredJunctionToDeniedTargetDenied) {
@@ -73,6 +77,9 @@ TEST_F(EnforceTest, StatByNameThroughUndeclaredJunctionToDeniedTargetDenied) {
     WriteText(Join(real, L"f.txt"), "payload");
     ASSERT_TRUE(MakeJunction(link, real));
     EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"statbyname", Join(link, L"f.txt")}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"stat", Join(link, L"f.txt")}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"statex", Join(link, L"f.txt")}));
+    EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"findfile", Join(link, L"f.txt")}));
 }
 
 // An undeclared junction whose target resolves OUTSIDE every -W deny scope, and is
@@ -88,6 +95,36 @@ TEST_F(EnforceTest, ReadThroughUndeclaredJunctionToRootBaselineTargetDenied) {
     auto olink = Join(exec, L"olink");
     ASSERT_TRUE(MakeJunction(olink, outside));
     EXPECT_EQ(kDenied, RunProbe({L"-W", exec}, {L"read", Join(olink, L"f.txt")}));
+}
+
+// Regression (#1, privilege-free junction variant): CopyFileW, CopyFile2, and
+// CreateHardLinkW through an un-granted directory junction whose target IS a
+// declared input (-r) must succeed end-to-end (post-check honors pre-op rescue).
+TEST_F(EnforceTest, CompoundCopyAndHardlinkThroughUndeclaredJunctionToGrantedTargetAllowed) {
+    auto ws = NewWorkspace();
+    auto exec = Join(ws, L"jexec");
+    auto grant = Join(exec, L"jgrant");
+    auto glink = Join(exec, L"glink");
+    MakeDirs(grant);
+    WriteText(Join(grant, L"f.txt"), "junction-rescued");
+    ASSERT_TRUE(MakeJunction(glink, grant));
+
+    auto srcViaJunction = Join(glink, L"f.txt");
+    auto outCopy = Join(exec, L"out_copy.txt");
+    auto outCopy2 = Join(exec, L"out_copy2.txt");
+    auto outHl = Join(exec, L"out_hl.txt");
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant, L"-w", outCopy},
+                            {L"copy", srcViaJunction, outCopy}));
+    EXPECT_EQ("junction-rescued", ReadText(outCopy));
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant, L"-w", outCopy2},
+                            {L"copy2", srcViaJunction, outCopy2}));
+    EXPECT_EQ("junction-rescued", ReadText(outCopy2));
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", exec, L"-r", grant, L"-w", outHl},
+                            {L"hardlink", outHl, srcViaJunction}));
+    EXPECT_EQ("junction-rescued", ReadText(outHl));
 }
 
 // --- File symlinks (require SeCreateSymbolicLinkPrivilege) ------------------
@@ -202,6 +239,62 @@ TEST_F(ReparseSymlinkTest, CreateSymlinkInReadOnlyScopeDenied) {
     EXPECT_EQ(kDenied,
               RunProbe({L"-W", ws, L"-r", ws}, {L"symlink", linkPath, targetPath}));
     EXPECT_FALSE(Exists(linkPath));
+}
+
+// Regression (#1): Compound file ops (CopyFileW, CopyFile2, CreateHardLinkW) whose
+// source is an un-granted symlink/junction pointing to a DECLARED input (-r) must
+// keep the pre-op rescue through post-check and succeed into a declared -w output!
+TEST_F(ReparseSymlinkTest, CompoundCopyAndHardlinkFromSymlinkToDeclaredInputAllowed) {
+    auto ws = NewWorkspace();
+    auto target = Join(ws, L"declared_target.txt");
+    WriteText(target, "rescued-payload");
+    auto linkdir = Join(ws, L"ungranted_lnk");
+    MakeDirs(linkdir);
+    auto flink = Join(linkdir, L"flink.txt");
+    if (!MakeFileSymlink(flink, target))
+        GTEST_SKIP() << "symlink creation failed at runtime";
+
+    auto outCopy = Join(ws, L"out_copy.txt");
+    auto outCopy2 = Join(ws, L"out_copy2.txt");
+    auto outHl = Join(ws, L"out_hl.txt");
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", target, L"-w", outCopy},
+                            {L"copy", flink, outCopy}));
+    EXPECT_EQ("rescued-payload", ReadText(outCopy));
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", target, L"-w", outCopy2},
+                            {L"copy2", flink, outCopy2}));
+    EXPECT_EQ("rescued-payload", ReadText(outCopy2));
+
+    EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", target, L"-w", outHl},
+                            {L"hardlink", outHl, flink}));
+    EXPECT_EQ("rescued-payload", ReadText(outHl));
+}
+
+// Conversely, when the symlink points to an UNDECLARED file, CopyFileW / CopyFile2 /
+// CreateHardLinkW must be denied BEFORE creating or mutating the destination.
+TEST_F(ReparseSymlinkTest, CompoundCopyAndHardlinkFromSymlinkToUndeclaredTargetDenied) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"undeclared_secret.txt");
+    WriteText(secret, "secret");
+    auto linkdir = Join(ws, L"ungranted_lnk");
+    MakeDirs(linkdir);
+    auto slink = Join(linkdir, L"slink.txt");
+    if (!MakeFileSymlink(slink, secret))
+        GTEST_SKIP() << "symlink creation failed at runtime";
+
+    auto outCopy = Join(ws, L"denied_copy.txt");
+    auto outCopy2 = Join(ws, L"denied_copy2.txt");
+    auto outHl = Join(ws, L"denied_hl.txt");
+
+    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-w", outCopy}, {L"copy", slink, outCopy}));
+    EXPECT_FALSE(Exists(outCopy));
+
+    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-w", outCopy2}, {L"copy2", slink, outCopy2}));
+    EXPECT_FALSE(Exists(outCopy2));
+
+    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-w", outHl}, {L"hardlink", outHl, slink}));
+    EXPECT_FALSE(Exists(outHl));
 }
 
 }  // namespace

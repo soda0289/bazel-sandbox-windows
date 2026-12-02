@@ -72,11 +72,11 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
     if (pathType == PathType::LocalDevice || pathType == PathType::Win32Nt) {
         bool maybeStartsWithDrive = absolutePathLength >= 2 && IsDriveLetter(absolutePath[0]) && absolutePath[1] == L':';
 
-        // For a normal Win32 path, C: means C:<current directory on C> or C:\ if one is not set. But \\.\C:, \\?\C:, and \??\C:
-        // mean 'the device C:'. We don't care to model access to devices (volumes in this case).
+        // Raw volume handles (\\.\C:, \\?\C:, \??\C:) must NOT be granted AllowAll
+        // (which would permit raw volume writes on elevated CI runners); let them
+        // evaluate against normal manifest policy instead.
         if (maybeStartsWithDrive && absolutePathLength == 2) {
-            policy = FileAccessPolicy_AllowAll;
-            return true;
+            return false;
         }
 
         // maybeStartsWithDrive => absolutePathLength >= 3
@@ -84,8 +84,8 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
 
         // We do not provide a special case for e.g. \\.\C:\foo (equivalent to the Win32 C:\foo) but we do want to allow access
         // to genuine non-filesystem DosDevices (e.g. \\.\NUL, \\.\Nsi, \\.\pipe\...).
-        // Filesystem / volume namespace aliases (UNC\, Volume{GUID}\, GLOBALROOT\, Harddisk*, Device\, Mup\, LanmanRedirector\)
-        // are NEVER special-cased to AllowAll: if unnormalized they must still be subject to manifest root policy.
+        // Filesystem / volume / raw-disk aliases (UNC\, Volume{GUID}\, GLOBALROOT\, Harddisk*, PhysicalDrive*, CdRom*, Scsi*,
+        // Device\, Mup\, LanmanRedirector\) are NEVER special-cased to AllowAll.
         bool startsWithDriveRoot = maybeStartsWithDrive && absolutePath[2] == L'\\';
         if (!startsWithDriveRoot) {
             auto hasCiPrefix = [&](PCWSTR pfx) -> bool {
@@ -93,16 +93,19 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
                 return absolutePathLength >= n &&
                        CompareStringOrdinal(absolutePath, (int)n, pfx, (int)n, TRUE) == CSTR_EQUAL;
             };
-            const bool isFilesystemAlias =
+            const bool isFilesystemOrDiskAlias =
                 hasCiPrefix(L"UNC\\") ||
                 hasCiPrefix(L"Volume{") ||
                 hasCiPrefix(L"GLOBALROOT") ||
                 hasCiPrefix(L"Harddisk") ||
+                hasCiPrefix(L"PhysicalDrive") ||
+                hasCiPrefix(L"CdRom") ||
+                hasCiPrefix(L"Scsi") ||
                 hasCiPrefix(L"Device\\") ||
                 hasCiPrefix(L"\\Device\\") ||
                 hasCiPrefix(L"Mup\\") ||
                 hasCiPrefix(L"LanmanRedirector\\");
-            if (!isFilesystemAlias) {
+            if (!isFilesystemOrDiskAlias) {
                 policy = FileAccessPolicy_AllowAll;
                 return true;
             }

@@ -139,6 +139,18 @@ public:
         return m_policySearchCursor.IsValid() && !m_policySearchCursor.SearchWasTruncated;
     }
 
+    // True iff this path is an exact manifest tree node that has child records
+    // beneath it (e.g. an intermediate ancestor directory leading down to a
+    // declared -r/-w input/output). Unlike IsExactManifestNode(), leaf -b block
+    // nodes have BucketCount == 0, so they are NOT kept visible in directory
+    // enumeration when !AllowRead().
+    bool HasManifestChildNodes() const {
+        return m_policySearchCursor.IsValid() &&
+               !m_policySearchCursor.SearchWasTruncated &&
+               m_policySearchCursor.Record != nullptr &&
+               m_policySearchCursor.Record->BucketCount > 0;
+    }
+
     // True iff the effective policy for this path carries the bazel "declared input"
     // marker (FileAccessPolicy_DeclaredInput), i.e. the path is covered by an
     // EXPLICIT -r/-w/-d/tool grant (or is a descendant of a granted directory, since

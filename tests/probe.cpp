@@ -2246,11 +2246,231 @@ int DoNtRootDupRead(const wchar_t* dir, const wchar_t* relName) {
     return kOtherError;
 }
 
+// Regression (#1): CopyFile2 wrapper mapping HRESULT to probe exit codes.
+int DoCopy2(const wchar_t* src, const wchar_t* dst) {
+    HRESULT hr = CopyFile2(src, dst, nullptr);
+    if (SUCCEEDED(hr)) return kOk;
+    DWORD err = (HRESULT_FACILITY(hr) == FACILITY_WIN32) ? HRESULT_CODE(hr) : static_cast<DWORD>(hr);
+    if (err == ERROR_ACCESS_DENIED) return kDenied;
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return kNotFound;
+    return kOtherError;
+}
+
+// Regression (#2): Query FileCaseSensitiveInfo (Win32 FILE_INFO_BY_HANDLE_CLASS == 23,
+// 4-byte buffer) on <dir> after writing an overlay entry inside it. Must NOT be
+// misrouted into directory-enumeration splicing (which failed with ERROR_BAD_LENGTH
+// / ERROR_MORE_DATA on the 4-byte buffer).
+int DoQueryCaseSensitive(const wchar_t* dir) {
+    std::wstring dummy = std::wstring(dir) + L"\\cs_probe_ov.txt";
+    (void)DoWrite(dummy.c_str());
+
+    HANDLE hDir = CreateFileW(
+        dir, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) return MapLastError();
+
+    ULONG flags = 0;
+    BOOL ok = GetFileInformationByHandleEx(
+        hDir, static_cast<FILE_INFO_BY_HANDLE_CLASS>(23), &flags, sizeof(flags));
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(hDir);
+    if (ok) return kOk;
+    // ERROR_NOT_SUPPORTED / ERROR_INVALID_PARAMETER / ERROR_INVALID_FUNCTION are
+    // normal OS responses when per-dir case sensitivity is not enabled; buffer-size
+    // errors indicate TryMapHandleDirInfoClass hijacked class 23 as a dir enum!
+    if (err == ERROR_BAD_LENGTH || err == ERROR_MORE_DATA ||
+        err == ERROR_INSUFFICIENT_BUFFER) {
+        return kOtherError;
+    }
+    return kOk;
+}
+
+// Regression (#4): Dual-stack AF_INET6 TCP connect (e.g. ::ffff:127.0.0.1 vs ::ffff:8.8.8.8).
+int DoConnect6(const wchar_t* host6, const wchar_t* portStr) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return (WSAGetLastError() == WSAEACCES) ? kDenied : kOtherError;
+    }
+    SOCKET s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        int e = WSAGetLastError();
+        WSACleanup();
+        return (e == WSAEACCES) ? kDenied : kOtherError;
+    }
+    DWORD v6only = 0;
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+
+    sockaddr_in6 addr6{};
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_port = htons(static_cast<unsigned short>(_wtoi(portStr)));
+    if (InetPtonW(AF_INET6, host6, &addr6.sin6_addr) != 1) {
+        closesocket(s);
+        WSACleanup();
+        return kBadUsage;
+    }
+    int r = connect(s, reinterpret_cast<sockaddr*>(&addr6), sizeof(addr6));
+    int e = (r == 0) ? 0 : WSAGetLastError();
+    closesocket(s);
+    WSACleanup();
+    if (r == 0) return kOk;
+    return (e == WSAEACCES) ? kDenied : kOk;
+}
+
+// Regression (#5): WSAConnectByNameW + GetAddrInfoW name-policy check.
+// Under -N, non-loopback hostnames (including "127.leak.invalid") must be rejected
+// by our detour BEFORE touching DNS: GetAddrInfoW returns WSAHOST_NOT_FOUND and
+// WSAConnectByNameW fails with WSAEACCES (whereas if allowed through to DNS,
+// WSAConnectByNameW would fail with WSAHOST_NOT_FOUND instead of WSAEACCES).
+int DoCheckLocalName(const wchar_t* nodename) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return (WSAGetLastError() == WSAEACCES) ? kDenied : kOtherError;
+    }
+    ADDRINFOW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    PADDRINFOW res = nullptr;
+    int gai = GetAddrInfoW(nodename, L"9", &hints, &res);
+    if (res != nullptr) FreeAddrInfoW(res);
+
+    SOCKET s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        int e = WSAGetLastError();
+        WSACleanup();
+        return (e == WSAEACCES) ? kDenied : kOtherError;
+    }
+    DWORD v6only = 0;
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+    wchar_t nodeMut[256]{};
+    wcsncpy_s(nodeMut, nodename, _TRUNCATE);
+    wchar_t portMut[] = L"9";
+    SOCKADDR_STORAGE localAddr{}, remoteAddr{};
+    DWORD localLen = sizeof(localAddr), remoteLen = sizeof(remoteAddr);
+    timeval tv{0, 100000};
+    BOOL cbn = WSAConnectByNameW(
+        s, nodeMut, portMut, &localLen, reinterpret_cast<LPSOCKADDR>(&localAddr),
+        &remoteLen, reinterpret_cast<LPSOCKADDR>(&remoteAddr), &tv, nullptr);
+    int cbnErr = cbn ? 0 : WSAGetLastError();
+    closesocket(s);
+    WSACleanup();
+
+    if (cbnErr == WSAEACCES) return kDenied;
+    if (gai == 0) return kOk;
+    return (gai == WSAHOST_NOT_FOUND) ? kNotFound : kOtherError;
+}
+
+// Regression (#6): Write an NTFS alternate data stream (<file>:ads) under
+// --write-overlay and verify the visible lower file's default stream is preserved
+// via copy-up (not shadowed by a 0-byte empty backing file) while :ads reads back.
+int DoWriteAdsKeepBase(const wchar_t* filePath) {
+    std::wstring adsPath = std::wstring(filePath) + L":ads";
+    HANDLE hAds = CreateFileW(adsPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hAds == INVALID_HANDLE_VALUE) return MapLastError();
+    const char kAdsPayload[] = "ADS_OK";
+    DWORD written = 0;
+    BOOL wok = WriteFile(hAds, kAdsPayload, sizeof(kAdsPayload) - 1, &written, nullptr);
+    CloseHandle(hAds);
+    if (!wok || written != sizeof(kAdsPayload) - 1) return kOtherError;
+
+    // Default stream must still contain non-empty lower bytes ("seed-data").
+    HANDLE hBase = CreateFileW(filePath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hBase == INVALID_HANDLE_VALUE) return MapLastError();
+    char baseBuf[64]{};
+    DWORD baseRead = 0;
+    BOOL brok = ReadFile(hBase, baseBuf, sizeof(baseBuf) - 1, &baseRead, nullptr);
+    CloseHandle(hBase);
+    if (!brok || baseRead == 0 || strncmp(baseBuf, "seed-data", 9) != 0) {
+        return kOtherError;
+    }
+
+    // Alternate stream must read back "ADS_OK".
+    HANDLE hAdsR = CreateFileW(adsPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hAdsR == INVALID_HANDLE_VALUE) return MapLastError();
+    char adsBuf[32]{};
+    DWORD adsRead = 0;
+    BOOL arok = ReadFile(hAdsR, adsBuf, sizeof(adsBuf) - 1, &adsRead, nullptr);
+    CloseHandle(hAdsR);
+    if (!arok || adsRead != sizeof(kAdsPayload) - 1 ||
+        strncmp(adsBuf, kAdsPayload, sizeof(kAdsPayload) - 1) != 0) {
+        return kOtherError;
+    }
+    return kOk;
+}
+
+// Regression (#7): Open an existing lower file with TRUNCATE_EXISTING + GENERIC_WRITE
+// and verify it succeeds and truncates the overlay view to 0 bytes.
+int DoTruncLower(const wchar_t* filePath) {
+    HANDLE h = CreateFileW(filePath, GENERIC_WRITE, 0, nullptr,
+                           TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    CloseHandle(h);
+
+    HANDLE hr = CreateFileW(filePath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hr == INVALID_HANDLE_VALUE) return MapLastError();
+    LARGE_INTEGER sz{};
+    BOOL sok = GetFileSizeEx(hr, &sz);
+    CloseHandle(hr);
+    if (!sok || sz.QuadPart != 0) return kOtherError;
+    return kOk;
+}
+
+// Regression (#8): Open \Device via NtOpenDirectoryObject and then open relative
+// "Afd\Endpoint" via NtCreateFile(RootDirectory = hDeviceDir). Must be blocked
+// under -n with STATUS_ACCESS_DENIED (kDenied).
+int DoOpenAfdRelative() {
+    using NtOpenDirectoryObjectFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto ntOpenDir = reinterpret_cast<NtOpenDirectoryObjectFn>(
+        GetProcAddress(ntdll, "NtOpenDirectoryObject"));
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(ntdll, "NtCreateFile"));
+    if (ntOpenDir == nullptr || ntCreateFile == nullptr) return kOtherError;
+
+    const wchar_t kDevDir[] = L"\\Device";
+    UNICODE_STRING usDir{};
+    usDir.Buffer = const_cast<wchar_t*>(kDevDir);
+    usDir.Length = sizeof(kDevDir) - sizeof(wchar_t);
+    usDir.MaximumLength = sizeof(kDevDir);
+    OBJECT_ATTRIBUTES oaDir;
+    InitializeObjectAttributes(&oaDir, &usDir, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE hDevDir = nullptr;
+    NTSTATUS stDir = ntOpenDir(&hDevDir, 0x0003 /*DIRECTORY_QUERY|DIRECTORY_TRAVERSE*/, &oaDir);
+    if (stDir != 0 || hDevDir == nullptr) return kOtherError;
+
+    const wchar_t kRelAfd[] = L"Afd\\Endpoint";
+    UNICODE_STRING usRel{};
+    usRel.Buffer = const_cast<wchar_t*>(kRelAfd);
+    usRel.Length = sizeof(kRelAfd) - sizeof(wchar_t);
+    usRel.MaximumLength = sizeof(kRelAfd);
+    OBJECT_ATTRIBUTES oaRel;
+    InitializeObjectAttributes(&oaRel, &usRel, OBJ_CASE_INSENSITIVE, hDevDir, nullptr);
+
+    HANDLE hAfd = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    NTSTATUS st = ntCreateFile(
+        &hAfd, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oaRel, &iosb,
+        nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, 0, nullptr, 0);
+    if (hAfd != nullptr) CloseHandle(hAfd);
+    CloseHandle(hDevDir);
+    if (st == static_cast<NTSTATUS>(0xC0000022L)) return kDenied;
+    return kOk;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"stdio") return DoStdio();
     if (argc >= 2 && std::wstring(argv[1]) == L"openafd") return DoOpenAfd();
+    if (argc >= 2 && std::wstring(argv[1]) == L"openafdrel") return DoOpenAfdRelative();
     if (argc < 3) {
         fwprintf(stderr, L"usage: probe <op> <arg> [args...]  (see header for the op list)\n");
         return kBadUsage;
@@ -2533,6 +2753,18 @@ int wmain(int argc, wchar_t** argv) {
         if (argc < 4) return kBadUsage;
         return DoNtRootDupRead(argv[2], argv[3]);
     }
+    if (op == L"copy2") {
+        if (argc < 4) return kBadUsage;
+        return DoCopy2(argv[2], argv[3]);
+    }
+    if (op == L"querycasesensitive") return DoQueryCaseSensitive(argv[2]);
+    if (op == L"connect6") {
+        if (argc < 4) return kBadUsage;
+        return DoConnect6(argv[2], argv[3]);
+    }
+    if (op == L"checklocalname") return DoCheckLocalName(argv[2]);
+    if (op == L"writeadskeepbase") return DoWriteAdsKeepBase(argv[2]);
+    if (op == L"trunclower") return DoTruncLower(argv[2]);
     fwprintf(stderr, L"probe: unknown op '%s'\n", argv[1]);
     return kBadUsage;
 }

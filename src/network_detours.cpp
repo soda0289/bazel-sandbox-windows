@@ -83,7 +83,13 @@ bool IsLoopbackAddr(const sockaddr* sa, int len) {
     if (sa->sa_family == AF_INET6) {
         if (len < static_cast<int>(sizeof(sockaddr_in6))) return false;
         const auto* s6 = reinterpret_cast<const sockaddr_in6*>(sa);
-        return IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) != 0;
+        if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) != 0) return true;
+        // Dual-stack sockets (Java, .NET DualMode, Node) connect to IPv4
+        // loopback using IPv4-mapped IPv6 addresses (::ffff:127.x.y.z).
+        if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) != 0) {
+            return s6->sin6_addr.u.Byte[12] == 127;
+        }
+        return false;
     }
     // AF_UNIX / AF_BTH / etc.: local transports, not "the network".
     return true;
@@ -112,10 +118,15 @@ bool IsLocalNameW(const wchar_t* name) {
     }
     if (_wcsicmp(name, L"localhost") == 0) return true;
     if (_wcsicmp(name, L"ip6-localhost") == 0) return true;
-    if (wcscmp(name, L"127.0.0.1") == 0) return true;
-    if (wcscmp(name, L"::1") == 0) return true;
-    // Any 127.x.y.z literal.
-    if (wcsncmp(name, L"127.", 4) == 0) return true;
+    in_addr a4{};
+    if (InetPtonW(AF_INET, name, &a4) == 1) {
+        return (ntohl(a4.s_addr) >> 24) == 127;
+    }
+    in6_addr a6{};
+    if (InetPtonW(AF_INET6, name, &a6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&a6) != 0 ||
+               (IN6_IS_ADDR_V4MAPPED(&a6) != 0 && a6.u.Byte[12] == 127);
+    }
     return false;
 }
 
@@ -123,9 +134,15 @@ bool IsLocalNameA(const char* name) {
     if (name == nullptr || name[0] == '\0') return true;
     if (_stricmp(name, "localhost") == 0) return true;
     if (_stricmp(name, "ip6-localhost") == 0) return true;
-    if (strcmp(name, "127.0.0.1") == 0) return true;
-    if (strcmp(name, "::1") == 0) return true;
-    if (strncmp(name, "127.", 4) == 0) return true;
+    in_addr a4{};
+    if (InetPtonA(AF_INET, name, &a4) == 1) {
+        return (ntohl(a4.s_addr) >> 24) == 127;
+    }
+    in6_addr a6{};
+    if (InetPtonA(AF_INET6, name, &a6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&a6) != 0 ||
+               (IN6_IS_ADDR_V4MAPPED(&a6) != 0 && a6.u.Byte[12] == 127);
+    }
     return false;
 }
 

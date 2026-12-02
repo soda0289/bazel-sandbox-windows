@@ -326,6 +326,28 @@ try {
         Write-Host $symRes.Output
     }
 
+    # 7) --sandbox_block_path=<ws> must override Bazel's automatic -r <ws>\a.txt
+    #    (artifact.getPath()) grant when an action reads the host workspace path
+    #    directly, even though <ws>\a.txt is a more specific child of -b <ws>.
+    $escapedWsFile = ($ws + '\a.txt').Replace('\', '\\')
+    Add-Content -LiteralPath (Join-Path $ws 'BUILD.bazel') @"
+
+genrule(
+    name = "blocked_host_src",
+    srcs = ["a.txt"],
+    outs = ["blocked_host_src.out"],
+    cmd_bat = "type \"$escapedWsFile\" > `$@",
+)
+"@
+    Write-Host "-- //:blocked_host_src under windows-sandbox + --sandbox_block_path=<ws> (expect failure)"
+    $blkRes = Invoke-Bazel (@('build', '//:blocked_host_src', "--sandbox_block_path=$ws") + $sbxFlags)
+    if ($blkRes.Code -ne 0) {
+        Pass '--sandbox_block_path ancestor overrides descendant -r grant'
+    } else {
+        Fail '--sandbox_block_path ancestor overrides descendant -r grant' 'build unexpectedly succeeded despite --sandbox_block_path'
+        Write-Host $blkRes.Output
+    }
+
     $summary = "$script:Passed passed, $script:Failed failed"
     if ($script:Failed -gt 0) { Write-Host "== FAILED: $summary =="; $exitCode = 1 }
     else { Write-Host "== OK: $summary =="; $exitCode = 0 }

@@ -143,6 +143,19 @@ TEST_F(EnforceTest, NativeDeviceVolumeGlobalrootAndDupRootEnforced) {
         EXPECT_EQ(kOk,
                   RunProbe({L"-W", ws, L"-r", ws}, {L"read", globalRootPath}));
     }
+
+    // Regression (#13): Raw volume device aliases (\\.\X:, \\?\X:) must NOT be
+    // granted unconditional Policy_AllowAll bypass.
+    std::wstring rawVol = L"\\\\.\\";
+    rawVol += secret[0];
+    rawVol += L':';
+    std::wstring rootSlash;
+    rootSlash += secret[0];
+    rootSlash += L":\\";
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", rootSlash}, {L"read", rawVol}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws}, {L"write", rawVol}));
 }
 
 }  // namespace

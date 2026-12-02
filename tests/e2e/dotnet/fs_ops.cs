@@ -34,6 +34,20 @@ internal static class Program {
             return 2;
         }
         string ws = args[0];
+        if (args.Length >= 2 && args[1] == "truncate") {
+            string target = Path.Combine(ws, "real_trunc.txt");
+            using (FileStream fs = File.Open(target, FileMode.Truncate, FileAccess.Write)) {
+                // Intentionally write 0 bytes: exercises TRUNCATE_EXISTING on a real lower file.
+            }
+            string afterTrunc = File.ReadAllText(target);
+            using (FileStream fs = File.Open(target, FileMode.Append, FileAccess.Write))
+            using (StreamWriter sw = new StreamWriter(fs)) {
+                sw.Write("NEW");
+            }
+            string afterAppend = File.ReadAllText(target);
+            Console.Write("TRUNC_LEN=" + afterTrunc.Length + " AFTER_APPEND=" + afterAppend + " LIST=" + ListDir(ws));
+            return 0;
+        }
         string d = Path.Combine(ws, "wd");
         Directory.CreateDirectory(d);
 

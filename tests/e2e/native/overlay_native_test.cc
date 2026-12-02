@@ -829,5 +829,100 @@ TEST_F(OverlayTest, NativeOverlayCwdStatOpenConsistent) {
     EXPECT_FALSE(Exists(wd)) << "overlay dir leaked onto real disk";
 }
 
+// End-to-end regression (#1): under --filter-inputs --write-overlay, `cmd copy`
+// (CopyFileW/CopyFileExW) from an un-granted directory junction whose target IS a
+// declared -r input must succeed into the overlay and read back cleanly, while
+// copying through a junction to an UNDECLARED target fails without creating dest.
+TEST_F(OverlayTest, NativeFilterOverlayCopyThroughJunctionToDeclaredInput) {
+    auto ws = NewWorkspace();
+    auto realPkg = Join(ws, L"real_pkg");
+    auto secretPkg = Join(ws, L"secret_pkg");
+    ASSERT_TRUE(CreateDirectoryW(realPkg.c_str(), nullptr));
+    ASSERT_TRUE(CreateDirectoryW(secretPkg.c_str(), nullptr));
+    auto declFile = Join(realPkg, L"index.js");
+    auto secretFile = Join(secretPkg, L"secret.js");
+    WriteText(declFile, "JUNCTION-COPY-OK");
+    WriteText(secretFile, "SECRET-PAYLOAD");
+
+    // Create junctions outside the sandbox using cmd `mklink /J` (no elevation required).
+    auto linkDecl = Join(ws, L"nm_decl");
+    auto linkSecret = Join(ws, L"nm_secret");
+    std::wstring mkCmd = L"\"" + CmdExe() + L"\" /d /s /c \"mklink /J " +
+                         Q(linkDecl) + L" " + Q(realPkg) + L" >nul && mklink /J " +
+                         Q(linkSecret) + L" " + Q(secretPkg) + L" >nul\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(mkCmd.begin(), mkCmd.end());
+    cmdBuf.push_back(L'\0');
+    ASSERT_TRUE(CreateProcessW(CmdExe().c_str(), cmdBuf.data(), nullptr, nullptr,
+                               FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD mkRc = 1;
+    GetExitCodeProcess(pi.hProcess, &mkRc);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ASSERT_EQ(0u, mkRc);
+
+    auto outOk = Join(ws, L"copied_ok.js");
+    auto outBad = Join(ws, L"copied_bad.js");
+    auto r = RunFilteredOverlayBat(ws, /*declaredInputs*/ {declFile}, {
+        L"copy /y " + Q(Join(linkDecl, L"index.js")) + L" " + Q(outOk) + L" >nul",
+        L"type " + Q(outOk),
+        L"copy /y " + Q(Join(linkSecret, L"secret.js")) + L" " + Q(outBad) + L" >nul 2>&1",
+        L"if exist " + Q(outBad) + L" (echo BADCOPIED) else (echo BADDENIED)",
+    });
+
+    EXPECT_TRUE(Contains(r.out, "JUNCTION-COPY-OK"))
+        << "cmd copy through junction to declared input failed:\n" << r.out;
+    EXPECT_TRUE(Contains(r.out, "BADDENIED"))
+        << "cmd copy through junction to undeclared target was not blocked:\n" << r.out;
+    EXPECT_FALSE(Contains(r.out, "BADCOPIED")) << r.out;
+    EXPECT_FALSE(Exists(outOk)) << "overlay copy leaked onto real disk";
+    EXPECT_FALSE(Exists(outBad)) << "blocked copy created file on real disk";
+}
+
+// End-to-end regression (#6 & #7): ConstrainedLanguage-safe Windows PowerShell +
+// cmd exercising NTFS alternate data stream (`:Zone.Identifier`) write + copy-up
+// preservation of the lower file + Clear-Content truncation + clean directory listing.
+TEST_F(OverlayTest, NativeOverlayNtfsAdsAndClearContentPreserveRealFiles) {
+    std::wstring wps = WindowsPowerShell();
+    if (wps.empty()) GTEST_SKIP() << "Windows PowerShell 5.1 not present";
+
+    auto ws = NewWorkspace();
+    auto lower = Join(ws, L"lower.txt");
+    auto truncFile = Join(ws, L"trunc.txt");
+    WriteText(lower, "LOWER-BASE-BYTES");
+    WriteText(truncFile, "NON-EMPTY-LOWER");
+
+    // Written ConstrainedLanguage-safe (cmdlets + primitive operators only).
+    std::wstring psScript =
+        L"$ErrorActionPreference = 'Stop'\n"
+        L"Set-Content -LiteralPath '" + lower + L"' -Stream 'Zone.Identifier' -Value 'ZONEDATA'\n"
+        L"'BASE=' + (Get-Content -Raw -LiteralPath '" + lower + L"')\n"
+        L"'ADS=' + (Get-Content -Raw -LiteralPath '" + lower + L"' -Stream 'Zone.Identifier')\n"
+        L"Clear-Content -LiteralPath '" + truncFile + L"'\n"
+        L"'TRUNCLEN=' + (Get-Item -LiteralPath '" + truncFile + L"').Length\n"
+        L"'NAMES=' + ((Get-ChildItem -LiteralPath '" + ws + L"').Name -join ',')\n";
+
+    auto r = RunOverlay(ws, {wps, L"-NoProfile", L"-NonInteractive", L"-Command", psScript});
+    EXPECT_EQ(0, r.code) << r.out;
+    EXPECT_TRUE(Contains(r.out, "BASE=LOWER-BASE-BYTES"))
+        << "writing :Zone.Identifier shadowed or wiped base stream:\n" << r.out;
+    EXPECT_TRUE(Contains(r.out, "ADS=ZONEDATA"))
+        << "reading back :Zone.Identifier from overlay failed:\n" << r.out;
+    EXPECT_TRUE(Contains(r.out, "TRUNCLEN=0"))
+        << "Clear-Content truncation failed on lower file:\n" << r.out;
+    EXPECT_FALSE(Contains(r.out, "bzltmp"))
+        << "copy-up temp artifact leaked into enumerated directory:\n" << r.out;
+    EXPECT_FALSE(Contains(r.out, "stage."))
+        << "copy-up stage artifact leaked into enumerated directory:\n" << r.out;
+
+    // Real files on disk must be completely untouched and have no :Zone.Identifier ADS.
+    EXPECT_EQ("LOWER-BASE-BYTES", ReadText(lower));
+    EXPECT_EQ("NON-EMPTY-LOWER", ReadText(truncFile));
+    EXPECT_FALSE(Exists(lower + L":Zone.Identifier"));
+}
+
 }  // namespace
 }  // namespace bsxe2e

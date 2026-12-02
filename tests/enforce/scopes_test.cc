@@ -175,5 +175,35 @@ TEST_F(EnforceTest, BlockOverridesSamePathReadAndWriteGrants) {
               RunProbe({L"-W", ws, L"-b", secret, L"-w", secret}, {L"write", secret}));
 }
 
+// Regression (#3): -b on a parent directory must override descendant -r and -w
+// grants, and under --filter-inputs a leaf -b node must be hidden from directory
+// enumeration while non-blocked declared siblings remain visible.
+TEST_F(EnforceTest, BlockedParentOverridesDescendantGrantsAndHidesLeafInEnum) {
+    auto ws = NewWorkspace();
+    auto blockedDir = Join(ws, L"blocked_sub");
+    MakeDirs(blockedDir);
+    auto descIn = Join(blockedDir, L"in.txt");
+    auto descOut = Join(blockedDir, L"out.txt");
+    WriteText(descIn, "blocked-child");
+
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", blockedDir, L"-r", descIn},
+                       {L"read", descIn}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", blockedDir, L"-w", descOut},
+                       {L"write", descOut}));
+    EXPECT_FALSE(Exists(descOut));
+
+    // Under --filter-inputs, a blocked leaf file (-b a.txt) inside a readable
+    // cone (-r ws) must be hidden from enumeration, while unblocked seed.txt stays visible.
+    auto blockedFile = Join(ws, L"a.txt");
+    EXPECT_EQ(kNotFound,
+              RunProbeRaw({L"-W", ws, L"--filter-inputs", L"-r", ws, L"-b", blockedFile},
+                          {L"enumfind", ws, L"a.txt"}));
+    EXPECT_EQ(kOk,
+              RunProbeRaw({L"-W", ws, L"--filter-inputs", L"-r", ws, L"-b", blockedFile},
+                          {L"enumfind", ws, L"seed.txt"}));
+}
+
 }  // namespace
 }  // namespace bsx

@@ -853,5 +853,50 @@ TEST_F(EnforceTest, OverlayOpenExistingRwMasksHiddenInput) {
     EXPECT_EQ("TOP_SECRET_LOWER_PAYLOAD", ReadText(secret));
 }
 
+// Regression (#2): Win32 GetFileInformationByHandleEx class 23 (FileCaseSensitiveInfo)
+// must NOT be mismapped to NT directory enumeration class 63 when overlay entries exist.
+TEST_F(EnforceTest, OverlayFileCaseSensitiveInfoNotMisroutedAsDirEnum) {
+    SetOverlayNames(L"");
+    auto ws = NewWorkspace();
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"querycasesensitive", ws}));
+    EXPECT_FALSE(Exists(Join(ws, L"cs_probe_ov.txt")));
+    auto ws2 = NewWorkspace();
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws2, L"--filter-inputs", L"--write-overlay"},
+                               {L"querycasesensitive", ws2}));
+}
+
+// Regression (#6): Writing an NTFS alternate data stream (<file>:ads) on a visible
+// lower file under --write-overlay must copy up the base file first (preserving
+// its default stream bytes) and keep real disk untouched.
+TEST_F(EnforceTest, OverlayWriteAdsPreservesVisibleLowerBaseStream) {
+    SetOverlayNames(L"");
+    auto ws = NewWorkspace();
+    auto seed = Join(ws, L"seed.txt");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"writeadskeepbase", seed}));
+    EXPECT_TRUE(StartsWithSeedData(seed));
+    EXPECT_FALSE(Exists(seed + L":ads"));
+}
+
+// Regression (#7): Opening a visible lower file with TRUNCATE_EXISTING + GENERIC_WRITE
+// under --write-overlay must succeed (seeding a 0-byte overlay copy) without
+// mutating the real lower file; on a hidden undeclared file under --filter-inputs
+// it must return kNotFound.
+TEST_F(EnforceTest, OverlayTruncateExistingOnLowerFile) {
+    SetOverlayNames(L"");
+    auto ws = NewWorkspace();
+    auto seed = Join(ws, L"seed.txt");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"trunclower", seed}));
+    EXPECT_TRUE(StartsWithSeedData(seed));
+
+    auto wsHidden = NewWorkspace();
+    auto hiddenSeed = Join(wsHidden, L"seed.txt");
+    EXPECT_EQ(kNotFound, RunProbeRaw({L"-W", wsHidden, L"--filter-inputs", L"--write-overlay"},
+                                     {L"trunclower", hiddenSeed}));
+    EXPECT_TRUE(StartsWithSeedData(hiddenSeed));
+}
+
 }  // namespace
 }  // namespace bsx

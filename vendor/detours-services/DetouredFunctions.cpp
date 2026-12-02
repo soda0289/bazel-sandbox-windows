@@ -2152,6 +2152,49 @@ DWORD WINAPI Detoured_GetCurrentDirectoryA(
     return (DWORD)numCharsRequiredIncTerminatingNull;
 }
 
+// Shared handle-resolution probe fallback: when a path-based probe (GetFileAttributesW,
+// GetFileAttributesExW, exact FindFirstFileExW, or GetFileInformationByName) traverses
+// an un-granted junction or symlink, check whether the final target is an explicitly
+// declared input (-r/-w). Matches Detoured_CreateFileW and CheckCompoundSourceReadPreOp.
+static void TryRescueProbeViaDeclaredTarget(
+    LPCWSTR path,
+    const FileReadContext& fileReadContext,
+    AccessCheckResult& inOutCheck)
+{
+    if (!inOutCheck.ShouldDenyAccess() || path == nullptr || path[0] == L'\0')
+    {
+        return;
+    }
+    DWORD savedErr = GetLastError();
+    HANDLE probeHandle = Real_CreateFileW(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (probeHandle != INVALID_HANDLE_VALUE)
+    {
+        wstring resolvedPath;
+        if (DetourGetFinalPathByHandle(probeHandle, resolvedPath) == ERROR_SUCCESS && !resolvedPath.empty())
+        {
+            PolicyResult resolvedPolicy;
+            if (resolvedPolicy.Initialize(resolvedPath.c_str()))
+            {
+                AccessCheckResult resolvedCheck =
+                    resolvedPolicy.CheckReadAccess(RequestedReadAccess::Probe, fileReadContext);
+                if (!resolvedCheck.ShouldDenyAccess() && resolvedPolicy.IsDeclaredInput())
+                {
+                    inOutCheck = resolvedCheck;
+                }
+            }
+        }
+        CloseHandle(probeHandle);
+    }
+    SetLastError(savedErr);
+}
+
 IMPLEMENTED(Detoured_GetFileAttributesW)
 DWORD WINAPI Detoured_GetFileAttributesW(_In_  LPCWSTR lpFileName)
 {
@@ -2195,6 +2238,10 @@ DWORD WINAPI Detoured_GetFileAttributesW(_In_  LPCWSTR lpFileName)
     fileOperationContext.OpenedFileOrDirectoryAttributes = attributes;
 
     AccessCheckResult accessCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, fileReadContext);
+    if (attributes != INVALID_FILE_ATTRIBUTES && accessCheck.ShouldDenyAccess())
+    {
+        TryRescueProbeViaDeclaredTarget(attrTarget, fileReadContext, accessCheck);
+    }
 
     if (accessCheck.ShouldDenyAccess())
     {
@@ -2290,6 +2337,13 @@ BOOL WINAPI Detoured_GetFileAttributesExW(
         : INVALID_FILE_ATTRIBUTES;
 
     AccessCheckResult accessCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, fileReadContext);
+    if (querySucceeded && accessCheck.ShouldDenyAccess())
+    {
+        TryRescueProbeViaDeclaredTarget(
+            overlayProbe.empty() ? lpFileName : overlayProbe.c_str(),
+            fileReadContext,
+            accessCheck);
+    }
 
     // No need to enforce chain of reparse point accesess because if the path points to a symbolic link,
     // then GetFileAttributes returns attributes for the symbolic link.
@@ -2397,8 +2451,13 @@ static AccessCheckResult CheckCompoundSourceReadPreOp(
     LPCWSTR effectiveSourcePath,
     const PolicyResult& sourcePolicyResult,
     bool followReparse,
-    FileReadContext& outReadContext)
+    FileReadContext& outReadContext,
+    bool* outRescuedByDeclaredTarget = nullptr)
 {
+    if (outRescuedByDeclaredTarget != nullptr)
+    {
+        *outRescuedByDeclaredTarget = false;
+    }
     DWORD lastErrSaved = GetLastError();
     DWORD attrs = Real_GetFileAttributesW(effectiveSourcePath);
     DWORD attrErr = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
@@ -2432,6 +2491,10 @@ static AccessCheckResult CheckCompoundSourceReadPreOp(
                     if (!resolvedCheck.ShouldDenyAccess() && resolvedPolicy.IsDeclaredInput())
                     {
                         check = resolvedCheck;
+                        if (outRescuedByDeclaredTarget != nullptr)
+                        {
+                            *outRescuedByDeclaredTarget = true;
+                        }
                     }
                 }
             }
@@ -2565,8 +2628,9 @@ static BOOL WINAPI DetoursCopyFileEx(
     // Enforce source read policy PRE-OPERATION so a denied source never truncates or
     // writes bytes to the destination (or creates overlay backing directories).
     FileReadContext preSourceReadContext;
+    bool copyRescuedByTarget = false;
     AccessCheckResult preSourceCheck = CheckCompoundSourceReadPreOp(
-        effExistingFileName, sourcePolicyResult, !copySymlink, preSourceReadContext);
+        effExistingFileName, sourcePolicyResult, !copySymlink, preSourceReadContext, &copyRescuedByTarget);
     if (preSourceCheck.ShouldDenyAccess())
     {
         sourceOpContext.OpenedFileOrDirectoryAttributes =
@@ -2612,7 +2676,9 @@ static BOOL WINAPI DetoursCopyFileEx(
     sourceOpContext.OpenedFileOrDirectoryAttributes = GetAttributesForFileOrDirectory(false);
     destinationOpContext.OpenedFileOrDirectoryAttributes = GetAttributesForFileOrDirectory(false);
 
-    AccessCheckResult sourceAccessCheck = sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
+    AccessCheckResult sourceAccessCheck = copyRescuedByTarget
+        ? preSourceCheck
+        : sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, error);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, reportedError, error);
@@ -2818,8 +2884,9 @@ HRESULT WINAPI Detoured_CopyFile2(
     const bool copy2Symlink = pExtendedParameters != nullptr &&
                               (pExtendedParameters->dwCopyFlags & COPY_FILE_COPY_SYMLINK) != 0;
     FileReadContext preCopy2ReadCtx;
+    bool copy2RescuedByTarget = false;
     AccessCheckResult preCopy2Check = CheckCompoundSourceReadPreOp(
-        effExistingFileName, sourcePolicyResult, !copy2Symlink, preCopy2ReadCtx);
+        effExistingFileName, sourcePolicyResult, !copy2Symlink, preCopy2ReadCtx, &copy2RescuedByTarget);
     if (preCopy2Check.ShouldDenyAccess())
     {
         sourceOpContext.OpenedFileOrDirectoryAttributes =
@@ -2850,7 +2917,9 @@ HRESULT WINAPI Detoured_CopyFile2(
     sourceOpContext.OpenedFileOrDirectoryAttributes = GetAttributesForFileOrDirectory(false);
     destinationOpContext.OpenedFileOrDirectoryAttributes = GetAttributesForFileOrDirectory(false);
 
-    AccessCheckResult sourceAccessCheck = sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
+    AccessCheckResult sourceAccessCheck = copy2RescuedByTarget
+        ? preCopy2Check
+        : sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
 
     ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, reportedError, error);
     ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, reportedError, error);
@@ -3778,8 +3847,9 @@ BOOL WINAPI Detoured_CreateHardLinkW(
     // Enforce source read policy PRE-OPERATION so a denied source never creates a hardlink
     // on disk (previously Real_CreateHardLinkW executed first and left a live link behind!).
     FileReadContext preHlReadContext;
+    bool hlRescuedByTarget = false;
     AccessCheckResult preHlSourceCheck = CheckCompoundSourceReadPreOp(
-        effExistingFileName, sourcePolicyResult, true, preHlReadContext);
+        effExistingFileName, sourcePolicyResult, true, preHlReadContext, &hlRescuedByTarget);
     if (preHlSourceCheck.ShouldDenyAccess())
     {
         DWORD denyError = preHlSourceCheck.DenialError(ShouldDeniedReadsAsNotFound());
@@ -3808,7 +3878,9 @@ BOOL WINAPI Detoured_CreateHardLinkW(
     sourceReadContext.OpenedDirectory = false; // TODO: Perhaps CreateHardLink fails with a nice error code in this case.
     sourceReadContext.InferExistenceFromError(result ? ERROR_SUCCESS : error);
 
-    AccessCheckResult sourceAccessCheck = sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
+    AccessCheckResult sourceAccessCheck = hlRescuedByTarget
+        ? preHlSourceCheck
+        : sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, sourceReadContext);
 
     if (sourceAccessCheck.ShouldDenyAccess())
     {
@@ -4199,6 +4271,10 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
         AccessCheckResult fileAccessCheck = filePolicyResult.CheckReadAccess(
             isEnumeration ? RequestedReadAccess::EnumerationProbe : RequestedReadAccess::Probe,
             readContext);
+        if (success && isProbeOfLastComponent && fileAccessCheck.ShouldDenyAccess())
+        {
+            TryRescueProbeViaDeclaredTarget(findTarget, readContext, fileAccessCheck);
+        }
 
         if (fileAccessCheck.ShouldDenyAccess())
         {
@@ -6108,6 +6184,36 @@ static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
         {
             return true;
         }
+        // Also resolve NT object-directory handles (e.g. NtOpenDirectoryObject("\Device")
+        // + relative ObjectName = "Afd\Endpoint"), where GetFinalPathNameByHandle fails.
+        using NtQueryObjectFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        static NtQueryObjectFn s_ntQueryObject = reinterpret_cast<NtQueryObjectFn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject"));
+        if (s_ntQueryObject != nullptr)
+        {
+            alignas(void*) BYTE objBuf[1024]{};
+            ULONG retLen = 0;
+            // ObjectNameInformation == 1; begins with a UNICODE_STRING.
+            if (NT_SUCCESS(s_ntQueryObject(objectAttributes->RootDirectory, 1,
+                                           objBuf, sizeof(objBuf), &retLen)))
+            {
+                const auto* us = reinterpret_cast<const UNICODE_STRING*>(objBuf);
+                if (us->Buffer != nullptr && us->Length > 0)
+                {
+                    wstring combined(us->Buffer, us->Length / sizeof(wchar_t));
+                    if (!combined.empty() && combined.back() != L'\\' &&
+                        !rawName.empty() && rawName.front() != L'\\')
+                    {
+                        combined += L'\\';
+                    }
+                    combined += rawName;
+                    if (bazelsandbox::IsAfdDeviceName(combined.c_str()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     return false;
 }
@@ -6201,9 +6307,10 @@ static DWORD MapNtCreateDispositionToWin32Disposition(ULONG ntDisposition)
         return OPEN_EXISTING;
     case FILE_OPEN_IF:
         return OPEN_ALWAYS;
-    case FILE_OVERWRITE: // For some reason, CreateFile(TRUNCATE_EXISTING) doesn't actually map to this (but something else may use it).
-    case FILE_SUPERSEDE: // Technically this creates a new file rather than truncating.
+    case FILE_OVERWRITE: // Fails if absent (like Win32 TRUNCATE_EXISTING).
         return TRUNCATE_EXISTING;
+    case FILE_SUPERSEDE: // Replaces if present or creates if absent.
+        return CREATE_ALWAYS;
     default:
         return 0;
     }

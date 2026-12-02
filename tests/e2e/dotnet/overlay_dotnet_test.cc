@@ -59,6 +59,28 @@ TEST_F(OverlayTest, DotnetFsMutationOps) {
     EXPECT_FALSE(Exists(Join(ws, L"wd"))) << "overlay directory leaked onto real disk";
 }
 
+// Regression for #6: File.Open(path, FileMode.Truncate, FileAccess.Write) issues
+// CreateFileW(TRUNCATE_EXISTING) on a real visible lower file. The overlay must
+// seed an empty 0-byte upper copy rather than failing with ERROR_FILE_NOT_FOUND
+// against a non-existent backing path, while leaving the real file untouched.
+TEST_F(OverlayTest, DotnetFileModeTruncateRealFile) {
+    std::wstring launcher = OverlayTest::ToolFromEnv("E2E_DOTNET_FSOPS");
+    if (launcher.empty())
+        GTEST_SKIP() << "fs_ops csharp_binary launcher missing (E2E_DOTNET_FSOPS)";
+
+    auto ws = NewWorkspace();
+    auto realFile = Join(ws, L"real_trunc.txt");
+    WriteText(realFile, "ORIGINAL-LOWER-CONTENT");
+
+    auto r = RunOverlay(ws, {OverlayTest::CmdExe(), L"/c", launcher, ws, L"truncate"});
+
+    EXPECT_EQ(0, r.code) << r.out;
+    EXPECT_TRUE(Contains(r.out, "TRUNC_LEN=0")) << "FileMode.Truncate did not zero overlay view:\n" << r.out;
+    EXPECT_TRUE(Contains(r.out, "AFTER_APPEND=NEW")) << "append after truncate failed:\n" << r.out;
+    EXPECT_TRUE(Contains(r.out, "LIST=real_trunc.txt")) << "staging or duplicate leaked into listing:\n" << r.out;
+    EXPECT_EQ("ORIGINAL-LOWER-CONTENT", ReadText(realFile)) << "real lower file was modified on disk";
+}
+
 // Enumeration is the overlay's hardest area: a single directory listing must
 // splice overlay-only entries into a directory that already has real on-disk
 // entries (without duplicates), reflect the removal of an overlay-created

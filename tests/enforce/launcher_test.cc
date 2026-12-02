@@ -276,5 +276,27 @@ TEST_F(EnforceTest, RelativeToolResolvesAgainstWorkingDir) {
                           L"tools\\local_probe.exe", L"read", target}));
 }
 
+// Regression (#9): An extensionless command name must resolve only ".exe" (matching
+// CreateProcessW) and bind lpApplicationName to the verified PE binary so a decoy
+// ".bat" in workingDir cannot hijack manifest/PE checks, while explicit ".bat"
+// invocations still execute through cmd.exe.
+TEST_F(EnforceTest, ExtensionlessToolPrefersExeOverDecoyBatAndExplicitBatRuns) {
+    auto ws = NewWorkspace();
+    auto decoyBat = Join(ws, L"mytool.bat");
+    auto decoyMarker = Join(ws, L"decoy_ran.txt");
+    WriteText(decoyBat, "@echo hijacked> decoy_ran.txt\r\n@exit /b 99\r\n");
+
+    auto realExe = Join(ws, L"mytool.exe");
+    ASSERT_TRUE(CopyFileW(ProbePath().c_str(), realExe.c_str(), FALSE));
+
+    // Extensionless "mytool" must launch mytool.exe (exit 0), NOT mytool.bat (exit 99).
+    EXPECT_EQ(0, RunSandbox({L"-W", ws, L"-H", L"-w", ws, L"--", L"mytool", L"exit", L"0"}));
+    EXPECT_FALSE(Exists(decoyMarker));
+
+    // Explicit "mytool.bat" must still execute cleanly via CreateProcessW's batch support.
+    EXPECT_EQ(99, RunSandbox({L"-W", ws, L"-H", L"-r", decoyBat, L"-w", ws, L"--", L"mytool.bat"}));
+    EXPECT_TRUE(Exists(decoyMarker));
+}
+
 }  // namespace
 }  // namespace bsx

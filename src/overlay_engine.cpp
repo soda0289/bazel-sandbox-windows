@@ -57,6 +57,54 @@ bool ShouldRedirectToOverlay(const PolicyResult& pr)
 // path is not under it (should not happen: the redirect cone == the source root by
 // construction), we fall back to a full drive-letter mirror (\\?\<root>\C\ws\...)
 // as defensive insurance. Returns "" if the input is not a drive-letter path.
+// Splits any NTFS stream suffix (e.g. ":ads" or "::$DATA" on the final path
+// component) from `path` into `basePath` and `streamSuffix`. Drive-letter colons
+// ("C:...") are never treated as stream separators.
+static void SplitNtfsStreamSuffix(
+    const std::wstring& path,
+    std::wstring& basePath,
+    std::wstring& streamSuffix)
+{
+    size_t lastSep = path.find_last_of(L"\\/");
+    size_t compStart = (lastSep == std::wstring::npos) ? 0 : (lastSep + 1);
+    size_t scanFrom = (lastSep == std::wstring::npos && path.size() >= 2 && path[1] == L':')
+        ? 2
+        : compStart;
+    size_t colonPos = path.find(L':', scanFrom);
+    if (colonPos != std::wstring::npos)
+    {
+        basePath = path.substr(0, colonPos);
+        streamSuffix = path.substr(colonPos);
+    }
+    else
+    {
+        basePath = path;
+        streamSuffix.clear();
+    }
+}
+
+// Compute the process-private sibling staging directory ("...\bzlsbx-<pid>-<tick>\stage")
+// adjacent to g_bazelWriteOverlayRoot ("...\bzlsbx-<pid>-<tick>\overlay") so copy-up
+// temporary files sit on the same volume outside the enumerated overlay tree.
+static std::wstring OverlayStageDir()
+{
+    if (g_bazelWriteOverlayRoot == nullptr || g_bazelWriteOverlayRoot[0] == L'\0')
+    {
+        return std::wstring();
+    }
+    std::wstring root(g_bazelWriteOverlayRoot);
+    while (!root.empty() && root.back() == L'\\') root.pop_back();
+    size_t sep = root.find_last_of(L'\\');
+    std::wstring stage = (sep != std::wstring::npos)
+        ? (root.substr(0, sep + 1) + L"stage")
+        : (root + L".stage");
+    std::wstring extStage = (stage.compare(0, 2, L"\\\\") == 0)
+        ? (L"\\\\?\\UNC\\" + stage.substr(2))
+        : (L"\\\\?\\" + stage);
+    CreateDirectoryW(extStage.c_str(), nullptr);
+    return extStage;
+}
+
 std::wstring OverlayBackingPath(const std::wstring& virtualPath)
 {
     if (virtualPath.empty())
@@ -64,14 +112,22 @@ std::wstring OverlayBackingPath(const std::wstring& virtualPath)
         return std::wstring();
     }
 
+    std::wstring baseVirtual;
+    std::wstring streamSuffix;
+    SplitNtfsStreamSuffix(virtualPath, baseVirtual, streamSuffix);
+    if (baseVirtual.empty())
+    {
+        return std::wstring();
+    }
+
     // Normalize "UNC\server\share\..." (from \\?\UNC\...) to "\\server\share\..." so
     // it matches g_bazelOverlaySourceRoot regardless of Win32 vs Win32Nt UNC form.
     std::wstring normVirtual;
-    const std::wstring* vp = &virtualPath;
-    if (virtualPath.size() >= 4 &&
-        CompareStringOrdinal(virtualPath.c_str(), 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL)
+    const std::wstring* vp = &baseVirtual;
+    if (baseVirtual.size() >= 4 &&
+        CompareStringOrdinal(baseVirtual.c_str(), 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL)
     {
-        normVirtual = L"\\\\" + virtualPath.substr(4);
+        normVirtual = L"\\\\" + baseVirtual.substr(4);
         vp = &normVirtual;
     }
 
@@ -97,6 +153,7 @@ std::wstring OverlayBackingPath(const std::wstring& virtualPath)
             backing += g_bazelWriteOverlayRoot;
             if (!rest.empty() && rest.front() != L'\\') backing += L'\\';
             backing += rest;
+            backing += streamSuffix;
             return backing;
         }
     }
@@ -112,6 +169,7 @@ std::wstring OverlayBackingPath(const std::wstring& virtualPath)
     backing += L'\\';
     backing += (*vp)[0];          // drive letter (colon dropped)
     backing += vp->substr(2);     // "\ws\scratch.txt"
+    backing += streamSuffix;
     return backing;
 }
 
@@ -370,47 +428,22 @@ bool OverlayBackingExists(const std::wstring& virtualPathNoPrefix)
     {
         return false;
     }
-    const std::wstring backing = OverlayBackingPath(virtualPathNoPrefix);
-    return !backing.empty() && OverlayPathExists(backing);
+    std::wstring baseVirtual;
+    std::wstring streamSuffix;
+    SplitNtfsStreamSuffix(virtualPathNoPrefix, baseVirtual, streamSuffix);
+    const std::wstring baseBacking = OverlayBackingPath(baseVirtual);
+    return !baseBacking.empty() && OverlayPathExists(baseBacking);
 }
 
-// True if an EXISTING real file at this policy's path is HIDDEN from the
-// sandboxed process by the Bazel input filter (--filter-inputs): an undeclared
-// input that the read/enumeration hooks make appear absent (denied reads masked
-// to NOT_FOUND; undeclared children removed from listings).
-//
-// The predicate must be independent of the write-overlay backing store: by the
-// time this runs the write pre-check (PolicyResult::AllowWrite) has already
-// seeded a backing shadow for a pre-existing undeclared file under --write-overlay,
-// so CheckReadAccess / HasOverlayBackingShadow would spuriously report it visible.
-// Instead we consult only the STATIC manifest policy, mirroring the enumeration
-// filter's visibility rule (IsEnumChildVisible): a path is visible iff its policy
-// allows read (a declared input, or under a declared directory-input cone) or it
-// is an exact ancestor node leading to a declared input. Everything else is an
-// undeclared input the filter hides.
-//
-// Gated on ShouldDeniedReadsAsNotFound() (set only by --filter-inputs): without
-// the filter the execroot cone grants blanket read, nothing is hidden, and this
-// returns false - so CREATE_NEW keeps its plain fail-if-exists behavior.
 bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult)
 {
     if (!ShouldDeniedReadsAsNotFound())
     {
         return false;
     }
-    return !(policyResult.AllowRead() || policyResult.IsExactManifestNode());
+    return !(policyResult.AllowRead() || policyResult.HasManifestChildNodes());
 }
 
-// Decide the path to hand to Real_CreateFileW for a Model W redirect, preparing
-// the backing store as needed. Returns the backing path (to open instead of the
-// virtual path) or "" to leave the open on the real virtual path.
-//
-//  * Write-intent open of a redirectable path: ensure backing dirs, copy-up the
-//    real file first when the disposition preserves existing content, and return
-//    the backing path (its on-disk existence is the record of the redirect).
-//  * Read-intent open of a path whose backing already exists (this action wrote
-//    it): return the backing path so the read sees the overlay copy.
-//  * Otherwise: return "" (open the real path unchanged).
 std::wstring ResolveOverlayOpenPath(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,
@@ -422,110 +455,98 @@ std::wstring ResolveOverlayOpenPath(
     }
 
     const std::wstring virtualPath(policyResult.GetTranslatedPathWithoutTypePrefix());
-    std::wstring backing = OverlayBackingPath(virtualPath);
-    if (backing.empty())
-    {
-        return std::wstring();
-    }
+    std::wstring baseVirtual;
+    std::wstring streamSuffix;
+    SplitNtfsStreamSuffix(virtualPath, baseVirtual, streamSuffix);
 
-    // Directory-handle resolution. When the directory exists on the REAL disk we
-    // must NOT redirect: enumeration (NtQueryDirectoryFile) has to list the REAL
-    // directory so real entries are returned, and the overlay's own children are
-    // spliced in separately by InsertOverlayEntries. Redirecting a real directory's
-    // open to the backing store would enumerate ONLY the backing dir - dropping real
-    // siblings AND double-listing the overlay files that insertion then re-adds.
-    //
-    // An OVERLAY-ONLY directory (present in the backing store but not on the real
-    // disk - e.g. a scratch dir created via CreateDirectoryW, which Model W redirects
-    // into the backing store) has no real directory to open, so we DO redirect its
-    // handle to the backing directory. The OS then enumerates the backing children
-    // directly; InsertOverlayEntries detects the absent real dir and adds nothing, so
-    // there is no double-listing. Under --filter-inputs those backing children stay
-    // visible via the HasOverlayBackingShadow (backing-existence) enumeration
-    // carve-out. The backing dir exists as soon as any file under it is written
-    // (EnsureBackingParentDirs), so the real-dir-first ordering here is load-bearing.
-    const std::wstring realWidePath = L"\\\\?\\" + virtualPath;
-    if (OverlayIsDirectory(realWidePath))
+    std::wstring baseBacking = OverlayBackingPath(baseVirtual);
+    if (baseBacking.empty())
     {
         return std::wstring();
     }
-    if (OverlayIsDirectory(backing))
+    std::wstring backing = baseBacking + streamSuffix;
+
+    const std::wstring realWidePath = (baseVirtual.compare(0, 2, L"\\\\") == 0)
+        ? (L"\\\\?\\UNC\\" + baseVirtual.substr(2))
+        : (L"\\\\?\\" + baseVirtual);
+    if (streamSuffix.empty())
     {
-        return backing;
+        if (OverlayIsDirectory(realWidePath))
+        {
+            return std::wstring();
+        }
+        if (OverlayIsDirectory(baseBacking))
+        {
+            return baseBacking;
+        }
     }
 
     const bool wantsWrite = WantsWriteAccess(dwDesiredAccess);
-    const bool backingExists = OverlayPathExists(backing);
+    const bool backingExists = OverlayPathExists(baseBacking);
 
     if (wantsWrite)
     {
-        // CREATE_NEW must fail if the file already exists in the MERGED view (real
-        // execroot OR this action's overlay) AND that existing file is VISIBLE to
-        // the tool. When we have no backing copy yet but the real undeclared file
-        // exists and is visible, redirecting to the (absent) backing path would let
-        // CREATE_NEW wrongly succeed against an empty backing file. Leave the open
-        // on the real path: CREATE_NEW does not open or mutate an existing file, so
-        // the OS fails it with ERROR_FILE_EXISTS - the correct merged-view result -
-        // without touching the real bytes.
-        //
-        // Exception (linux-sandbox parity): under --filter-inputs an undeclared
-        // pre-existing file is HIDDEN (its reads are masked to NOT_FOUND), so the
-        // merged view treats it as ABSENT. CREATE_NEW must then SUCCEED into the
-        // backing store, matching linux-sandbox whose throwaway execroot never
-        // contains the undeclared file. In that case we fall through to
-        // create-in-backing below (the real bytes remain untouched). Without
-        // --filter-inputs the file is visible, so we keep the fail-if-exists
-        // behavior above.
-        //
-        // (If the backing copy already exists, we fall through and redirect; Real
-        // CREATE_NEW then fails against the existing backing file, which is likewise
-        // correct. If neither exists, we create the new file in the backing store.)
-        if (dwCreationDisposition == CREATE_NEW && !backingExists)
+        if (dwCreationDisposition == CREATE_NEW && !backingExists && streamSuffix.empty())
         {
-            const std::wstring realWideNew = L"\\\\?\\" + virtualPath;
-            if (OverlayPathExists(realWideNew) && !OverlayRealFileHiddenByFilter(policyResult))
+            if (OverlayPathExists(realWidePath) && !OverlayRealFileHiddenByFilter(policyResult))
             {
                 return std::wstring();
             }
         }
 
-        EnsureBackingParentDirs(backing);
+        EnsureBackingParentDirs(baseBacking);
 
-        // Copy-up: ONLY when the real lower file is actually visible to this action
-        // (!OverlayRealFileHiddenByFilter). Under --filter-inputs an undeclared file
-        // on the real execroot is logically non-existent; copying it up on OPEN_ALWAYS
-        // or OPEN_EXISTING + GENERIC_WRITE would leak its hidden bytes into the backing
-        // store! When hidden:
-        //   * OPEN_EXISTING / TRUNCATE_EXISTING redirects to the absent `backing` path
-        //     and naturally fails with FILE_NOT_FOUND, matching linux-sandbox;
-        //   * OPEN_ALWAYS / CREATE_ALWAYS / CREATE_NEW creates a fresh empty file in
-        //     `backing` without reading or touching the hidden real file.
-        // When the lower file IS visible (e.g. --permissive --write-overlay), stage
-        // into a unique sibling temp file and atomically rename into place so racing
-        // readers never observe a half-copied file.
-        if (!backingExists &&
-            dwCreationDisposition != CREATE_ALWAYS &&
-            dwCreationDisposition != TRUNCATE_EXISTING &&
-            dwCreationDisposition != CREATE_NEW &&
-            !OverlayRealFileHiddenByFilter(policyResult))
+        // Determine whether this write targets a named stream (e.g. ":Zone.Identifier")
+        // rather than the default unnamed data stream ("" or "::$DATA"). Writing a named
+        // stream on a visible lower file must preserve the base file's bytes via copy-up!
+        const bool isAlternateNamedStream =
+            !streamSuffix.empty() &&
+            CompareStringOrdinal(streamSuffix.c_str(), -1, L"::$DATA", -1, TRUE) != CSTR_EQUAL;
+
+        if (!backingExists && !OverlayRealFileHiddenByFilter(policyResult) &&
+            OverlayPathExists(realWidePath.c_str()))
         {
-            const std::wstring realWide = (virtualPath.compare(0, 2, L"\\\\") == 0)
-                ? (L"\\\\?\\UNC\\" + virtualPath.substr(2))
-                : (L"\\\\?\\" + virtualPath);
-            if (OverlayPathExists(realWide.c_str()))
+            if (isAlternateNamedStream ||
+                (dwCreationDisposition != CREATE_ALWAYS &&
+                 dwCreationDisposition != TRUNCATE_EXISTING &&
+                 dwCreationDisposition != CREATE_NEW))
             {
-                static volatile LONG s_copyUpSeq = 0;
-                LONG seq = InterlockedIncrement(&s_copyUpSeq);
-                wchar_t suffix[64];
-                swprintf_s(suffix, L".bzltmp.%lu.%lu.%ld",
-                           GetCurrentProcessId(), GetCurrentThreadId(), seq);
-                std::wstring tmpBacking = backing + suffix;
-                if (CopyFileW(realWide.c_str(), tmpBacking.c_str(), TRUE /*failIfExists*/))
+                // Stage in the private sibling `\stage` directory outside the enumerated
+                // overlay tree, then atomically rename into `baseBacking`.
+                const std::wstring stageDir = OverlayStageDir();
+                if (!stageDir.empty())
                 {
-                    if (!MoveFileExW(tmpBacking.c_str(), backing.c_str(), 0))
+                    static volatile LONG s_copyUpSeq = 0;
+                    LONG seq = InterlockedIncrement(&s_copyUpSeq);
+                    wchar_t leaf[64];
+                    swprintf_s(leaf, L"\\stage.%lu.%lu.%ld.tmp",
+                               GetCurrentProcessId(), GetCurrentThreadId(), seq);
+                    std::wstring tmpStage = stageDir + leaf;
+                    if (CopyFileW(realWidePath.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/))
                     {
-                        DeleteFileW(tmpBacking.c_str());
+                        if (!MoveFileExW(tmpStage.c_str(), baseBacking.c_str(), 0))
+                        {
+                            DeleteFileW(tmpStage.c_str());
+                        }
                     }
+                    else
+                    {
+                        DeleteFileW(tmpStage.c_str());
+                    }
+                }
+            }
+            else if (dwCreationDisposition == TRUNCATE_EXISTING)
+            {
+                // Visible lower file opened with TRUNCATE_EXISTING / FILE_OVERWRITE:
+                // seed a 0-byte backing file so the redirected open truncates cleanly
+                // instead of failing with ERROR_FILE_NOT_FOUND.
+                HANDLE hSeed = CreateFileW(
+                    baseBacking.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hSeed != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(hSeed);
                 }
             }
         }
@@ -818,7 +839,7 @@ bool IsEnumChildVisible(const PolicyResult& directoryPolicyResult, const wchar_t
         return true;
     }
 
-    return childPolicy.AllowRead() || childPolicy.IsExactManifestNode()
+    return childPolicy.AllowRead() || childPolicy.HasManifestChildNodes()
 #if _WIN32
         // Reveal entries this process created in a write-overlay scratch scope
         // (OverrideAllowWriteForExistingFiles), matching linux-sandbox's readable+
@@ -888,9 +909,6 @@ bool TryMapHandleDirInfoClass(
     case 19: // FileIdExtdDirectoryInfo
     case 20: // FileIdExtdDirectoryRestartInfo
         ntInfoClass = 60; continueClass = (FILE_INFO_BY_HANDLE_CLASS)19; return true;
-    case 22: // FileIdExtdBothDirectoryInfo
-    case 23: // FileIdExtdBothDirectoryRestartInfo
-        ntInfoClass = 63; continueClass = (FILE_INFO_BY_HANDLE_CLASS)22; return true;
     default:
         return false;
     }

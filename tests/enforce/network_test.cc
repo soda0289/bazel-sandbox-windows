@@ -65,5 +65,29 @@ TEST_F(EnforceTest, DirectAfdDeviceOpenBlockedUnderNoNetwork) {
     EXPECT_EQ(kDenied, RunProbe({L"-n"}, {L"openafd"}));
 }
 
+// Regression (#4): Dual-stack AF_INET6 sockets using IPv4-mapped IPv6 addresses
+// (::ffff:127.0.0.1 vs ::ffff:8.8.8.8) obey -N and -n.
+TEST_F(EnforceTest, Ipv4MappedIpv6LoopbackObeysNetworkPolicy) {
+    EXPECT_EQ(kOk, RunProbe({L"-N"}, {L"connect6", L"::ffff:127.0.0.1", L"9"}));
+    EXPECT_EQ(kDenied, RunProbe({L"-N"}, {L"connect6", L"::ffff:8.8.8.8", L"53"}));
+    EXPECT_EQ(kDenied, RunProbe({L"-n"}, {L"connect6", L"::ffff:127.0.0.1", L"9"}));
+}
+
+// Regression (#5): Hostnames starting with "127." that are NOT valid numeric IPv4
+// literals (e.g. "127.leak.invalid") must be rejected under -N before DNS resolution,
+// while "localhost", "127.0.0.1", and "::ffff:127.0.0.1" remain allowed.
+TEST_F(EnforceTest, NonLiteral127HostnameBlockedUnderLoopbackPolicy) {
+    EXPECT_EQ(kOk, RunProbe({L"-N"}, {L"checklocalname", L"127.0.0.1"}));
+    EXPECT_EQ(kOk, RunProbe({L"-N"}, {L"checklocalname", L"::ffff:127.0.0.1"}));
+    EXPECT_EQ(kOk, RunProbe({L"-N"}, {L"checklocalname", L"localhost"}));
+    EXPECT_EQ(kDenied, RunProbe({L"-N"}, {L"checklocalname", L"127.leak.invalid"}));
+}
+
+// Regression (#8): Opening \Device via NtOpenDirectoryObject and then opening
+// relative "Afd\Endpoint" via NtCreateFile(RootDirectory) is blocked under -n.
+TEST_F(EnforceTest, RelativeNtDirectoryAfdOpenBlockedUnderNoNetwork) {
+    EXPECT_EQ(kDenied, RunProbe({L"-n"}, {L"openafdrel"}));
+}
+
 }  // namespace
 }  // namespace bsx
