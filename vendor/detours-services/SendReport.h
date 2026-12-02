@@ -13,6 +13,10 @@
 // FUNCTION DECLARATIONS
 // ----------------------------------------------------------------------------
 
+// Sentinel indicating the caller did not observe an unmasked OS error code from
+// a direct underlying open/probe of the target path.
+constexpr DWORD kUnknownRawError = MAXDWORD;
+
 void ReportFileAccess(
     FileOperationContext const& fileOperationContext,
     FileAccessStatus status,

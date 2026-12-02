@@ -85,7 +85,7 @@ const wchar_t* DescribeRequestedAccess(RequestedAccess access) noexcept
 bool IsAbsentOnRealDisk(const wchar_t* path) noexcept
 {
     if (path == nullptr || path[0] == L'\0') {
-        return true;
+        return false;
     }
     std::wstring extPath;
     if (wcsncmp(path, L"\\\\?\\", 4) == 0 || wcsncmp(path, L"\\\\.\\", 4) == 0) {
@@ -96,8 +96,12 @@ bool IsAbsentOnRealDisk(const wchar_t* path) noexcept
         extPath = L"\\\\?\\" + std::wstring(path);
     } else if (wcsncmp(path, L"\\\\", 2) == 0) {
         extPath = L"\\\\?\\UNC\\" + std::wstring(path + 2);
-    } else {
+    } else if (((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+               path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
         extPath = L"\\\\?\\" + std::wstring(path);
+    } else {
+        // Non-canonical / relative syntax: treat as unknown (never suppress).
+        return false;
     }
 
     DetouredScope scope;
@@ -112,8 +116,6 @@ bool IsAbsentOnRealDisk(const wchar_t* path) noexcept
     }
     return attrErr == ERROR_FILE_NOT_FOUND ||
            attrErr == ERROR_PATH_NOT_FOUND ||
-           attrErr == ERROR_INVALID_NAME ||
-           attrErr == ERROR_BAD_PATHNAME ||
            attrErr == ERROR_DIRECTORY;
 }
 
@@ -127,7 +129,7 @@ void ReportFileAccess(
     DWORD error,
     wchar_t const* filter)
 {
-    ReportFileAccess(fileOperationContext, status, policyResult, accessCheckResult, error, error, filter);
+    ReportFileAccess(fileOperationContext, status, policyResult, accessCheckResult, error, kUnknownRawError, filter);
 }
 
 void ReportFileAccess(
@@ -136,7 +138,7 @@ void ReportFileAccess(
     PolicyResult const& policyResult,
     AccessCheckResult const& accessCheckResult,
     DWORD error,
-    DWORD /*rawError*/,
+    DWORD rawError,
     wchar_t const* filter)
 {
     if (g_reportFileHandle == NULL || g_reportFileHandle == INVALID_HANDLE_VALUE) {
@@ -159,16 +161,27 @@ void ReportFileAccess(
     // In `-D` denial-only mode (`Flag_ReportUnexpectedFileAccesses` set without
     // `Flag_ReportFileAccesses`), tools routinely probe dozens of non-existent
     // search-path candidates inside `-W`. Suppress read/probe denials for paths
-    // that do not exist on disk unless the path was explicitly blocked via `-b`,
-    // so `--sandbox_debug` highlights real undeclared inputs, `-b` blocks, and
-    // denied writes without search-path noise.
+    // confirmed absent on disk unless explicitly blocked via `-b`, while always
+    // surfacing policy-indeterminate failures, `-b` blocks, and real undeclared
+    // existing files.
     if (isDenied &&
+        status != FileAccessStatus::FileAccessStatus_CannotDeterminePolicy &&
+        accessCheckResult.Access != RequestedAccess::None &&
         !CheckReportAllFileAccesses(g_fileAccessManifestFlags) &&
         accessCheckResult.IsReadOnlyAccess() &&
-        !policyResult.IsExplicitlyBlocked() &&
-        IsAbsentOnRealDisk(fileName))
+        !policyResult.IsExplicitlyBlocked())
     {
-        return;
+        bool absent = false;
+        if (rawError == ERROR_SUCCESS) {
+            absent = false;
+        } else if (rawError == ERROR_FILE_NOT_FOUND || rawError == ERROR_PATH_NOT_FOUND) {
+            absent = true;
+        } else {
+            absent = IsAbsentOnRealDisk(fileName);
+        }
+        if (absent) {
+            return;
+        }
     }
 
     const wchar_t* verdict = isDenied ? L"DENY" : L"ALLOW";

@@ -907,26 +907,17 @@ void AppendDenialSummary(FILE* dbgFp, const std::wstring& reportPath) {
     }
 
     LARGE_INTEGER fileSize{};
-    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart <= 0) {
+    if (!GetFileSizeEx(h, &fileSize)) {
+        CloseHandle(h);
+        fputws(L"denied accesses: unavailable\n", dbgFp);
+        return;
+    }
+    if (fileSize.QuadPart == 0) {
         CloseHandle(h);
         fputws(L"denied accesses: none\n", dbgFp);
         return;
     }
 
-    constexpr LONGLONG kMaxBytes = 16LL * 1024 * 1024;
-    const DWORD toRead = static_cast<DWORD>(
-        (fileSize.QuadPart > kMaxBytes ? kMaxBytes : fileSize.QuadPart) & ~1LL);
-    std::vector<wchar_t> buf(toRead / sizeof(wchar_t));
-    DWORD bytesRead = 0;
-    const BOOL readOk =
-        toRead > 0 ? ReadFile(h, buf.data(), toRead, &bytesRead, nullptr) : TRUE;
-    CloseHandle(h);
-    if (!readOk || bytesRead < sizeof(wchar_t)) {
-        fputws(L"denied accesses: none\n", dbgFp);
-        return;
-    }
-
-    const size_t cch = bytesRead / sizeof(wchar_t);
     constexpr size_t kMaxUnique = 200;
     struct DenialEntry {
         std::wstring text;
@@ -937,34 +928,95 @@ void AppendDenialSummary(FILE* dbgFp, const std::wstring& reportPath) {
     size_t totalDenials = 0;
     size_t omittedUnique = 0;
 
-    size_t lineStart = 0;
-    for (size_t i = 0; i <= cch; ++i) {
-        if (i < cch && buf[i] != L'\n') continue;
-        size_t lineEnd = i;
-        if (lineEnd > lineStart && buf[lineEnd - 1] == L'\r') --lineEnd;
-        if (lineEnd > lineStart) {
-            std::wstring_view line(buf.data() + lineStart, lineEnd - lineStart);
-            // Expected format: `[pid=<N>] DENY <KIND> <Op> <Target> (err=<E>)`
-            constexpr std::wstring_view kDenyMarker = L"] DENY ";
-            const size_t pos = line.find(kDenyMarker);
-            if (pos != std::wstring_view::npos && line.substr(0, 5) == L"[pid=") {
-                std::wstring body(line.substr(pos + 2));  // `DENY ...`
-                ++totalDenials;
-                auto it = indexByText.find(body);
-                if (it != indexByText.end()) {
-                    ++entries[it->second].count;
-                } else if (entries.size() < kMaxUnique) {
-                    indexByText.emplace(body, entries.size());
-                    entries.push_back(DenialEntry{std::move(body), 1});
-                } else {
-                    indexByText.emplace(std::move(body), SIZE_MAX);
-                    ++omittedUnique;
-                }
-            }
+    auto processLine = [&](std::wstring_view line) {
+        if (!line.empty() && line.back() == L'\r') {
+            line.remove_suffix(1);
         }
-        lineStart = i + 1;
+        // Must match `^[pid=<digits>] DENY ` immediately after the PID prefix
+        // so an ALLOW/DBG record whose path contains `] DENY ` never matches.
+        if (line.size() <= 13 || line.substr(0, 5) != L"[pid=") {
+            return;
+        }
+        size_t p = 5;
+        while (p < line.size() && line[p] >= L'0' && line[p] <= L'9') {
+            ++p;
+        }
+        constexpr std::wstring_view kDenyTag = L"] DENY ";
+        if (p == 5 || line.substr(p, kDenyTag.size()) != kDenyTag) {
+            return;
+        }
+
+        std::wstring body(line.substr(p + 2));  // `DENY <KIND> <Op> <Target> ...`
+        ++totalDenials;
+        auto it = indexByText.find(body);
+        if (it != indexByText.end()) {
+            if (it->second != SIZE_MAX) {
+                ++entries[it->second].count;
+            }
+        } else if (entries.size() < kMaxUnique) {
+            indexByText.emplace(body, entries.size());
+            entries.push_back(DenialEntry{std::move(body), 1});
+        } else {
+            indexByText.emplace(std::move(body), SIZE_MAX);
+            ++omittedUnique;
+        }
+    };
+
+    constexpr size_t kChunkWchars = 32768;
+    std::vector<wchar_t> chunk(kChunkWchars);
+    std::wstring carry;
+    unsigned char oddByte = 0;
+    bool hasOddByte = false;
+    bool readFailed = false;
+
+    for (;;) {
+        char* dst = reinterpret_cast<char*>(chunk.data());
+        DWORD maxBytes = static_cast<DWORD>(kChunkWchars * sizeof(wchar_t));
+        if (hasOddByte) {
+            dst[0] = static_cast<char>(oddByte);
+            dst += 1;
+            maxBytes -= 1;
+        }
+        DWORD bytesRead = 0;
+        if (!ReadFile(h, dst, maxBytes, &bytesRead, nullptr)) {
+            readFailed = true;
+            break;
+        }
+        const DWORD totalBytes = bytesRead + (hasOddByte ? 1u : 0u);
+        if (bytesRead == 0) {
+            break;
+        }
+        hasOddByte = (totalBytes & 1u) != 0;
+        if (hasOddByte) {
+            oddByte = reinterpret_cast<const unsigned char*>(chunk.data())[totalBytes - 1];
+        }
+        const size_t cch = totalBytes / sizeof(wchar_t);
+        size_t segStart = 0;
+        for (size_t i = 0; i < cch; ++i) {
+            if (chunk[i] != L'\n') continue;
+            if (carry.empty()) {
+                processLine(std::wstring_view(chunk.data() + segStart, i - segStart));
+            } else {
+                carry.append(chunk.data() + segStart, i - segStart);
+                processLine(carry);
+                carry.clear();
+            }
+            segStart = i + 1;
+        }
+        if (segStart < cch) {
+            carry.append(chunk.data() + segStart, cch - segStart);
+        }
+    }
+    CloseHandle(h);
+
+    if (!carry.empty()) {
+        processLine(carry);
     }
 
+    if (readFailed && totalDenials == 0) {
+        fputws(L"denied accesses: unavailable\n", dbgFp);
+        return;
+    }
     if (totalDenials == 0) {
         fputws(L"denied accesses: none\n", dbgFp);
         return;

@@ -1258,7 +1258,7 @@ NTSTATUS HandleFileNameInformation(
             sourcePath.c_str(),
             targetPath.c_str()))
         {
-            return FALSE;
+            return DETOURS_STATUS_ACCESS_DENIED;
         }
     }
 
@@ -1838,13 +1838,19 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     if (WantsReadAccess(dwDesiredAccess))
     {
-        // We've now established all of the read context, which can further inform the access decision.
-        // (e.g. maybe we we allow read only if the file doesn't exist).
-        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
+        // If write was already allowed (e.g. redirected via --write-overlay) and only
+        // the read check denies, keep `Read` rather than bit-ORing `Write` onto the denial.
+        AccessCheckResult readCheck = policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext);
+        accessCheck = (!accessCheck.ShouldDenyAccess() && readCheck.ShouldDenyAccess())
+                          ? readCheck
+                          : AccessCheckResult::Combine(accessCheck, readCheck);
     }
     else if (WantsProbeOnlyAccess(dwDesiredAccess))
     {
-        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
+        AccessCheckResult probeCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext);
+        accessCheck = (!accessCheck.ShouldDenyAccess() && probeCheck.ShouldDenyAccess())
+                          ? probeCheck
+                          : AccessCheckResult::Combine(accessCheck, probeCheck);
     }
 
     bool isHandleToReparsePoint = (dwFlagsAndAttributes & FILE_FLAG_OPEN_REPARSE_POINT) != 0;
@@ -1940,7 +1946,8 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     if (shouldReportAccessCheck)
     {
-        ReportIfNeeded(accessCheck, opContext, policyResult, reportedError, rawError);
+        ReportIfNeeded(accessCheck, opContext, policyResult, reportedError,
+                       overlayOpenPath.empty() ? rawError : kUnknownRawError);
     }
 
     // Propagate the correct error code to the caller.
@@ -6340,14 +6347,22 @@ static NTSTATUS DetoursNtCreateFileCommon(
 
         if (WantsReadAccess(opContext.DesiredAccess))
         {
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
+            AccessCheckResult readCheck = policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext);
+            accessCheck = (!accessCheck.ShouldDenyAccess() && readCheck.ShouldDenyAccess())
+                              ? readCheck
+                              : AccessCheckResult::Combine(accessCheck, readCheck);
         }
         else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
         {
-            accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
+            AccessCheckResult probeCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext);
+            accessCheck = (!accessCheck.ShouldDenyAccess() && probeCheck.ShouldDenyAccess())
+                              ? probeCheck
+                              : AccessCheckResult::Combine(accessCheck, probeCheck);
         }
 
-        ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), error);
+        const DWORD ntDosError = RtlNtStatusToDosError(result);
+        ReportIfNeeded(accessCheck, opContext, policyResult, ntDosError,
+                       overlayBackingNt.empty() ? ntDosError : kUnknownRawError);
 
         SetLastError(error);
         return result;
@@ -6359,11 +6374,17 @@ static NTSTATUS DetoursNtCreateFileCommon(
 
     if (WantsReadAccess(opContext.DesiredAccess))
     {
-        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext));
+        AccessCheckResult readCheck = policyResult.CheckReadAccess(RequestedReadAccess::Read, readContext);
+        accessCheck = (!accessCheck.ShouldDenyAccess() && readCheck.ShouldDenyAccess())
+                          ? readCheck
+                          : AccessCheckResult::Combine(accessCheck, readCheck);
     }
     else if (WantsProbeOnlyAccess(opContext.DesiredAccess))
     {
-        accessCheck = AccessCheckResult::Combine(accessCheck, policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext));
+        AccessCheckResult probeCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext);
+        accessCheck = (!accessCheck.ShouldDenyAccess() && probeCheck.ShouldDenyAccess())
+                          ? probeCheck
+                          : AccessCheckResult::Combine(accessCheck, probeCheck);
     }
 
     bool isHandleToReparsePoint = (CreateOptions & FILE_OPEN_REPARSE_POINT) != 0;
@@ -6418,7 +6439,8 @@ static NTSTATUS DetoursNtCreateFileCommon(
         RegisterHandleOverlay(*FileHandle, accessCheck, policyResult, handleType);
     }
 
-    ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), static_cast<DWORD>(ERROR_SUCCESS));
+    ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result),
+                   overlayBackingNt.empty() ? static_cast<DWORD>(ERROR_SUCCESS) : kUnknownRawError);
 
     SetLastError(error);
     return result;
@@ -6860,7 +6882,8 @@ BOOL WINAPI Detoured_DeviceIoControl(
             // a real in-cone handle (would mutate the real execroot rather than backing).
             if (!isOverlayBackingHandle && ShouldRedirectToOverlay(devPolicy))
             {
-                ReportIfNeeded(writeCheck, ioctlOpCtx, devPolicy, ERROR_ACCESS_DENIED);
+                AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+                ReportIfNeeded(overlayDeny, ioctlOpCtx, devPolicy, ERROR_ACCESS_DENIED);
                 SetLastError(ERROR_ACCESS_DENIED);
                 return FALSE;
             }

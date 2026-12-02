@@ -104,7 +104,15 @@ void Dbg(PCWSTR format, ...)
     }
 
     std::wstring report = DebugStringFormat(L"[pid=%lu] DBG ", (unsigned long)g_currentProcessId);
-    report.append(resultArgs);
+    for (wchar_t ch : resultArgs) {
+        if (ch == L'\r') {
+            report.append(L"\\r");
+        } else if (ch == L'\n') {
+            report.append(L"\\n");
+        } else {
+            report.push_back(ch);
+        }
+    }
     report.append(L"\r\n");
 
     PCWSTR buffer = report.c_str();

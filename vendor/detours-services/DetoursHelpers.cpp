@@ -395,7 +395,7 @@ void ReportIfNeeded(
     DWORD error,
     wchar_t const* filter)
 {
-    ReportIfNeeded(checkResult, context, policyResult, error, error, filter);
+    ReportIfNeeded(checkResult, context, policyResult, error, kUnknownRawError, filter);
 }
 
 void ReportIfNeeded(

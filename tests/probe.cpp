@@ -2465,6 +2465,20 @@ int DoOpenAfdRelative() {
     return kOk;
 }
 
+// Attempts 205 distinct writes under <dir> (plus 2 repeats of the 205th, which
+// sits past the 200-entry -D display cap) and exits 0. Exercises the -D summary
+// deduplication and >200 unique-denial omission path without failing the child.
+int DoManyDenials(const wchar_t* dir) {
+    for (int i = 0; i < 205; ++i) {
+        std::wstring p = std::wstring(dir) + L"\\deny_" + std::to_wstring(i) + L".txt";
+        (void)DoWrite(p.c_str());
+    }
+    std::wstring tail = std::wstring(dir) + L"\\deny_204.txt";
+    (void)DoWrite(tail.c_str());
+    (void)DoWrite(tail.c_str());
+    return kOk;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -2765,6 +2779,7 @@ int wmain(int argc, wchar_t** argv) {
     if (op == L"checklocalname") return DoCheckLocalName(argv[2]);
     if (op == L"writeadskeepbase") return DoWriteAdsKeepBase(argv[2]);
     if (op == L"trunclower") return DoTruncLower(argv[2]);
+    if (op == L"manydenials") return DoManyDenials(argv[2]);
     fwprintf(stderr, L"probe: unknown op '%s'\n", argv[1]);
     return kBadUsage;
 }

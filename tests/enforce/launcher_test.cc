@@ -208,7 +208,27 @@ TEST_F(EnforceTest, DebugLogReportsUndeclaredReadAndExplicitBlockWithoutAbsentNo
     EXPECT_NE(statLog.find("DENY PROBE "), std::string::npos) << statLog;
     EXPECT_NE(statLog.find("seed.txt"), std::string::npos) << statLog;
 
-    // 3. An explicit -b block MUST be logged in -D even when the target path
+    // 3. Read+write OPEN_EXISTING under --filter-inputs --write-overlay:
+    //    - existing undeclared file fails only the read check -> must report
+    //      `DENY READ` (not `DENY WRITE`);
+    //    - genuinely absent file must still be suppressed as a search-path miss.
+    auto dbgRwSeed = Join(outDir, L"dbg_rw_seed.log");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgRwSeed,
+                          L"--", ProbePath(), L"openexistingrw", seedTxt}));
+    std::string rwSeedLog = ReadText(dbgRwSeed);
+    EXPECT_NE(rwSeedLog.find("DENY READ "), std::string::npos) << rwSeedLog;
+    EXPECT_EQ(rwSeedLog.find("DENY WRITE "), std::string::npos) << rwSeedLog;
+    EXPECT_NE(rwSeedLog.find("seed.txt"), std::string::npos) << rwSeedLog;
+
+    auto dbgRwAbsent = Join(outDir, L"dbg_rw_absent.log");
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", aTxt, L"-D", dbgRwAbsent,
+                          L"--", ProbePath(), L"openexistingrw", missingInWs}));
+    std::string rwAbsentLog = ReadText(dbgRwAbsent);
+    EXPECT_NE(rwAbsentLog.find("denied accesses: none"), std::string::npos) << rwAbsentLog;
+
+    // 4. An explicit -b block MUST be logged in -D even when the target path
     //    does not exist on disk.
     auto dbgBlocked = Join(outDir, L"dbg_blocked.log");
     auto blockedAbsent = Join(outDir, L"blocked_nonexistent.cfg");
@@ -221,7 +241,7 @@ TEST_F(EnforceTest, DebugLogReportsUndeclaredReadAndExplicitBlockWithoutAbsentNo
 }
 
 // -D (`--sandbox_debug`) logs denied writes outside -W as well as denied
-// renames/deletes of real lower files inside --write-overlay.
+// renames/deletes/reparse-mutations of real lower entries inside --write-overlay.
 TEST_F(EnforceTest, DebugLogReportsDeniedWritesAndOverlayLowerMutation) {
     auto ws = NewWorkspace();
     auto outside = NewWorkspace();
@@ -248,6 +268,50 @@ TEST_F(EnforceTest, DebugLogReportsDeniedWritesAndOverlayLowerMutation) {
     std::string overlayRenameLog = ReadText(dbgOverlayRename);
     EXPECT_NE(overlayRenameLog.find("DENY WRITE "), std::string::npos) << overlayRenameLog;
     EXPECT_NE(overlayRenameLog.find("seed.txt"), std::string::npos) << overlayRenameLog;
+
+    // 3. FSCTL_SET_REPARSE_POINT on a real workspace directory under --write-overlay.
+    auto dbgOverlayJunction = Join(logDir, L"dbg_overlay_junction.log");
+    auto subDir = Join(ws, L"sub");
+    EXPECT_EQ(kDenied,
+              RunSandbox({L"-W", ws, L"-r", subDir, L"-D", dbgOverlayJunction,
+                          L"--", ProbePath(), L"setjunction", subDir, outside}));
+    std::string junctionLog = ReadText(dbgOverlayJunction);
+    EXPECT_NE(junctionLog.find("DENY WRITE "), std::string::npos) << junctionLog;
+    EXPECT_NE(junctionLog.find("sub"), std::string::npos) << junctionLog;
+}
+
+// Regression coverage for -D summary deduplication past the 200-entry display cap
+// and strict `[pid=<N>] DENY ` prefix anchoring when filenames contain `] DENY `.
+TEST_F(EnforceTest, DebugLogHandlesOmittedRepeatsAndCraftedFilenames) {
+    auto ws = NewWorkspace();
+    auto outside = NewWorkspace();
+    auto logDir = NewWorkspace();
+
+    // 1. 205 distinct denied writes + 2 repeats of the 205th (past the 200 cap)
+    //    must not OOB-crash the launcher and must report exact unique/total counts.
+    auto dbgMany = Join(logDir, L"dbg_many.log");
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-D", dbgMany},
+                       {L"manydenials", outside}));
+    std::string manyLog = ReadText(dbgMany);
+    EXPECT_NE(manyLog.find("denied accesses (205 unique, 207 total):"), std::string::npos)
+        << manyLog;
+    EXPECT_NE(manyLog.find("5 more unique denied accesses omitted"), std::string::npos)
+        << manyLog;
+
+    // 2. An ALLOW record for a file literally named `ok] DENY fake.txt` under
+    //    combined `-D` + `--trace` must NOT be misparsed as a denial.
+    auto trickyFile = Join(ws, L"ok] DENY fake.txt");
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-w", ws}, {L"write", trickyFile}));
+    auto dbgTricky = Join(logDir, L"dbg_tricky.log");
+    auto traceTricky = Join(logDir, L"trace_tricky.log");
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", trickyFile, L"-D", dbgTricky,
+                          L"--trace", traceTricky,
+                          L"--", ProbePath(), L"read", trickyFile}));
+    std::string trickyLog = ReadText(dbgTricky);
+    EXPECT_NE(trickyLog.find("denied accesses: none"), std::string::npos) << trickyLog;
 }
 
 // -D (`--sandbox_debug`) logs denied Winsock and raw AFD operations across child

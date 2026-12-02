@@ -213,10 +213,10 @@ void ReportHostDeniedA(const wchar_t* op, const char* host, const char* service,
     wchar_t whost[192] = {};
     wchar_t wsvc[64] = {};
     if (host != nullptr && host[0] != '\0') {
-        MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 191);
+        MultiByteToWideChar(CP_ACP, 0, host, -1, whost, 191);
     }
     if (service != nullptr && service[0] != '\0') {
-        MultiByteToWideChar(CP_UTF8, 0, service, -1, wsvc, 63);
+        MultiByteToWideChar(CP_ACP, 0, service, -1, wsvc, 63);
     }
     ReportHostDeniedW(op, whost[0] != L'\0' ? whost : nullptr,
                       wsvc[0] != L'\0' ? wsvc : nullptr, err);
@@ -412,9 +412,11 @@ int WSAAPI Detoured_WSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
     if (g_policy == NetworkPolicy::BlockAll ||
         (lpMsg != nullptr && lpMsg->name != nullptr &&
          !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
-        ReportSockaddrDenied(L"WSASendMsg",
-                             lpMsg != nullptr ? lpMsg->name : nullptr,
-                             lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
+        if (g_onDeny != nullptr) {
+            ReportSockaddrDenied(L"WSASendMsg",
+                                 lpMsg != nullptr ? lpMsg->name : nullptr,
+                                 lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
+        }
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }
@@ -446,9 +448,11 @@ INT PASCAL Detoured_ExtWSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
     if (g_policy == NetworkPolicy::BlockAll ||
         (lpMsg != nullptr && lpMsg->name != nullptr &&
          !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
-        ReportSockaddrDenied(L"WSASendMsg",
-                             lpMsg != nullptr ? lpMsg->name : nullptr,
-                             lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
+        if (g_onDeny != nullptr) {
+            ReportSockaddrDenied(L"WSASendMsg",
+                                 lpMsg != nullptr ? lpMsg->name : nullptr,
+                                 lpMsg != nullptr ? lpMsg->namelen : 0, WSAEACCES);
+        }
         WSASetLastError(WSAEACCES);
         return SOCKET_ERROR;
     }

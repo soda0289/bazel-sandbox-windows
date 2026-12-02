@@ -29,7 +29,6 @@
 #include "HandleOverlay.h"
 #include "DetouredProcessInjector.h"
 #include "SendReport.h"
-#include "SendReport.h"
 #include "locale.h"
 
 // BazelSandbox network sandboxing (-N / -n). Winsock-free interface; the actual
@@ -540,6 +539,8 @@ static bool DllProcessAttach()
     // end #define ATTACH
 
     bool failed = false;
+    bool aliasZwCreateToNt = false;
+    bool aliasZwOpenToNt = false;
 
     error = DetourTransactionBegin();
     if (error != NO_ERROR) {
@@ -650,17 +651,20 @@ static bool DllProcessAttach()
             ATTACH(NtQueryAttributesFile);
             ATTACH(NtQueryFullAttributesFile);
             // In user-mode ntdll.dll, ZwCreateFile/ZwOpenFile normally alias the
-            // exact same syscall stub address as NtCreateFile/NtOpenFile; skip
-            // chaining a redundant second trampoline when they match.
-            if (reinterpret_cast<PVOID>(::ZwCreateFile) != reinterpret_cast<PVOID>(::NtCreateFile)) {
+            // exact same syscall stub address as NtCreateFile/NtOpenFile; resolve
+            // past import thunks via DetourCodeFromPointer to skip chaining a
+            // redundant second trampoline, then copy Real_Nt* AFTER commit.
+            aliasZwCreateToNt =
+                DetourCodeFromPointer(reinterpret_cast<PVOID>(::ZwCreateFile), nullptr) ==
+                DetourCodeFromPointer(reinterpret_cast<PVOID>(::NtCreateFile), nullptr);
+            if (!aliasZwCreateToNt) {
                 ATTACH(ZwCreateFile);
-            } else {
-                Real_ZwCreateFile = Real_NtCreateFile;
             }
-            if (reinterpret_cast<PVOID>(::ZwOpenFile) != reinterpret_cast<PVOID>(::NtOpenFile)) {
+            aliasZwOpenToNt =
+                DetourCodeFromPointer(reinterpret_cast<PVOID>(::ZwOpenFile), nullptr) ==
+                DetourCodeFromPointer(reinterpret_cast<PVOID>(::NtOpenFile), nullptr);
+            if (!aliasZwOpenToNt) {
                 ATTACH(ZwOpenFile);
-            } else {
-                Real_ZwOpenFile = Real_NtOpenFile;
             }
             ATTACH(NtQueryDirectoryFile);
             ATTACH(NtQueryDirectoryFileEx);
@@ -691,6 +695,13 @@ static bool DllProcessAttach()
         DetourTransactionAbort();
         Dbg(L"The Detours package could not be initialized.  The transaction could not be committed.");
         return false;
+    }
+
+    if (aliasZwCreateToNt) {
+        Real_ZwCreateFile = Real_NtCreateFile;
+    }
+    if (aliasZwOpenToNt) {
+        Real_ZwOpenFile = Real_NtOpenFile;
     }
 
     //
