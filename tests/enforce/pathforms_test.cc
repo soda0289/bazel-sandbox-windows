@@ -86,5 +86,64 @@ TEST_F(EnforceTest, NonAsciiExactBlockHolds) {
     EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", ws, L"-b", uniFile}, {L"read", uniFile}));
 }
 
+// Regression (Item 6): NTFS alternate data streams (:ads and ::$DATA) must
+// enforce the base file's policy rather than getting an AllowAll special-case!
+TEST_F(EnforceTest, AlternateDataStreamsEnforceBaseFilePolicy) {
+    auto ws = NewWorkspace();
+    auto blocked = Join(ws, L"a.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws, L"-b", blocked},
+                       {L"read", blocked + L"::$DATA"}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws},
+                       {L"write", blocked + L":secret_ads"}));
+}
+
+// Regression (Item 6): Native NT device paths (\Device\HarddiskVolumeN\...),
+// Volume{GUID} aliases, GLOBALROOT aliases, and unregistered DuplicateHandle
+// RootDirectory opens must all enforce sandbox policy!
+TEST_F(EnforceTest, NativeDeviceVolumeGlobalrootAndDupRootEnforced) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"a.txt");
+
+    // 1. \Device\HarddiskVolumeN\... via NtCreateFile.
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws, L"-b", secret}, {L"ntdevread", secret}));
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-r", ws}, {L"ntdevread", secret}));
+
+    // 2. Unregistered DuplicateHandle RootDirectory + relative ObjectName.
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws, L"-b", secret},
+                       {L"ntrootdupread", ws, L"a.txt"}));
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", ws, L"-r", ws},
+                       {L"ntrootdupread", ws, L"a.txt"}));
+
+    // 3. \\?\GLOBALROOT\Device\HarddiskVolumeN\... and \\?\Volume{GUID}\...
+    wchar_t driveRoot[4] = {secret[0], L':', L'\\', L'\0'};
+    wchar_t volGuid[MAX_PATH]{};
+    if (GetVolumeNameForVolumeMountPointW(driveRoot, volGuid, _countof(volGuid))) {
+        std::wstring volPath = volGuid; // ends with backslash
+        volPath += secret.substr(3);
+        EXPECT_EQ(kDenied,
+                  RunProbe({L"-W", ws, L"-r", ws, L"-b", secret}, {L"read", volPath}));
+        EXPECT_EQ(kOk,
+                  RunProbe({L"-W", ws, L"-r", ws}, {L"read", volPath}));
+    }
+
+    wchar_t driveDev[3] = {secret[0], L':', L'\0'};
+    wchar_t devName[MAX_PATH * 2]{};
+    if (QueryDosDeviceW(driveDev, devName, _countof(devName)) != 0) {
+        std::wstring globalRootPath = L"\\\\?\\GLOBALROOT";
+        globalRootPath += devName;
+        globalRootPath += secret.substr(2);
+        EXPECT_EQ(kDenied,
+                  RunProbe({L"-W", ws, L"-r", ws, L"-b", secret}, {L"read", globalRootPath}));
+        EXPECT_EQ(kOk,
+                  RunProbe({L"-W", ws, L"-r", ws}, {L"read", globalRootPath}));
+    }
+}
+
 }  // namespace
 }  // namespace bsx

@@ -176,7 +176,14 @@ DWORD DetouredProcessInjector::LocalInjectProcess(HANDLE processHandle, bool inh
     LockGuard lock(_injectorLock);
 
     // Install detours
-    LPCSTR dll = isWow64Process(processHandle) ? _dllX86.data() : _dllX64.data();
+    bool childIsWow64 = isWow64Process(processHandle);
+    LPCSTR dll = childIsWow64 ? _dllX86.data() : _dllX64.data();
+    if (dll == nullptr || dll[0] == '\0')
+    {
+        Dbg(L"DetouredProcessInjector::LocalInjectProcess: Missing %s hook DLL; refusing unsandboxed child process",
+            childIsWow64 ? L"WOW64/x86" : L"Native/x64");
+        return ERROR_BAD_EXE_FORMAT;
+    }
     if (!DetourUpdateProcessWithDll(processHandle, &dll, 1))
     {
         DWORD err = GetLastError();

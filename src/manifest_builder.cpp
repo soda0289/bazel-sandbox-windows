@@ -10,13 +10,25 @@ namespace {
 constexpr uint32_t kChainStart = 0x01;
 constexpr uint32_t kChainContinuation = 0x02;
 
+wchar_t UppercasePathChar(wchar_t c) noexcept {
+    if (c < 0x80) {
+        return (c >= L'a' && c <= L'z') ? static_cast<wchar_t>(c - (L'a' - L'A')) : c;
+    }
+    wchar_t upper = c;
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, &c, 1, &upper, 1,
+                      nullptr, nullptr, 0) == 1) {
+        return upper;
+    }
+    return c;
+}
+
 // Reimplements StringOperations.cpp's NormalizeAndHashPath exactly, so the path
 // hash-tree the launcher serializes matches DetoursServices.dll's runtime
 // lookups byte-for-byte. The DLL hashes each path fragment as 32-bit FNV-1 over
-// its NormalizePathChar'd (Windows: towupper) UTF-16 code units, folding each
-// code unit low byte first then high byte; it also stores the normalized
-// (upper-cased) code units in the tree. We reproduce both here so the launcher
-// depends only on Detours, not on any BuildXL code.
+// its NormalizePathChar'd (Windows OS invariant uppercase) UTF-16 code units,
+// folding each code unit low byte first then high byte; it also stores the
+// normalized (upper-cased) code units in the tree. We reproduce both here so
+// the launcher depends only on Detours, not on any BuildXL code.
 uint32_t NormalizeAndHashFragment(const std::wstring& fragment,
                                   std::wstring& normalizedOut) {
     constexpr uint32_t kFnv1Basis = 2166136261u;
@@ -25,7 +37,7 @@ uint32_t NormalizeAndHashFragment(const std::wstring& fragment,
     normalizedOut.clear();
     normalizedOut.reserve(fragment.size());
     for (wchar_t ch : fragment) {
-        wchar_t c = static_cast<wchar_t>(towupper(ch));
+        wchar_t c = UppercasePathChar(ch);
         normalizedOut.push_back(c);
         hash = (hash * kFnv1Prime) ^ static_cast<uint8_t>(c & 0xFF);
         hash = (hash * kFnv1Prime) ^ static_cast<uint8_t>((c >> 8) & 0xFF);
@@ -121,9 +133,11 @@ void ManifestBuilder::SetOverlaySourceRoot(std::wstring root) {
 }
 
 void ManifestBuilder::AddRootScope(uint32_t mask, uint32_t values) {
-    // ApplyConeFileAccess on the root node.
+    // ApplyConeFileAccess on the root node: composing ((p & m1) | v1) followed
+    // by ((. & m2) | v2) yields mask = m1 & m2, values = (v1 & m2) | v2 so a
+    // later Policy_MaskAll scope (e.g. -b) clears previously accumulated bits.
     root_.coneMask = mask & root_.coneMask;
-    root_.coneValues = values | root_.coneValues;
+    root_.coneValues = (root_.coneValues & mask) | values;
 }
 
 ManifestBuilder::Node* ManifestBuilder::AddPathFragments(
@@ -172,9 +186,11 @@ bool ManifestBuilder::AddScope(const std::wstring& path,
         return false;
     }
     Node* leaf = AddPathFragments(canonical);
-    // ApplyConeFileAccess on the leaf.
+    // ApplyConeFileAccess on the leaf: mask existing coneValues so a later
+    // Policy_MaskAll scope (such as -b on the same path as -r/-w) revokes
+    // earlier grants rather than OR-ing zero into them.
     leaf->coneMask = mask & leaf->coneMask;
-    leaf->coneValues = values | leaf->coneValues;
+    leaf->coneValues = (leaf->coneValues & mask) | values;
     return true;
 }
 
@@ -190,7 +206,7 @@ bool ManifestBuilder::AddNodeScope(const std::wstring& path,
     // the cone policy (inherited by the subtree) is left untouched. Finalize()
     // computes nodePolicy = (conePolicy & nodeMask) | nodeValues.
     leaf->nodeMask = mask & leaf->nodeMask;
-    leaf->nodeValues = values | leaf->nodeValues;
+    leaf->nodeValues = (leaf->nodeValues & mask) | values;
     return true;
 }
 

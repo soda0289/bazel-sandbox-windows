@@ -154,28 +154,27 @@ std::wstring UpperInvariant(const std::wstring& s) {
 }
 }  // namespace
 
-TEST_F(EnforceTest, KnownGapNonAsciiCaseNotFoldedOverDeny) {
+TEST_F(EnforceTest, NonAsciiCaseFolds) {
     auto ws = NewWorkspace();
     auto acc = Join(ws, std::wstring(L"caf\u00E9"));  // café (é = U+00E9)
     MakeDirs(acc);
     auto accFile = Join(acc, L"f.txt");
     WriteText(accFile, "a");
     std::wstring upper = UpperInvariant(acc);
-    // Over-deny: an upper-cased non-ASCII -r scope does NOT match the lower-cased
-    // access, so a legitimate read is denied.
-    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", upper}, {L"read", accFile}));
+    // Invariant LCMapStringEx case-folding matches upper-cased non-ASCII -r scopes
+    // against lower-cased accesses, matching NTFS case-insensitivity.
+    EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", upper}, {L"read", accFile}));
 }
 
-TEST_F(EnforceTest, KnownGapNonAsciiBlockBypassedByCase) {
+TEST_F(EnforceTest, NonAsciiBlockEnforcedAcrossCase) {
     auto ws = NewWorkspace();
     auto acc = Join(ws, std::wstring(L"caf\u00E9"));
     MakeDirs(acc);
     auto accFile = Join(acc, L"f.txt");
     WriteText(accFile, "a");
     std::wstring upper = UpperInvariant(acc);
-    // Under-deny: an upper-cased non-ASCII -b block is bypassed by the lower-cased
-    // access (0 = the block leaked).
-    EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", ws, L"-b", upper}, {L"read", accFile}));
+    // An upper-cased non-ASCII -b block holds when accessed via lower-case.
+    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", ws, L"-b", upper}, {L"read", accFile}));
 }
 
 // Reparse-point escape. The engine is configured with IgnoreReparsePoints +

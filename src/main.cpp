@@ -5,8 +5,11 @@
 #include <windows.h>
 #include <detours.h>
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cwctype>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -92,6 +95,19 @@ std::wstring ToAbsolute(const std::wstring& path) {
     return std::wstring(big.data(), n2);
 }
 
+// Ordinal case-insensitive prefix helpers matching Windows/NTFS path comparison
+// (including non-ASCII BMP characters).
+static bool PathEqualsOrdinalIgnoreCase(const std::wstring& a, const std::wstring& b) {
+    size_t alen = a.size();
+    size_t blen = b.size();
+    if (alen > 3 && (a.back() == L'\\' || a.back() == L'/')) alen -= 1;
+    if (blen > 3 && (b.back() == L'\\' || b.back() == L'/')) blen -= 1;
+    if (alen != blen) return false;
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(alen),
+                                b.c_str(), static_cast<int>(blen),
+                                TRUE) == CSTR_EQUAL;
+}
+
 // Case-insensitive test whether `path` is a strict descendant of `root`, both
 // normalized absolute paths (as returned by ToAbsolute, no trailing separator
 // except for a bare drive root like "C:\").
@@ -100,16 +116,29 @@ static bool IsStrictlyUnder(const std::wstring& path, const std::wstring& root) 
     size_t rlen = root.size();
     if (root.back() == L'\\' || root.back() == L'/') rlen -= 1;  // ignore trailing sep
     if (path.size() <= rlen) return false;
-    if (_wcsnicmp(path.c_str(), root.c_str(), rlen) != 0) return false;
+    if (CompareStringOrdinal(path.c_str(), static_cast<int>(rlen),
+                             root.c_str(), static_cast<int>(rlen),
+                             TRUE) != CSTR_EQUAL) {
+        return false;
+    }
     wchar_t sep = path[rlen];
     return sep == L'\\' || sep == L'/';
 }
 
-// Parent directory of an absolute path (everything before the last separator).
-// Returns "" when there is no separator.
+static bool IsSameOrUnder(const std::wstring& path, const std::wstring& root) {
+    return PathEqualsOrdinalIgnoreCase(path, root) || IsStrictlyUnder(path, root);
+}
+
+// Parent directory of an absolute path (everything before the last separator,
+// preserving "X:\" for root-level files like "C:\stats.out").
 static std::wstring ParentDir(const std::wstring& path) {
-    size_t pos = path.find_last_of(L"\\/");
+    size_t end = path.size();
+    while (end > 3 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) {
+        end -= 1;
+    }
+    size_t pos = path.find_last_of(L"\\/", end - 1);
     if (pos == std::wstring::npos) return std::wstring();
+    if (pos == 2 && path[1] == L':') return path.substr(0, 3);
     return path.substr(0, pos);
 }
 
@@ -190,6 +219,9 @@ std::vector<std::wstring> ExpandArguments(const std::vector<std::wstring>& args)
                 if (!line.empty() && line.back() == '\r') {
                     line.pop_back();
                 }
+                if (line.empty()) {
+                    continue;
+                }
                 out.push_back(Utf8ToWide(line));
             }
         } else if (a == L"--") {
@@ -205,7 +237,16 @@ std::vector<std::wstring> ExpandArguments(const std::vector<std::wstring>& args)
 }
 
 uint32_t ParseUint(const std::wstring& s) {
-    return static_cast<uint32_t>(wcstoul(s.c_str(), nullptr, 10));
+    if (s.empty() || iswspace(s[0]) || s[0] == L'-' || s[0] == L'+') {
+        Die(L"invalid unsigned integer value: " + s);
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    unsigned long long val = wcstoull(s.c_str(), &end, 10);
+    if (errno == ERANGE || end == s.c_str() || *end != L'\0' || val > UINT32_MAX) {
+        Die(L"invalid unsigned integer value: " + s);
+    }
+    return static_cast<uint32_t>(val);
 }
 
 Options ParseOptions(std::vector<std::wstring> args) {
@@ -283,16 +324,22 @@ Options ParseOptions(std::vector<std::wstring> args) {
         Die(L"no command specified after --");
     }
     if (o.workingDir.empty()) {
-        wchar_t cwd[MAX_PATH];
-        GetCurrentDirectoryW(MAX_PATH, cwd);
-        o.workingDir = cwd;
+        DWORD needed = GetCurrentDirectoryW(0, nullptr);
+        if (needed == 0) Die(L"cannot query current directory");
+        std::vector<wchar_t> cwd(needed);
+        DWORD n = GetCurrentDirectoryW(needed, cwd.data());
+        if (n == 0 || n >= needed) Die(L"cannot query current directory");
+        o.workingDir.assign(cwd.data(), n);
     }
     if (o.tracePath.empty()) {
-        wchar_t envTrace[1024];
-        DWORD n = GetEnvironmentVariableW(L"BAZEL_SANDBOX_TRACE", envTrace, 1024);
-        if (n > 0 && n < 1024) {
-            o.tracePath = std::wstring(envTrace) + L"." +
-                          std::to_wstring(GetCurrentProcessId());
+        DWORD needed = GetEnvironmentVariableW(L"BAZEL_SANDBOX_TRACE", nullptr, 0);
+        if (needed > 1) {
+            std::vector<wchar_t> envTrace(needed);
+            DWORD n = GetEnvironmentVariableW(L"BAZEL_SANDBOX_TRACE", envTrace.data(), needed);
+            if (n > 0 && n < needed) {
+                o.tracePath = ToAbsolute(std::wstring(envTrace.data(), n)) + L"." +
+                              std::to_wstring(GetCurrentProcessId());
+            }
         }
     }
     return o;
@@ -405,17 +452,19 @@ std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
                                    const std::wstring& workingDir) {
     std::wstring chosenDir = explicitDir;
     if (chosenDir.empty()) {
-        wchar_t envDir[1024];
-        DWORD en = GetEnvironmentVariableW(L"BAZEL_SANDBOX_OVERLAY_DIR", envDir, 1024);
-        if (en > 0 && en < 1024) {
-            chosenDir = ToAbsolute(std::wstring(envDir, en));
+        DWORD needed = GetEnvironmentVariableW(L"BAZEL_SANDBOX_OVERLAY_DIR", nullptr, 0);
+        if (needed > 1) {
+            std::vector<wchar_t> envDir(needed);
+            DWORD en = GetEnvironmentVariableW(L"BAZEL_SANDBOX_OVERLAY_DIR", envDir.data(), needed);
+            if (en > 0 && en < needed) {
+                chosenDir = ToAbsolute(std::wstring(envDir.data(), en));
+            }
         }
     }
     if (chosenDir.empty() && !statsPath.empty()) {
         std::wstring statsDir = ParentDir(statsPath);
         if (!statsDir.empty() &&
-            _wcsicmp(statsDir.c_str(), workingDir.c_str()) != 0 &&
-            !IsStrictlyUnder(statsDir, workingDir) &&
+            !IsSameOrUnder(statsDir, workingDir) &&
             GetFileAttributesW(statsDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
             chosenDir = statsDir;
         }
@@ -455,30 +504,56 @@ std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
     return root;
 }
 
+// Prefix a canonical Win32 path with \\?\ (or \\?\UNC\) so FindFirstFileW,
+// DeleteFileW, and RemoveDirectoryW succeed even when mirrored overlay paths
+// exceed MAX_PATH.
+std::wstring ToExtendedPath(const std::wstring& path) {
+    if (path.size() >= 4 && path[0] == L'\\' &&
+        (path[1] == L'\\' || path[1] == L'?') &&
+        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\') {
+        return path;
+    }
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    }
+    return L"\\\\?\\" + path;
+}
+
 // Recursively delete the overlay backing store on tree exit (linux-sandbox throws
 // away its writable execroot after every action). Kept under -D for inspection.
 // Removes both the overlay root and its parent bzlsbx-* wrapper dir. Uses a
-// manual FindFirstFile walk (no shell32 dependency).
+// manual FindFirstFile walk (no shell32 dependency), handles long paths via
+// \\?\, and removes directory junctions/symlinks without recursing into targets.
 void RemoveTreeRecursive(const std::wstring& dir) {
+    const std::wstring extDir = ToExtendedPath(dir);
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    HANDLE h = FindFirstFileW((extDir + L"\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             const std::wstring name = fd.cFileName;
             if (name == L"." || name == L"..") continue;
             const std::wstring child = dir + L"\\" + name;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                RemoveTreeRecursive(child);
+            const std::wstring extChild = ToExtendedPath(child);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    // Directory symlink or junction: remove the link itself,
+                    // never recurse into the target, and use RemoveDirectoryW
+                    // (DeleteFileW fails with ACCESS_DENIED on dir reparse points).
+                    SetFileAttributesW(extChild.c_str(), FILE_ATTRIBUTE_NORMAL);
+                    RemoveDirectoryW(extChild.c_str());
+                } else {
+                    RemoveTreeRecursive(child);
+                }
             } else {
                 // Clear read-only so DeleteFile succeeds; ignore failures.
-                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(child.c_str());
+                SetFileAttributesW(extChild.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(extChild.c_str());
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    RemoveDirectoryW(dir.c_str());
+    SetFileAttributesW(extDir.c_str(), FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(extDir.c_str());
 }
 
 void CleanupWriteOverlay(const std::wstring& root) {
@@ -487,7 +562,9 @@ void CleanupWriteOverlay(const std::wstring& root) {
     // Remove the now-empty parent wrapper (…\bzlsbx-<pid>-<tick>).
     size_t sep = root.find_last_of(L'\\');
     if (sep != std::wstring::npos) {
-        RemoveDirectoryW(root.substr(0, sep).c_str());
+        const std::wstring wrapper = ToExtendedPath(root.substr(0, sep));
+        SetFileAttributesW(wrapper.c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(wrapper.c_str());
     }
 }
 
@@ -577,11 +654,100 @@ std::string ToAnsi(const std::wstring& w) {
 }
 
 std::wstring ExeDir() {
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring path(buf, n);
-    size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"." : path.substr(0, slash);
+    std::vector<wchar_t> buf(MAX_PATH);
+    while (true) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) Die(L"GetModuleFileNameW failed");
+        if (n < buf.size()) {
+            std::wstring path(buf.data(), n);
+            size_t slash = path.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? L"." : path.substr(0, slash);
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+static bool SearchToolInPath(const wchar_t* searchDir,
+                             const wchar_t* name,
+                             const wchar_t* ext,
+                             std::wstring& out) {
+    DWORD needed = SearchPathW(searchDir, name, ext, 0, nullptr, nullptr);
+    if (needed == 0) return false;
+    std::vector<wchar_t> buf(needed);
+    DWORD n = SearchPathW(searchDir, name, ext, needed, buf.data(), nullptr);
+    if (n == 0 || n >= needed) return false;
+    out.assign(buf.data(), n);
+    return true;
+}
+
+static bool HasExtensionInBasename(const std::wstring& tool) {
+    size_t sep = tool.find_last_of(L"\\/:");
+    size_t dot = tool.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    return sep == std::wstring::npos || dot > sep;
+}
+
+// Resolve argv[0] relative to workingDir (NOT the launcher's initial CWD) and
+// via Windows CreateProcessW search rules (workingDir + System32 + PATH with
+// executable extensions) when argv[0] is a bare command name.
+static std::wstring ResolveToolPath(const std::wstring& normalizedArg0,
+                                    const std::wstring& workingDir) {
+    static const wchar_t* const kDefaultExts[] = {L".com", L".exe", L".bat", L".cmd"};
+    const bool hasPathComponent =
+        normalizedArg0.find(L'\\') != std::wstring::npos ||
+        normalizedArg0.find(L':') != std::wstring::npos;
+    const bool hasExt = HasExtensionInBasename(normalizedArg0);
+
+    if (hasPathComponent) {
+        const bool isAbsolute =
+            (normalizedArg0.size() >= 2 && normalizedArg0[0] == L'\\' &&
+             normalizedArg0[1] == L'\\') ||
+            (normalizedArg0.size() >= 3 && normalizedArg0[1] == L':' &&
+             normalizedArg0[2] == L'\\');
+        std::wstring candidate = isAbsolute
+                                     ? ToAbsolute(normalizedArg0)
+                                     : ToAbsolute(workingDir + L"\\" + normalizedArg0);
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return candidate;
+        }
+        if (!hasExt) {
+            for (const wchar_t* ext : kDefaultExts) {
+                std::wstring withExt = candidate + ext;
+                if (GetFileAttributesW(withExt.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return withExt;
+                }
+            }
+        }
+        return candidate;
+    }
+
+    // Bare command name (e.g. "cmd.exe", "python"): check workingDir first,
+    // then standard SearchPathW order (exe dir, system dirs, PATH).
+    std::wstring resolved;
+    if (hasExt) {
+        if (SearchToolInPath(workingDir.c_str(), normalizedArg0.c_str(), nullptr, resolved) ||
+            SearchToolInPath(nullptr, normalizedArg0.c_str(), nullptr, resolved)) {
+            return ToAbsolute(resolved);
+        }
+    } else {
+        for (const wchar_t* ext : kDefaultExts) {
+            if (SearchToolInPath(workingDir.c_str(), normalizedArg0.c_str(), ext, resolved)) {
+                return ToAbsolute(resolved);
+            }
+        }
+        for (const wchar_t* ext : kDefaultExts) {
+            if (SearchToolInPath(nullptr, normalizedArg0.c_str(), ext, resolved)) {
+                return ToAbsolute(resolved);
+            }
+        }
+    }
+    return ToAbsolute(workingDir + L"\\" + normalizedArg0);
+}
+
+static DWORD ClampSecondsToTimeoutMs(uint32_t secs) {
+    if (secs == kInfiniteTime) return INFINITE;
+    uint64_t ms = static_cast<uint64_t>(secs) * 1000ULL;
+    return (ms >= static_cast<uint64_t>(INFINITE)) ? (INFINITE - 1) : static_cast<DWORD>(ms);
 }
 
 HANDLE OpenOutputFile(const std::wstring& path) {
@@ -669,7 +835,8 @@ int wmain(int argc, wchar_t** argv) {
     // the CRT on any exit()/return-from-main path (incl. Die()).
     FILE* dbgFp = nullptr;
     if (!o.debugPath.empty()) {
-        dbgFp = _wfopen(o.debugPath.c_str(), L"w, ccs=UTF-8");
+        // "N" (_O_NOINHERIT) keeps the launcher's debug log handle out of the child.
+        dbgFp = _wfopen(o.debugPath.c_str(), L"wN, ccs=UTF-8");
         if (dbgFp == nullptr) Die(L"cannot open debug file: " + o.debugPath);
     }
     auto dline = [&](const std::wstring& s) {
@@ -703,7 +870,7 @@ int wmain(int argc, wchar_t** argv) {
     // the local strategy.
     std::replace(o.args[0].begin(), o.args[0].end(), L'/', L'\\');
 
-    const std::wstring toolPath = ToAbsolute(o.args[0]);
+    const std::wstring toolPath = ResolveToolPath(o.args[0], o.workingDir);
     dline(L"tool: " + toolPath);
 
     // Refuse a target we cannot sandbox BEFORE spawning it. The injected hook
@@ -766,6 +933,13 @@ int wmain(int argc, wchar_t** argv) {
     if (o.writeOverlay) {
         extraFlags |= ExtraFlag_WriteOverlay;
     }
+    // Network policy (-N / -n): embed directly in the immutable Detours manifest
+    // payload so child processes cannot bypass restrictions by altering env vars.
+    if (o.networkPolicy == 1) {
+        extraFlags |= ExtraFlag_NetworkLoopbackOnly;
+    } else if (o.networkPolicy == 2) {
+        extraFlags |= ExtraFlag_NetworkBlockAll;
+    }
 
     // --trace <file>: turn on the DLL's report channel (otherwise fully inert).
     // We report both expected and unexpected accesses so the trace is a complete
@@ -780,7 +954,11 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(ht);
     }
 
-    ManifestBuilder mb(flags, /*extraFlags*/ extraFlags, dllAnsi, dllAnsi);
+    // Pass an empty x86 DLL slot: we only build an x64 hook DLL, so if an x64
+    // child tries to spawn a 32-bit WoW64 grandchild, DetouredProcessInjector
+    // detects the empty x86 slot and fails CreateProcess cleanly with
+    // ERROR_BAD_EXE_FORMAT instead of injecting a 64-bit DLL into a 32-bit image.
+    ManifestBuilder mb(flags, /*extraFlags*/ extraFlags, /*dllX86Ansi*/ "", dllAnsi);
     mb.SetReportPath(o.tracePath);
 
     // Whole file system read-only. AllowReadIfNonExistent lets probes of files that do not exist
@@ -840,10 +1018,6 @@ int wmain(int argc, wchar_t** argv) {
         if (!mb.AddScope(p, Policy_MaskAll, Policy_AllowAll | Policy_DeclaredInput)) Die(L"bad -w: " + p);
         dbg(L"rw", p);
     }
-    for (const auto& p : o.blockedFiles) {
-        if (!mb.AddScope(p, Policy_MaskAll, Policy_Deny)) Die(L"bad -b: " + p);
-        dbg(L"na", p);
-    }
     // Output parent directories (linux-sandbox parity, no CLI flag). linux-sandbox
     // PRE-CREATES each declared output's parent directories in its writable sandbox
     // execroot before the action runs; its symlink forest then contains only those
@@ -856,6 +1030,12 @@ int wmain(int argc, wchar_t** argv) {
     // stays Deny - undeclared files inside remain hidden and unwritable. The dirs
     // are created by the launcher (not the injected tree), so they are absent from
     // the created-files set and are never discarded on exit.
+    auto isBlockedPath = [&](const std::wstring& candidate) {
+        for (const auto& b : o.blockedFiles) {
+            if (IsSameOrUnder(candidate, b)) return true;
+        }
+        return false;
+    };
     std::vector<std::wstring> outputDirs;
     {
         std::set<std::wstring> seen;
@@ -863,6 +1043,7 @@ int wmain(int argc, wchar_t** argv) {
             for (std::wstring dir = ParentDir(p);
                  IsStrictlyUnder(dir, o.workingDir);
                  dir = ParentDir(dir)) {
+                if (isBlockedPath(dir)) continue;
                 if (seen.insert(dir).second) outputDirs.push_back(dir);
             }
         }
@@ -880,6 +1061,15 @@ int wmain(int argc, wchar_t** argv) {
                                  Policy_DeclaredInput))
             Die(L"bad output dir: " + p);
         dbg(L"od", p);
+    }
+    // Apply -b blocked paths AFTER -r, -w, and output-dir node grants so an
+    // explicit -b revokes both cone and exact-node permissions on the same path.
+    for (const auto& p : o.blockedFiles) {
+        if (!mb.AddScope(p, Policy_MaskAll, Policy_Deny) ||
+            !mb.AddNodeScope(p, Policy_MaskAll, Policy_Deny)) {
+            Die(L"bad -b: " + p);
+        }
+        dbg(L"na", p);
     }
 
     // Model W write-overlay: create the per-invocation backing store, grant it as
@@ -924,22 +1114,14 @@ int wmain(int argc, wchar_t** argv) {
         memcpy(p, manifest.data(), manifest.size());
     }
 
-    // Network policy (-N / -n). Set an environment variable that the injected
-    // DetoursServices.dll reads at attach time. Because the child inherits the
-    // launcher's environment (lpEnvironment is null below), and each grandchild
-    // inherits from its parent, the policy propagates through the whole process
-    // tree automatically. CODESYNC: kNetworkEnvVar in src/network_detours.h.
-    if (o.networkPolicy == 1) {
-        SetEnvironmentVariableW(L"BAZEL_SANDBOX_NETWORK", L"loopback");
-    } else if (o.networkPolicy == 2) {
-        SetEnvironmentVariableW(L"BAZEL_SANDBOX_NETWORK", L"block");
-    }
-
     // cmd.exe's builtins resolve DRIVE-RELATIVE source paths (e.g. copy's
     // "external\foo\bar.h") via the child's own current directory, which we set
     // below through lpCurrentDirectory / SetCurrentDirectoryW - no environment
     // manipulation is needed.
-    SetCurrentDirectoryW(o.workingDir.c_str());
+    if (!SetCurrentDirectoryW(o.workingDir.c_str())) {
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        Die(L"cannot enter working directory: " + o.workingDir);
+    }
 
     // Standard handles (with optional redirection).
     HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -963,14 +1145,43 @@ int wmain(int argc, wchar_t** argv) {
     hStdOut = PrepareStdHandle(hStdOut, /*forRead*/ false, &nulOut);
     hStdErr = PrepareStdHandle(hStdErr, /*forRead*/ false, &nulErr);
 
-    // Job object so the whole process tree can be terminated together.
+    auto closeChildSetupHandles = [&]() {
+        if (nulIn) { CloseHandle(nulIn); nulIn = nullptr; }
+        if (nulOut) { CloseHandle(nulOut); nulOut = nullptr; }
+        if (nulErr) { CloseHandle(nulErr); nulErr = nullptr; }
+        if (hStdOutFile) { CloseHandle(hStdOutFile); hStdOutFile = nullptr; }
+        if (hStdErrFile) { CloseHandle(hStdErrFile); hStdErrFile = nullptr; }
+    };
+
+    // Job object (mandatory, fail-closed) so the whole process tree is contained,
+    // accounted for (-S), and terminated before overlay cleanup.
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
-    if (hJob != nullptr) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli,
-                                sizeof(jeli));
+    if (hJob == nullptr) {
+        DWORD err = GetLastError();
+        closeChildSetupHandles();
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        Die(L"CreateJobObjectW failed (gle=" + std::to_wstring(err) + L")");
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli,
+                                 sizeof(jeli))) {
+        DWORD err = GetLastError();
+        CloseHandle(hJob);
+        closeChildSetupHandles();
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        Die(L"SetInformationJobObject failed (gle=" + std::to_wstring(err) + L")");
+    }
+    HANDLE hJobIocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+    if (hJobIocp != nullptr) {
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT jacp{};
+        jacp.CompletionKey = hJob;
+        jacp.CompletionPort = hJobIocp;
+        if (!SetInformationJobObject(hJob, JobObjectAssociateCompletionPortInformation,
+                                     &jacp, sizeof(jacp))) {
+            CloseHandle(hJobIocp);
+            hJobIocp = nullptr;
+        }
     }
 
     // Reconstruct the child command line from the parsed argv. Handles the
@@ -980,12 +1191,55 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = hStdIn;
-    si.hStdOutput = hStdOut;
-    si.hStdError = hStdErr;
+    // Restrict handle inheritance strictly to {hStdIn, hStdOut, hStdErr} via
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST (skipping only if a std handle is an
+    // interactive console screen buffer, which older ConHost builds reject in
+    // handle lists).
+    auto isConsoleHandle = [](HANDLE h) -> bool {
+        DWORD mode = 0;
+        return h != nullptr && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode) != 0;
+    };
+    std::vector<HANDLE> inheritedHandles;
+    if (!isConsoleHandle(hStdIn) && !isConsoleHandle(hStdOut) && !isConsoleHandle(hStdErr)) {
+        for (HANDLE h : {hStdIn, hStdOut, hStdErr}) {
+            if (h != nullptr && h != INVALID_HANDLE_VALUE &&
+                std::find(inheritedHandles.begin(), inheritedHandles.end(), h) ==
+                    inheritedHandles.end()) {
+                inheritedHandles.push_back(h);
+            }
+        }
+    }
+
+    STARTUPINFOEXW siex{};
+    siex.StartupInfo.cb = sizeof(STARTUPINFOW);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    siex.StartupInfo.hStdInput = hStdIn;
+    siex.StartupInfo.hStdOutput = hStdOut;
+    siex.StartupInfo.hStdError = hStdErr;
+
+    std::vector<uint8_t> attrBuf;
+    bool hasAttrList = false;
+    DWORD creationFlags = CREATE_SUSPENDED;
+    if (!inheritedHandles.empty()) {
+        SIZE_T attrSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+        if (attrSize > 0) {
+            attrBuf.resize(attrSize);
+            siex.lpAttributeList =
+                reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+            if (InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attrSize)) {
+                hasAttrList = true;
+                if (UpdateProcThreadAttribute(
+                        siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                        inheritedHandles.data(),
+                        inheritedHandles.size() * sizeof(HANDLE),
+                        nullptr, nullptr)) {
+                    siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+                    creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+                }
+            }
+        }
+    }
     PROCESS_INFORMATION pi{};
 
     // Create the sandboxed process suspended with DetoursServices.dll injected,
@@ -998,16 +1252,24 @@ int wmain(int argc, wchar_t** argv) {
     BOOL created = DetourCreateProcessWithDllExW(
         /*lpApplicationName*/ nullptr, cmdBuf.data(),
         /*lpProcessAttributes*/ nullptr, /*lpThreadAttributes*/ nullptr,
-        /*bInheritHandles*/ TRUE, CREATE_SUSPENDED,
+        /*bInheritHandles*/ TRUE, creationFlags,
         /*lpEnvironment*/ nullptr,
-        o.workingDir.c_str(), &si, &pi, dllAnsi.c_str(),
+        o.workingDir.c_str(), &siex.StartupInfo, &pi, dllAnsi.c_str(),
         /*pfCreateProcessW*/ nullptr);
+    const DWORD createErr = created ? NO_ERROR : GetLastError();
+    if (hasAttrList) {
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
+    }
+    closeChildSetupHandles();
 
     if (!created) {
-        dline(L"CreateProcess failed (gle=" + std::to_wstring(GetLastError()) + L")");
+        dline(L"CreateProcess failed (gle=" + std::to_wstring(createErr) + L")");
         fwprintf(stderr,
                  L"BazelSandbox: DetourCreateProcessWithDllEx failed (gle=%lu)\n",
-                 GetLastError());
+                 createErr);
+        if (hJobIocp) CloseHandle(hJobIocp);
+        CloseHandle(hJob);
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
         return 2;
     }
 
@@ -1018,28 +1280,51 @@ int wmain(int argc, wchar_t** argv) {
     // DetourFindPayload under kManifestGuid) when its DllMain runs.
     if (!DetourCopyPayloadToProcess(hProcess, kManifestGuid, payload.data(),
                                     static_cast<DWORD>(payload.size()))) {
-        dline(L"payload copy failed (gle=" + std::to_wstring(GetLastError()) + L")");
+        const DWORD err = GetLastError();
+        dline(L"payload copy failed (gle=" + std::to_wstring(err) + L")");
         fwprintf(stderr,
                  L"BazelSandbox: DetourCopyPayloadToProcess failed (gle=%lu)\n",
-                 GetLastError());
+                 err);
         TerminateProcess(hProcess, 1);
         CloseHandle(hThread);
         CloseHandle(hProcess);
-        if (hJob) CloseHandle(hJob);
+        if (hJobIocp) CloseHandle(hJobIocp);
+        CloseHandle(hJob);
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
         return 2;
     }
 
     // Put the child in the job before it runs so the whole tree is contained.
-    if (hJob != nullptr) {
-        AssignProcessToJobObject(hJob, hProcess);
+    // Fail closed if job assignment fails so no child runs outside job containment.
+    if (!AssignProcessToJobObject(hJob, hProcess)) {
+        const DWORD err = GetLastError();
+        dline(L"AssignProcessToJobObject failed (gle=" + std::to_wstring(err) + L")");
+        fwprintf(stderr,
+                 L"BazelSandbox: AssignProcessToJobObject failed (gle=%lu)\n",
+                 err);
+        TerminateProcess(hProcess, 1);
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+        if (hJobIocp) CloseHandle(hJobIocp);
+        CloseHandle(hJob);
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        return 2;
     }
 
-    ResumeThread(hThread);
+    if (ResumeThread(hThread) == static_cast<DWORD>(-1)) {
+        const DWORD err = GetLastError();
+        dline(L"ResumeThread failed (gle=" + std::to_wstring(err) + L")");
+        TerminateJobObject(hJob, 1);
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+        if (hJobIocp) CloseHandle(hJobIocp);
+        CloseHandle(hJob);
+        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        return 2;
+    }
 
     DWORD exitCode = 0;
-    DWORD waitMs = (o.timeoutSecs == kInfiniteTime)
-                       ? INFINITE
-                       : o.timeoutSecs * 1000;
+    const DWORD waitMs = ClampSecondsToTimeoutMs(o.timeoutSecs);
     DWORD wr = WaitForSingleObject(hProcess, waitMs);
     if (wr == WAIT_TIMEOUT) {
         dline(L"timeout after " + std::to_wstring(o.timeoutSecs) + L" s");
@@ -1047,17 +1332,44 @@ int wmain(int argc, wchar_t** argv) {
                  o.timeoutSecs);
         if (o.killDelaySecs != kInfiniteTime) {
             // Give the tree a grace period, then force-kill via the job.
-            WaitForSingleObject(hProcess, o.killDelaySecs * 1000);
+            WaitForSingleObject(hProcess, ClampSecondsToTimeoutMs(o.killDelaySecs));
         }
-        if (hJob != nullptr) {
-            TerminateJobObject(hJob, 1);
-        } else {
-            TerminateProcess(hProcess, 1);
-        }
+        TerminateJobObject(hJob, 1);
         WaitForSingleObject(hProcess, 5000);
         exitCode = 1;
     } else {
         GetExitCodeProcess(hProcess, &exitCode);
+        // Mirror linux-sandbox PID-namespace semantics: once the root child exits,
+        // terminate any lingering background grandchildren in the job BEFORE
+        // collecting job accounting or deleting the write-overlay directory so no
+        // surviving grandchild holds open handles in writeOverlayRoot.
+        TerminateJobObject(hJob, 1);
+    }
+
+    // Drain any remaining processes in the job before reading stats / deleting
+    // the overlay directory.
+    if (hJobIocp != nullptr) {
+        const ULONGLONG deadline = GetTickCount64() + 5000ULL;
+        while (true) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION basicAcct{};
+            if (QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
+                                          &basicAcct, sizeof(basicAcct), nullptr) &&
+                basicAcct.ActiveProcesses == 0) {
+                break;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            DWORD bytes = 0;
+            ULONG_PTR key = 0;
+            LPOVERLAPPED ov = nullptr;
+            if (GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov,
+                                          static_cast<DWORD>(deadline - now)) &&
+                bytes == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                break;
+            }
+        }
+        CloseHandle(hJobIocp);
+        hJobIocp = nullptr;
     }
     dline(L"child exit code: " + std::to_wstring(exitCode));
 

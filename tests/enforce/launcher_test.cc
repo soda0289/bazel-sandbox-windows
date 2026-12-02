@@ -261,5 +261,20 @@ TEST_F(EnforceTest, ResponseFileSplitsEmbeddedNewlineArg) {
     EXPECT_EQ(3, rc) << "spilled newlines split one arg into several";
 }
 
+// Regression (Item 5): A relative tool path after `--` must resolve against `-W`
+// (the sandbox working directory), not only the launcher's own CWD.
+TEST_F(EnforceTest, RelativeToolResolvesAgainstWorkingDir) {
+    auto ws = NewWorkspace();
+    auto binDir = Join(ws, L"tools");
+    MakeDirs(binDir);
+    auto relTool = Join(binDir, L"local_probe.exe");
+    ASSERT_TRUE(CopyFileW(ProbePath().c_str(), relTool.c_str(), FALSE));
+
+    auto target = Join(ws, L"a.txt");
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", ws, L"--",
+                          L"tools\\local_probe.exe", L"read", target}));
+}
+
 }  // namespace
 }  // namespace bsx

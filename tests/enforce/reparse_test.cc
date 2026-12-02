@@ -184,5 +184,25 @@ TEST_F(ReparseSymlinkTest, WriteThroughDeclaredDirSymlinkAllowed) {
     EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-r", ws, L"-w", dlink}, {L"write", Join(dlink, L"g.txt")}));
 }
 
+// Regression (Item 3): CreateSymbolicLinkW and DeviceIoControl(FSCTL_SET_REPARSE_POINT)
+// must be denied in read-only scopes before mutating the host filesystem.
+TEST_F(EnforceTest, SetJunctionInReadOnlyScopeDenied) {
+    auto ws = NewWorkspace();
+    auto mountDir = Join(ws, L"mount_here");
+    auto targetDir = Join(ws, L"sub");
+    MakeDirs(mountDir);
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws}, {L"setjunction", mountDir, targetDir}));
+}
+
+TEST_F(ReparseSymlinkTest, CreateSymlinkInReadOnlyScopeDenied) {
+    auto ws = NewWorkspace();
+    auto linkPath = Join(ws, L"ro_link.txt");
+    auto targetPath = Join(ws, L"a.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", ws}, {L"symlink", linkPath, targetPath}));
+    EXPECT_FALSE(Exists(linkPath));
+}
+
 }  // namespace
 }  // namespace bsx

@@ -76,6 +76,11 @@ enum FileAccessManifestExtraFlag : uint32_t {
     // INSERTION of process-private overlay files. Off by default; the shipped
     // subtractive path is unchanged. See docs/design/detours-write-overlay-vfs.md.
     ExtraFlag_WriteOverlay = 0x1000,
+    // Network sandboxing policy carried immutably in the Detours manifest
+    // payload (instead of a mutable environment variable). CODESYNC:
+    // FOR_ALL_FAM_EXTRA_FLAGS in vendor/detours-services/DataTypes.h.
+    ExtraFlag_NetworkLoopbackOnly = 0x2000,
+    ExtraFlag_NetworkBlockAll = 0x4000,
 };
 
 // Builds the FileAccessManifest blob for a single sandboxed process.

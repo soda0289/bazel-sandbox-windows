@@ -2,6 +2,148 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 #include "CanonicalizedPath.h"
+#include <vector>
+
+namespace {
+
+struct DriveAliasEntry {
+    wchar_t driveLetter;
+    std::wstring ntDevice;   // e.g. "\Device\HarddiskVolume3" (no trailing '\')
+    std::wstring volumeGuid; // e.g. "Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" (no trailing '\')
+};
+
+const std::vector<DriveAliasEntry>& GetDriveAliases()
+{
+    static const std::vector<DriveAliasEntry> aliases = []() {
+        std::vector<DriveAliasEntry> out;
+        DWORD mask = GetLogicalDrives();
+        for (int i = 0; i < 26; ++i) {
+            if ((mask & (1u << i)) == 0) continue;
+            wchar_t letter = static_cast<wchar_t>(L'A' + i);
+            wchar_t dosDrive[3] = { letter, L':', L'\0' };
+            wchar_t mountPoint[4] = { letter, L':', L'\\', L'\0' };
+
+            DriveAliasEntry entry{};
+            entry.driveLetter = letter;
+
+            wchar_t targetBuf[1024];
+            DWORD qlen = QueryDosDeviceW(dosDrive, targetBuf, ARRAYSIZE(targetBuf));
+            if (qlen > 0) {
+                entry.ntDevice.assign(targetBuf);
+                while (!entry.ntDevice.empty() && entry.ntDevice.back() == L'\\') {
+                    entry.ntDevice.pop_back();
+                }
+            }
+
+            wchar_t volBuf[128];
+            if (GetVolumeNameForVolumeMountPointW(mountPoint, volBuf, ARRAYSIZE(volBuf))) {
+                std::wstring v(volBuf);
+                if (v.compare(0, 4, L"\\\\?\\") == 0 || v.compare(0, 4, L"\\??\\") == 0) {
+                    v.erase(0, 4);
+                }
+                while (!v.empty() && v.back() == L'\\') {
+                    v.pop_back();
+                }
+                entry.volumeGuid = std::move(v);
+            }
+
+            if (!entry.ntDevice.empty() || !entry.volumeGuid.empty()) {
+                out.push_back(std::move(entry));
+            }
+        }
+        return out;
+    }();
+    return aliases;
+}
+
+bool HasCiSegmentPrefix(const std::wstring& s, const std::wstring& pfx)
+{
+    if (pfx.empty() || s.size() < pfx.size()) return false;
+    if (CompareStringOrdinal(s.c_str(), (int)pfx.size(), pfx.c_str(), (int)pfx.size(), TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    return s.size() == pfx.size() || IsDirectorySeparator(s[pfx.size()]);
+}
+
+// Rewrites NT device paths (\Device\HarddiskVolumeN\...), volume GUID paths
+// (\\?\Volume{GUID}\..., \??\Volume{GUID}\...), and GLOBALROOT aliases
+// (\\?\GLOBALROOT\Device\HarddiskVolumeN\...) to their mapped drive-letter Win32Nt
+// form (\??\X:\... or \\?\X:\...) when backed by a mounted drive letter.
+bool TryNormalizeVolumeOrDeviceAlias(PCWSTR raw, std::wstring& rewritten)
+{
+    if (raw == nullptr || raw[0] == L'\0') return false;
+
+    std::wstring input(raw);
+    for (wchar_t& ch : input) {
+        if (ch == L'/') ch = L'\\';
+    }
+
+    std::wstring outPrefix = L"\\\\?\\";
+    std::wstring body;
+    if (input.compare(0, 4, L"\\\\?\\") == 0) {
+        outPrefix = L"\\\\?\\";
+        body = input.substr(4);
+    } else if (input.compare(0, 4, L"\\??\\") == 0) {
+        outPrefix = L"\\??\\";
+        body = input.substr(4);
+    } else if (input.compare(0, 4, L"\\\\.\\") == 0) {
+        outPrefix = L"\\\\?\\";
+        body = input.substr(4);
+    } else if (input.size() >= 8 && CompareStringOrdinal(input.c_str(), 8, L"\\Device\\", 8, TRUE) == CSTR_EQUAL) {
+        outPrefix = L"\\??\\";
+        body = input; // keep leading '\'
+    } else {
+        return false;
+    }
+
+    // Unwrap GLOBALROOT\... -> \...
+    if (body.size() >= 10 && CompareStringOrdinal(body.c_str(), 10, L"GLOBALROOT", 10, TRUE) == CSTR_EQUAL &&
+        (body.size() == 10 || body[10] == L'\\')) {
+        body = body.substr(10);
+        if (body.empty() || body[0] != L'\\') {
+            body.insert(body.begin(), L'\\');
+        }
+    }
+
+    // Map symlinked DosDevice HarddiskVolumeN\... -> \Device\HarddiskVolumeN\...
+    if (body.size() >= 14 && CompareStringOrdinal(body.c_str(), 14, L"HarddiskVolume", 14, TRUE) == CSTR_EQUAL) {
+        body = L"\\Device\\" + body;
+    }
+
+    const auto& aliases = GetDriveAliases();
+    if (!body.empty() && body[0] == L'\\') {
+        for (const auto& e : aliases) {
+            if (HasCiSegmentPrefix(body, e.ntDevice)) {
+                std::wstring rest = body.substr(e.ntDevice.size());
+                if (rest.empty()) rest = L"\\";
+                rewritten = outPrefix;
+                rewritten.push_back(e.driveLetter);
+                rewritten.push_back(L':');
+                rewritten += rest;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (body.size() >= 7 && CompareStringOrdinal(body.c_str(), 7, L"Volume{", 7, TRUE) == CSTR_EQUAL) {
+        for (const auto& e : aliases) {
+            if (HasCiSegmentPrefix(body, e.volumeGuid)) {
+                std::wstring rest = body.substr(e.volumeGuid.size());
+                if (rest.empty()) rest = L"\\";
+                rewritten = outPrefix;
+                rewritten.push_back(e.driveLetter);
+                rewritten.push_back(L':');
+                rewritten += rest;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+} // namespace
 
 // Applies GetFullPathnameW to 'path'. This function should not be used on \\?\ or \??\ style paths.
 static DWORD GetFullPath(__in PCWSTR path, std::wstring& fullPath)
@@ -56,15 +198,36 @@ static DWORD GetFullPath(__in PCWSTR path, std::wstring& fullPath)
 CanonicalizedPath CanonicalizedPath::Canonicalize(wchar_t const* noncanonicalPath) {
     PathType pathType;
     std::wstring fullPath;
+    std::wstring rewrittenAlias;
+    if (TryNormalizeVolumeOrDeviceAlias(noncanonicalPath, rewrittenAlias)) {
+        noncanonicalPath = rewrittenAlias.c_str();
+    }
     if (IsWin32NtPathName(noncanonicalPath)) {
-        // Caller is using escape syntax to avoid Win32 interpretation of path.
-        // That's actually really good for us.  The text after the prefix is
-        // always an absolute path. Note that we must skip calling GetFullPathName here;
-        // the kernel's effective algorithm for translating to an NT path is something like 
-        //    IsWin32NtPathName(path) ? path : GetFullPathName(path),
-        // and in fact GetFullPathName(path) and path aren't always equivalent if IsWin32NtPathName(path).
+        // Normalize any "." / ".." segments and forward slashes inside \\?\ / \??\ paths
+        // when they carry a drive root so \??\C:\ws\sub\..\secret.txt or Volume-GUID/NT-device
+        // aliases rewritten above cannot evade manifest lookup via dot segments.
+        std::wstring ntPath(noncanonicalPath);
+        if (ntPath.size() >= 7 && IsDriveLetter(ntPath[4]) && ntPath[5] == L':' && IsDirectorySeparator(ntPath[6])) {
+            bool needsResolve = false;
+            for (size_t i = 4; i < ntPath.size(); ++i) {
+                if (ntPath[i] == L'/') {
+                    ntPath[i] = L'\\';
+                }
+                if (ntPath[i] == L'.' && (i == 4 || ntPath[i - 1] == L'\\') &&
+                    (i + 1 == ntPath.size() || ntPath[i + 1] == L'\\' ||
+                     (ntPath[i + 1] == L'.' && (i + 2 == ntPath.size() || ntPath[i + 2] == L'\\')))) {
+                    needsResolve = true;
+                }
+            }
+            if (needsResolve) {
+                std::wstring plainResolved;
+                if (GetFullPath(ntPath.c_str() + 4, plainResolved) == ERROR_SUCCESS) {
+                    ntPath = ntPath.substr(0, 4) + plainResolved;
+                }
+            }
+        }
         pathType = PathType::Win32Nt;
-        fullPath = std::wstring(noncanonicalPath);
+        fullPath = std::move(ntPath);
     }
     else {
         // The path is not a Win32-NT pathname so it is subject to GetFullPathName canonicalization by the kernel.

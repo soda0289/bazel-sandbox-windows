@@ -184,11 +184,67 @@ void TestNodeScopeDiffersFromConeScope() {
         CHECK(mb.AddNodeScope(kDir, Policy_MaskAll, grant));
         node = mb.Build();
     }
-    // Both grow the tree, but the node-only grant leaves the cone policy Deny
+    //Both grow the tree, but the node-only grant leaves the cone policy Deny
     // while the cone grant sets both -> the two blobs must differ.
     CHECK(cone.size() > bare.size());
     CHECK(node.size() > bare.size());
     CHECK(cone != node);
+}
+
+// A subsequent AddScope(..., Policy_MaskAll, Policy_Deny) on the exact same
+// path must clear prior grant bits (Policy_MaskAll == 0 clears existing bits),
+// matching a tree that added Policy_Deny directly.
+void TestBlockOverridesSamePathGrant() {
+    const wchar_t* kPath = L"C:\\Users\\test\\ws\\secret.txt";
+    const uint32_t grant = Policy_AllowRead | Policy_AllowWrite;
+    std::vector<uint8_t> grantThenDeny, denyOnly;
+    {
+        ManifestBuilder mb = MakeBuilder();
+        mb.AddRootScope(Policy_MaskAll, Policy_AllowRead);
+        CHECK(mb.AddScope(kPath, Policy_MaskAll, grant));
+        CHECK(mb.AddScope(kPath, Policy_MaskAll, Policy_Deny));
+        grantThenDeny = mb.Build();
+    }
+    {
+        ManifestBuilder mb = MakeBuilder();
+        mb.AddRootScope(Policy_MaskAll, Policy_AllowRead);
+        CHECK(mb.AddScope(kPath, Policy_MaskAll, Policy_Deny));
+        denyOnly = mb.Build();
+    }
+    CHECK(grantThenDeny == denyOnly);
+}
+
+// Non-ASCII case folding must hash lowercase and uppercase Unicode path atoms
+// identically via invariant-locale LCMapStringEx.
+void TestNonAsciiCaseFoldingIdentical() {
+    std::vector<uint8_t> lower, upper;
+    {
+        ManifestBuilder mb = MakeBuilder();
+        mb.AddRootScope(Policy_MaskAll, Policy_Deny);
+        CHECK(mb.AddScope(L"C:\\ws\\caf\u00E9\\\u00FCber.txt", Policy_MaskAll, Policy_AllowRead));
+        lower = mb.Build();
+    }
+    {
+        ManifestBuilder mb = MakeBuilder();
+        mb.AddRootScope(Policy_MaskAll, Policy_Deny);
+        CHECK(mb.AddScope(L"C:\\ws\\CAF\u00C9\\\u00DCBER.TXT", Policy_MaskAll, Policy_AllowRead));
+        upper = mb.Build();
+    }
+    CHECK(lower == upper);
+}
+
+// Network extra flags must serialize deterministically into the manifest header.
+void TestNetworkExtraFlags() {
+    ManifestBuilder mbNone(Flag_ReportFileAccesses, 0, "", "x64.dll");
+    ManifestBuilder mbLoop(Flag_ReportFileAccesses, ExtraFlag_NetworkLoopbackOnly, "", "x64.dll");
+    ManifestBuilder mbBlock(Flag_ReportFileAccesses, ExtraFlag_NetworkBlockAll, "", "x64.dll");
+
+    auto bNone = mbNone.Build();
+    auto bLoop = mbLoop.Build();
+    auto bBlock = mbBlock.Build();
+    CHECK(bNone != bLoop);
+    CHECK(bLoop != bBlock);
+    CHECK(bNone != bBlock);
 }
 
 }  // namespace
@@ -199,6 +255,9 @@ int main() {
     TestDeterministic();
     TestScopeGrowsTree();
     TestNodeScopeDiffersFromConeScope();
+    TestBlockOverridesSamePathGrant();
+    TestNonAsciiCaseFoldingIdentical();
+    TestNetworkExtraFlags();
     TestFlagsAffectBlob();
     TestReportPath();
 

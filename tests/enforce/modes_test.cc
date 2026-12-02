@@ -292,5 +292,42 @@ TEST_F(EnforceTest, ResponseFileDecodesUtf8NonAsciiPaths) {
               RunSandbox({L"@" + rspBom, L"--", ProbePath(), L"read", unicodeIn}));
 }
 
+// Regression (Item 2): Single-entry continuation batches (ReturnSingleEntry=TRUE,
+// placing every entry at byte offset 0) and --trace mode must BOTH filter
+// undeclared entries across all continuation calls.
+TEST_F(EnforceTest, NtSingleEntryContinuationAndTraceFilterUndeclared) {
+    auto ws = NewWorkspace();
+    auto declaredIn = Join(ws, L"a.txt");
+    auto hiddenIn = Join(ws, L"zzz_secret.txt");
+    WriteText(hiddenIn, "secret");
+
+    auto traceDir = NewWorkspace();
+    auto traceFile = Join(traceDir, L"trace.log");
+
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"--trace", traceFile,
+                          L"--", ProbePath(), L"enumfindntsingle", ws, L"zzz_secret.txt"}));
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"--trace", traceFile,
+                          L"--", ProbePath(), L"enumfindntsingle", ws, L"a.txt"}));
+}
+
+// Regression (Item 2): Enumerating via an unregistered DuplicateHandle directory
+// handle with FileIdExtdDirectoryInformation (class 60) must still filter
+// undeclared entries.
+TEST_F(EnforceTest, DuplicateDirectoryHandleAndExtdClassFilterUndeclared) {
+    auto ws = NewWorkspace();
+    auto declaredIn = Join(ws, L"a.txt");
+    auto hiddenIn = Join(ws, L"dup_secret.txt");
+    WriteText(hiddenIn, "secret");
+
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", declaredIn,
+                          L"--", ProbePath(), L"enumfindntdup", ws, L"dup_secret.txt"}));
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", declaredIn,
+                          L"--", ProbePath(), L"enumfindntdup", ws, L"a.txt"}));
+}
+
 }  // namespace
 }  // namespace bsx

@@ -12,6 +12,8 @@
 #include <windows.h>
 #include <detours.h>
 
+#include <atomic>
+#include <cstring>
 #include <cwchar>
 
 #include "network_detours.h"
@@ -27,21 +29,41 @@ bool g_attached = false;
 // ---- real function pointers -------------------------------------------------
 using Connect_t = decltype(&::connect);
 using WSAConnect_t = decltype(&::WSAConnect);
+using WSAConnectByNameW_t = decltype(&::WSAConnectByNameW);
+using WSAConnectByNameA_t = decltype(&::WSAConnectByNameA);
+using WSAConnectByList_t = decltype(&::WSAConnectByList);
 using Sendto_t = decltype(&::sendto);
 using WSASendTo_t = decltype(&::WSASendTo);
+using WSASendMsg_t = decltype(&::WSASendMsg);
+using WSAIoctl_t = decltype(&::WSAIoctl);
 using Bind_t = decltype(&::bind);
 using Getaddrinfo_t = decltype(&::getaddrinfo);
 using GetAddrInfoW_t = decltype(&::GetAddrInfoW);
+using GetAddrInfoExW_t = decltype(&::GetAddrInfoExW);
+using GetAddrInfoExA_t = decltype(&::GetAddrInfoExA);
 using Gethostbyname_t = decltype(&::gethostbyname);
 
 Connect_t Real_connect = ::connect;
 WSAConnect_t Real_WSAConnect = ::WSAConnect;
+WSAConnectByNameW_t Real_WSAConnectByNameW = ::WSAConnectByNameW;
+WSAConnectByNameA_t Real_WSAConnectByNameA = ::WSAConnectByNameA;
+WSAConnectByList_t Real_WSAConnectByList = ::WSAConnectByList;
 Sendto_t Real_sendto = ::sendto;
 WSASendTo_t Real_WSASendTo = ::WSASendTo;
+WSASendMsg_t Real_WSASendMsg = ::WSASendMsg;
+WSAIoctl_t Real_WSAIoctl = ::WSAIoctl;
 Bind_t Real_bind = ::bind;
 Getaddrinfo_t Real_getaddrinfo = ::getaddrinfo;
 GetAddrInfoW_t Real_GetAddrInfoW = ::GetAddrInfoW;
+GetAddrInfoExW_t Real_GetAddrInfoExW = ::GetAddrInfoExW;
+GetAddrInfoExA_t Real_GetAddrInfoExA = ::GetAddrInfoExA;
 Gethostbyname_t Real_gethostbyname = ::gethostbyname;
+
+// Provider extension pointers retrieved dynamically via WSAIoctl
+// (SIO_GET_EXTENSION_FUNCTION_POINTER) by async runtimes (Go, Rust/tokio,
+// Node/libuv, .NET).
+std::atomic<LPFN_CONNECTEX> g_realConnectEx{nullptr};
+std::atomic<LPFN_WSASENDMSG> g_realExtWSASendMsg{nullptr};
 
 // ---- policy helpers ---------------------------------------------------------
 
@@ -193,6 +215,187 @@ int WSAAPI Detoured_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName,
     return Real_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
 }
 
+BOOL WSAAPI Detoured_WSAConnectByNameW(SOCKET s, LPWSTR nodename,
+                                       LPWSTR servicename, LPDWORD LocalAddressLength,
+                                       LPSOCKADDR LocalAddress,
+                                       LPDWORD RemoteAddressLength,
+                                       LPSOCKADDR RemoteAddress,
+                                       const struct timeval* timeout,
+                                       LPWSAOVERLAPPED Reserved) {
+    if (!NameResolutionAllowed(IsLocalNameW(nodename))) {
+        WSASetLastError(WSAEACCES);
+        return FALSE;
+    }
+    return Real_WSAConnectByNameW(s, nodename, servicename, LocalAddressLength,
+                                  LocalAddress, RemoteAddressLength,
+                                  RemoteAddress, timeout, Reserved);
+}
+
+BOOL WSAAPI Detoured_WSAConnectByNameA(SOCKET s, LPCSTR nodename,
+                                       LPCSTR servicename, LPDWORD LocalAddressLength,
+                                       LPSOCKADDR LocalAddress,
+                                       LPDWORD RemoteAddressLength,
+                                       LPSOCKADDR RemoteAddress,
+                                       const struct timeval* timeout,
+                                       LPWSAOVERLAPPED Reserved) {
+    if (!NameResolutionAllowed(IsLocalNameA(nodename))) {
+        WSASetLastError(WSAEACCES);
+        return FALSE;
+    }
+    return Real_WSAConnectByNameA(s, nodename, servicename, LocalAddressLength,
+                                  LocalAddress, RemoteAddressLength,
+                                  RemoteAddress, timeout, Reserved);
+}
+
+BOOL WSAAPI Detoured_WSAConnectByList(SOCKET s, PSOCKET_ADDRESS_LIST SocketAddress,
+                                      LPDWORD LocalAddressLength,
+                                      LPSOCKADDR LocalAddress,
+                                      LPDWORD RemoteAddressLength,
+                                      LPSOCKADDR RemoteAddress,
+                                      const struct timeval* timeout,
+                                      LPWSAOVERLAPPED Reserved) {
+    if (SocketAddress == nullptr || SocketAddress->iAddressCount <= 0) {
+        if (g_policy == NetworkPolicy::BlockAll) {
+            WSASetLastError(WSAEACCES);
+            return FALSE;
+        }
+    } else {
+        for (INT i = 0; i < SocketAddress->iAddressCount; i++) {
+            const SOCKET_ADDRESS& a = SocketAddress->Address[i];
+            if (!AddrAllowed(a.lpSockaddr, a.iSockaddrLength)) {
+                WSASetLastError(WSAEACCES);
+                return FALSE;
+            }
+        }
+    }
+    return Real_WSAConnectByList(s, SocketAddress, LocalAddressLength, LocalAddress,
+                                 RemoteAddressLength, RemoteAddress, timeout,
+                                 Reserved);
+}
+
+int WSAAPI Detoured_WSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
+                               LPDWORD lpNumberOfBytesSent,
+                               LPWSAOVERLAPPED lpOverlapped,
+                               LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
+    if (g_policy == NetworkPolicy::BlockAll ||
+        (lpMsg != nullptr && lpMsg->name != nullptr &&
+         !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
+        WSASetLastError(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    return Real_WSASendMsg(s, lpMsg, dwFlags, lpNumberOfBytesSent, lpOverlapped,
+                           lpCompletionRoutine);
+}
+
+BOOL PASCAL Detoured_ConnectEx(SOCKET s, const sockaddr* name, int namelen,
+                               PVOID lpSendBuffer, DWORD dwSendDataLength,
+                               LPDWORD lpdwBytesSent, LPOVERLAPPED lpOverlapped) {
+    if (!AddrAllowed(name, namelen)) {
+        WSASetLastError(WSAEACCES);
+        return FALSE;
+    }
+    LPFN_CONNECTEX realFn = g_realConnectEx.load(std::memory_order_acquire);
+    if (realFn == nullptr) {
+        WSASetLastError(WSAEOPNOTSUPP);
+        return FALSE;
+    }
+    return realFn(s, name, namelen, lpSendBuffer, dwSendDataLength,
+                  lpdwBytesSent, lpOverlapped);
+}
+
+INT PASCAL Detoured_ExtWSASendMsg(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
+                                  LPDWORD lpNumberOfBytesSent,
+                                  LPWSAOVERLAPPED lpOverlapped,
+                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
+    if (g_policy == NetworkPolicy::BlockAll ||
+        (lpMsg != nullptr && lpMsg->name != nullptr &&
+         !AddrAllowed(lpMsg->name, lpMsg->namelen))) {
+        WSASetLastError(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    LPFN_WSASENDMSG realFn = g_realExtWSASendMsg.load(std::memory_order_acquire);
+    if (realFn == nullptr) {
+        WSASetLastError(WSAEOPNOTSUPP);
+        return SOCKET_ERROR;
+    }
+    return realFn(s, lpMsg, dwFlags, lpNumberOfBytesSent, lpOverlapped,
+                  lpCompletionRoutine);
+}
+
+int WSAAPI Detoured_WSAIoctl(SOCKET s, DWORD dwIoControlCode, LPVOID lpvInBuffer,
+                             DWORD cbInBuffer, LPVOID lpvOutBuffer,
+                             DWORD cbOutBuffer, LPDWORD lpcbBytesReturned,
+                             LPWSAOVERLAPPED lpOverlapped,
+                             LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
+    int rc = Real_WSAIoctl(s, dwIoControlCode, lpvInBuffer, cbInBuffer,
+                           lpvOutBuffer, cbOutBuffer, lpcbBytesReturned,
+                           lpOverlapped, lpCompletionRoutine);
+    if (rc == 0 && dwIoControlCode == SIO_GET_EXTENSION_FUNCTION_POINTER &&
+        lpvInBuffer != nullptr && cbInBuffer >= sizeof(GUID) &&
+        lpvOutBuffer != nullptr) {
+        GUID guid{};
+        std::memcpy(&guid, lpvInBuffer, sizeof(GUID));
+        const GUID kConnectExGuid = WSAID_CONNECTEX;
+        const GUID kWSASendMsgGuid = WSAID_WSASENDMSG;
+        if (IsEqualGUID(guid, kConnectExGuid) &&
+            cbOutBuffer >= sizeof(LPFN_CONNECTEX)) {
+            LPFN_CONNECTEX realFn = nullptr;
+            std::memcpy(&realFn, lpvOutBuffer, sizeof(realFn));
+            if (realFn != nullptr && realFn != &Detoured_ConnectEx) {
+                g_realConnectEx.store(realFn, std::memory_order_release);
+                LPFN_CONNECTEX hookFn = &Detoured_ConnectEx;
+                std::memcpy(lpvOutBuffer, &hookFn, sizeof(hookFn));
+            }
+        } else if (IsEqualGUID(guid, kWSASendMsgGuid) &&
+                   cbOutBuffer >= sizeof(LPFN_WSASENDMSG)) {
+            LPFN_WSASENDMSG realFn = nullptr;
+            std::memcpy(&realFn, lpvOutBuffer, sizeof(realFn));
+            if (realFn != nullptr && realFn != &Detoured_ExtWSASendMsg) {
+                g_realExtWSASendMsg.store(realFn, std::memory_order_release);
+                LPFN_WSASENDMSG hookFn = &Detoured_ExtWSASendMsg;
+                std::memcpy(lpvOutBuffer, &hookFn, sizeof(hookFn));
+            }
+        }
+    }
+    return rc;
+}
+
+INT WSAAPI Detoured_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName,
+                                   DWORD dwNameSpace, LPGUID lpNspId,
+                                   const ADDRINFOEXW* hints,
+                                   PADDRINFOEXW* ppResult,
+                                   struct timeval* timeout,
+                                   LPOVERLAPPED lpOverlapped,
+                                   LPLOOKUPSERVICE_COMPLETION_ROUTINE lpCompletionRoutine,
+                                   LPHANDLE lpNameHandle) {
+    if (!NameResolutionAllowed(IsLocalNameW(pName))) {
+        if (ppResult != nullptr) *ppResult = nullptr;
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
+    return Real_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, hints,
+                               ppResult, timeout, lpOverlapped,
+                               lpCompletionRoutine, lpNameHandle);
+}
+
+INT WSAAPI Detoured_GetAddrInfoExA(PCSTR pName, PCSTR pServiceName,
+                                   DWORD dwNameSpace, LPGUID lpNspId,
+                                   const ADDRINFOEXA* hints,
+                                   PADDRINFOEXA* ppResult,
+                                   struct timeval* timeout,
+                                   LPOVERLAPPED lpOverlapped,
+                                   LPLOOKUPSERVICE_COMPLETION_ROUTINE lpCompletionRoutine,
+                                   LPHANDLE lpNameHandle) {
+    if (!NameResolutionAllowed(IsLocalNameA(pName))) {
+        if (ppResult != nullptr) *ppResult = nullptr;
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
+    return Real_GetAddrInfoExA(pName, pServiceName, dwNameSpace, lpNspId, hints,
+                               ppResult, timeout, lpOverlapped,
+                               lpCompletionRoutine, lpNameHandle);
+}
+
 hostent* WSAAPI Detoured_gethostbyname(const char* name) {
     if (!NameResolutionAllowed(IsLocalNameA(name))) {
         WSASetLastError(WSAHOST_NOT_FOUND);
@@ -223,44 +426,50 @@ bool IsAfdDeviceName(const wchar_t* ntPath) {
     return p[3] == L'\0' || p[3] == L'\\';
 }
 
-void InitializeAndAttachNetworkDetours() {
-    // Read the policy handed down by the launcher (inherited by every child).
-    wchar_t value[32];
-    DWORD n = GetEnvironmentVariableW(kNetworkEnvVar, value, 32);
-    if (n > 0 && n < 32) {
-        if (_wcsicmp(value, L"loopback") == 0) {
-            g_policy = NetworkPolicy::LoopbackOnly;
-        } else if (_wcsicmp(value, L"block") == 0) {
-            g_policy = NetworkPolicy::BlockAll;
-        }
-    }
+bool InitializeAndAttachNetworkDetours(NetworkPolicy policy) {
+    g_policy = policy;
 
     // No restriction -> attach nothing (zero overhead in the common case).
     if (g_policy == NetworkPolicy::Allow || g_attached) {
-        return;
+        return true;
     }
 
     // Attach the Winsock detours in their own transaction, independent of the
     // file-access detours. ws2_32.dll is guaranteed present because this DLL
     // imports it (the network_detours target links ws2_32), so the Real_*
-    // pointers resolved above are valid at attach time.
+    // pointers resolved above are valid at attach time. Fail closed if any
+    // attach or commit fails.
     if (DetourTransactionBegin() != NO_ERROR) {
-        return;
+        return false;
     }
     DetourUpdateThread(GetCurrentThread());
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_connect), Detoured_connect);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_WSAConnect), Detoured_WSAConnect);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_sendto), Detoured_sendto);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_WSASendTo), Detoured_WSASendTo);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_bind), Detoured_bind);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_getaddrinfo), Detoured_getaddrinfo);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_GetAddrInfoW), Detoured_GetAddrInfoW);
-    DetourAttach(&reinterpret_cast<PVOID&>(Real_gethostbyname), Detoured_gethostbyname);
-    if (DetourTransactionCommit() == NO_ERROR) {
-        g_attached = true;
-    } else {
+    bool ok = true;
+    auto attach = [&](PVOID* ppPointer, PVOID pDetour) {
+        if (ok && DetourAttach(ppPointer, pDetour) != NO_ERROR) {
+            ok = false;
+        }
+    };
+    attach(&reinterpret_cast<PVOID&>(Real_connect), Detoured_connect);
+    attach(&reinterpret_cast<PVOID&>(Real_WSAConnect), Detoured_WSAConnect);
+    attach(&reinterpret_cast<PVOID&>(Real_WSAConnectByNameW), Detoured_WSAConnectByNameW);
+    attach(&reinterpret_cast<PVOID&>(Real_WSAConnectByNameA), Detoured_WSAConnectByNameA);
+    attach(&reinterpret_cast<PVOID&>(Real_WSAConnectByList), Detoured_WSAConnectByList);
+    attach(&reinterpret_cast<PVOID&>(Real_sendto), Detoured_sendto);
+    attach(&reinterpret_cast<PVOID&>(Real_WSASendTo), Detoured_WSASendTo);
+    attach(&reinterpret_cast<PVOID&>(Real_WSASendMsg), Detoured_WSASendMsg);
+    attach(&reinterpret_cast<PVOID&>(Real_WSAIoctl), Detoured_WSAIoctl);
+    attach(&reinterpret_cast<PVOID&>(Real_bind), Detoured_bind);
+    attach(&reinterpret_cast<PVOID&>(Real_getaddrinfo), Detoured_getaddrinfo);
+    attach(&reinterpret_cast<PVOID&>(Real_GetAddrInfoW), Detoured_GetAddrInfoW);
+    attach(&reinterpret_cast<PVOID&>(Real_GetAddrInfoExW), Detoured_GetAddrInfoExW);
+    attach(&reinterpret_cast<PVOID&>(Real_GetAddrInfoExA), Detoured_GetAddrInfoExA);
+    attach(&reinterpret_cast<PVOID&>(Real_gethostbyname), Detoured_gethostbyname);
+    if (!ok || DetourTransactionCommit() != NO_ERROR) {
         DetourTransactionAbort();
+        return false;
     }
+    g_attached = true;
+    return true;
 }
 
 }  // namespace bazelsandbox

@@ -83,18 +83,30 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
         assert(!maybeStartsWithDrive || absolutePathLength >= 3);
 
         // We do not provide a special case for e.g. \\.\C:\foo (equivalent to the Win32 C:\foo) but we do want to allow access
-        // to non-drive DosDevices. For example, the Windows DNS API ends up(indirectly) calling CreateFile("\\\\.\\Nsi").
-        // Note that this also allows access to the named pipe filesystem under \\.\pipe.
+        // to genuine non-filesystem DosDevices (e.g. \\.\NUL, \\.\Nsi, \\.\pipe\...).
+        // Filesystem / volume namespace aliases (UNC\, Volume{GUID}\, GLOBALROOT\, Harddisk*, Device\, Mup\, LanmanRedirector\)
+        // are NEVER special-cased to AllowAll: if unnormalized they must still be subject to manifest root policy.
         bool startsWithDriveRoot = maybeStartsWithDrive && absolutePath[2] == L'\\';
         if (!startsWithDriveRoot) {
-            policy = FileAccessPolicy_AllowAll;
-            return true;
+            auto hasCiPrefix = [&](PCWSTR pfx) -> bool {
+                size_t n = wcslen(pfx);
+                return absolutePathLength >= n &&
+                       CompareStringOrdinal(absolutePath, (int)n, pfx, (int)n, TRUE) == CSTR_EQUAL;
+            };
+            const bool isFilesystemAlias =
+                hasCiPrefix(L"UNC\\") ||
+                hasCiPrefix(L"Volume{") ||
+                hasCiPrefix(L"GLOBALROOT") ||
+                hasCiPrefix(L"Harddisk") ||
+                hasCiPrefix(L"Device\\") ||
+                hasCiPrefix(L"\\Device\\") ||
+                hasCiPrefix(L"Mup\\") ||
+                hasCiPrefix(L"LanmanRedirector\\");
+            if (!isFilesystemAlias) {
+                policy = FileAccessPolicy_AllowAll;
+                return true;
+            }
         }
-    }
-
-    if (IsPathToNamedStream(absolutePath, absolutePathLength)) {
-        policy = FileAccessPolicy_AllowAll;
-        return true;
     }
 
     return false;

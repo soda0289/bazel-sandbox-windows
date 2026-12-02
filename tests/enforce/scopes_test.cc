@@ -160,5 +160,20 @@ TEST_F(EnforceTest, MultipleDisjointReadScopes) {
               RunProbe({L"-W", ws, L"-r", d1, L"-r", d2}, {L"read", Join(d3, L"f.txt")}));
 }
 
+// Regression (Item 4): -b on the EXACT same path as -r or -w must override the
+// grant regardless of CLI flag order.
+TEST_F(EnforceTest, BlockOverridesSamePathReadAndWriteGrants) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"a.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-r", secret, L"-b", secret}, {L"read", secret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", secret, L"-r", secret}, {L"read", secret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-w", secret, L"-b", secret}, {L"write", secret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", secret, L"-w", secret}, {L"write", secret}));
+}
+
 }  // namespace
 }  // namespace bsx

@@ -49,6 +49,39 @@ void PolicyResult::InitializeFromCursor(CanonicalizedPathType const& canonicaliz
     wchar_t const* translatedSearchSuffix = searchSuffix != nullptr ? searchSuffix : GetTranslatedPathWithoutTypePrefix();
     size_t searchSuffixLength = wcslen(translatedSearchSuffix);
 
+    // Strip any NTFS stream suffix (e.g. "::$DATA" or ":ads:$DATA") from the final
+    // path component so alternate/default stream opens inherit the base file's policy
+    // rather than missing exact -b/-r/-w leaf records.
+    std::wstring strippedSuffixStorage;
+    {
+        size_t lastSep = 0;
+        bool hasSep = false;
+        for (size_t i = 0; i < searchSuffixLength; ++i) {
+            if (IsDirectorySeparator(translatedSearchSuffix[i])) {
+                lastSep = i;
+                hasSep = true;
+            }
+        }
+        size_t compStart = hasSep ? (lastSep + 1) : 0;
+        // Skip drive-letter colon at index 1 when there was no directory separator.
+        size_t scanFrom = (!hasSep && searchSuffixLength >= 2 && translatedSearchSuffix[1] == L':') ? 2 : compStart;
+        for (size_t i = scanFrom; i < searchSuffixLength; ++i) {
+            if (translatedSearchSuffix[i] == L':') {
+                strippedSuffixStorage.assign(translatedSearchSuffix, i);
+                translatedSearchSuffix = strippedSuffixStorage.c_str();
+                searchSuffixLength = strippedSuffixStorage.size();
+                break;
+            }
+        }
+        // Normalize \\?\UNC\server\share\... (prefix-stripped to "UNC\server\share\...")
+        // so it traverses the same "server -> share -> ..." manifest nodes as \\server\share\...
+        if (searchSuffix == nullptr && searchSuffixLength >= 4 &&
+            CompareStringOrdinal(translatedSearchSuffix, 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL) {
+            translatedSearchSuffix += 4;
+            searchSuffixLength -= 4;
+        }
+    }
+
     PolicySearchCursor newCursor = FindFileAccessPolicyInTreeEx(policySearchCursor, translatedSearchSuffix, searchSuffixLength);
     Initialize(canonicalizedPath, newCursor);
 
@@ -135,6 +168,12 @@ bool PolicyResult::AllowWrite(bool basedOnlyOnPolicy) const {
         // GetTranslatedPathWithoutTypePrefix() normalizes \??\, \\?\ and plain C:\ to
         // the same key.
         const std::wstring path(GetTranslatedPathWithoutTypePrefix());
+
+        // Fail closed if the overlay is active for this cone but cannot map this path
+        // to a backing-store location (never fall through and mutate the real workspace).
+        if (ShouldWriteOverlay() && !OverlayCanMapPath(path)) {
+            return false;
+        }
 
         // Backing store is the source of truth (design doc §6.3): a shadow of the
         // path in this action's write-overlay backing store means the run already

@@ -826,5 +826,32 @@ TEST_F(EnforceTest, OverlaySynthWin32Find) {
                                {L"writeenumsynth", ws2, L"*.log", L"only.log"}));
 }
 
+// Regression (Item 1): Under --filter-inputs + --write-overlay, opening an
+// undeclared pre-existing file with OPEN_ALWAYS + GENERIC_READ|GENERIC_WRITE
+// must NOT copy up the hidden lower file's secret bytes into the overlay!
+TEST_F(EnforceTest, OverlayOpenAlwaysDoesNotCopyUpHiddenInput) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"secret.txt");
+    WriteText(secret, "TOP_SECRET_LOWER_PAYLOAD");
+
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--filter-inputs", L"--write-overlay"},
+                               {L"openalwaysreadempty", secret}));
+    // And the real lower file on disk must remain untouched.
+    EXPECT_EQ("TOP_SECRET_LOWER_PAYLOAD", ReadText(secret));
+}
+
+// Regression (Item 1): Under --filter-inputs + --write-overlay, OPEN_EXISTING +
+// GENERIC_READ|GENERIC_WRITE on a hidden file must fail with kNotFound rather
+// than copying up the hidden file into the overlay.
+TEST_F(EnforceTest, OverlayOpenExistingRwMasksHiddenInput) {
+    auto ws = NewWorkspace();
+    auto secret = Join(ws, L"secret.txt");
+    WriteText(secret, "TOP_SECRET_LOWER_PAYLOAD");
+
+    EXPECT_EQ(kNotFound, RunProbeRaw({L"-W", ws, L"--filter-inputs", L"--write-overlay"},
+                                     {L"openexistingrw", secret}));
+    EXPECT_EQ("TOP_SECRET_LOWER_PAYLOAD", ReadText(secret));
+}
+
 }  // namespace
 }  // namespace bsx

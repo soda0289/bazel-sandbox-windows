@@ -14,18 +14,14 @@
 namespace bazelsandbox {
 
 // Mirrors Bazel linux-sandbox network semantics.
+// Carried immutably in FileAccessManifestExtraFlag (ExtraFlag_NetworkLoopbackOnly /
+// ExtraFlag_NetworkBlockAll) so child processes cannot bypass restrictions by
+// mutating environment variables.
 enum class NetworkPolicy {
-    Allow = 0,         // no restriction (env var unset)
+    Allow = 0,         // no restriction
     LoopbackOnly = 1,  // -N: only 127.0.0.0/8 and ::1 are reachable
     BlockAll = 2,      // -n: no network at all, not even loopback
 };
-
-// Name of the environment variable the launcher uses to hand the policy to the
-// injected DLL. It is inherited by every child/grandchild automatically, so the
-// policy propagates through the whole process tree without touching the manifest
-// blob format. Values: "loopback" (-N), "block" (-n); unset/anything else = Allow.
-// CODESYNC: keep in sync with the launcher (src/main.cpp).
-constexpr const wchar_t* kNetworkEnvVar = L"BAZEL_SANDBOX_NETWORK";
 
 // Returns the policy in effect for this process (set during DLL attach).
 NetworkPolicy GetNetworkPolicy();
@@ -35,10 +31,10 @@ NetworkPolicy GetNetworkPolicy();
 // creation is only denied outright when ALL network is blocked.
 inline bool IsAllNetworkBlocked() { return GetNetworkPolicy() == NetworkPolicy::BlockAll; }
 
-// Reads kNetworkEnvVar, stores the policy, and (if restricted) attaches the
-// Winsock detours in their own Detour transaction. Safe to call once from
-// DllProcessAttach; a no-op (beyond reading the env var) when unrestricted.
-void InitializeAndAttachNetworkDetours();
+// Stores the manifest-supplied policy and (if restricted) attaches the Winsock
+// detours in their own Detour transaction. Returns false if attaching fails so
+// DllProcessAttach fails closed rather than running with partial hooks.
+bool InitializeAndAttachNetworkDetours(NetworkPolicy policy);
 
 // True if the given NT object path names the Ancillary Function Driver (AFD),
 // i.e. the kernel device Winsock opens to create a socket. Matches, case

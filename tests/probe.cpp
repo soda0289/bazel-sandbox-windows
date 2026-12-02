@@ -1847,10 +1847,410 @@ int DoNtWriteRead(const wchar_t* base) {
     return DoNtRead(path.c_str());
 }
 
+// Regression (Item 1): OPEN_ALWAYS + GENERIC_READ|GENERIC_WRITE on a path whose
+// lower file is hidden by --filter-inputs must NOT copy up the hidden file's
+// contents into the overlay scratch file. Returns kOk only if the opened scratch
+// file starts with 0 bytes (empty), then writes "ov" to it.
+int DoOpenAlwaysReadEmpty(const wchar_t* path) {
+    HANDLE h = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    char buf[16]{};
+    DWORD n = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &n, nullptr);
+    if (!ok || n != 0) {
+        CloseHandle(h);
+        return kOtherError; // Leaked hidden lower-file bytes!
+    }
+    DWORD written = 0;
+    WriteFile(h, "ov", 2, &written, nullptr);
+    CloseHandle(h);
+    return (written == 2) ? kOk : kOtherError;
+}
+
+// Regression (Item 1): OPEN_EXISTING + GENERIC_READ|GENERIC_WRITE on a hidden
+// undeclared file must fail with ERROR_FILE_NOT_FOUND (kNotFound) rather than
+// copying up the hidden file.
+int DoOpenExistingRw(const wchar_t* path) {
+    HANDLE h = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    CloseHandle(h);
+    return kOk;
+}
+
+// Regression (Item 2): Enumerate <dir> with ReturnSingleEntry = TRUE via
+// NtQueryDirectoryFile so EVERY file entry lands at offset 0 of its own
+// continuation call. Before offset-0 compaction and multi-batch trace filtering,
+// hidden entries at offset 0 leaked directly to callers.
+int DoEnumFindNtSingle(const wchar_t* dir, const wchar_t* name) {
+    HANDLE h = CreateFileW(
+        dir, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+
+    auto pNtQuery = reinterpret_cast<NtQueryDirectoryFile_fn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFile"));
+    if (pNtQuery == nullptr) { CloseHandle(h); return kOtherError; }
+
+    const ULONG FileBothDirectoryInformationClass = 3;
+    std::vector<char> buf(4096);
+    bool found = false;
+    BOOLEAN restart = TRUE;
+    for (;;) {
+        IO_STATUS_BLOCK iosb{};
+        NTSTATUS st = pNtQuery(
+            h, nullptr, nullptr, nullptr, &iosb,
+            buf.data(), static_cast<ULONG>(buf.size()),
+            static_cast<FILE_INFORMATION_CLASS>(FileBothDirectoryInformationClass),
+            TRUE /* ReturnSingleEntry */, nullptr, restart);
+        restart = FALSE;
+        if (st != 0) break;
+        ULONG nameLen = *reinterpret_cast<ULONG*>(buf.data() + 60);
+        const wchar_t* nm = reinterpret_cast<const wchar_t*>(buf.data() + 94);
+        std::wstring entry(nm, nameLen / sizeof(wchar_t));
+        if (_wcsicmp(entry.c_str(), name) == 0) {
+            found = true;
+            break;
+        }
+    }
+    CloseHandle(h);
+    return found ? kOk : kNotFound;
+}
+
+// Regression (Item 2): Duplicate a directory handle via DuplicateHandle, close
+// the original handle, and enumerate through the unregistered duplicate handle.
+int DoEnumFindNtDup(const wchar_t* dir, const wchar_t* name) {
+    HANDLE hOrig = CreateFileW(
+        dir, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hOrig == INVALID_HANDLE_VALUE) return MapLastError();
+
+    HANDLE hDup = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), hOrig, GetCurrentProcess(), &hDup,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(hOrig);
+        return kOtherError;
+    }
+    CloseHandle(hOrig);
+
+    auto pNtQuery = reinterpret_cast<NtQueryDirectoryFile_fn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFile"));
+    if (pNtQuery == nullptr) { CloseHandle(hDup); return kOtherError; }
+
+    const ULONG FileIdExtdDirectoryInformationClass = 60;
+    std::vector<char> buf(16 * 1024);
+    bool found = false;
+    BOOLEAN restart = TRUE;
+    for (;;) {
+        IO_STATUS_BLOCK iosb{};
+        NTSTATUS st = pNtQuery(
+            hDup, nullptr, nullptr, nullptr, &iosb,
+            buf.data(), static_cast<ULONG>(buf.size()),
+            static_cast<FILE_INFORMATION_CLASS>(FileIdExtdDirectoryInformationClass),
+            FALSE, nullptr, restart);
+        restart = FALSE;
+        if (st != 0) break;
+        char* p = buf.data();
+        for (;;) {
+            ULONG next = *reinterpret_cast<ULONG*>(p + 0);
+            ULONG nameLen = *reinterpret_cast<ULONG*>(p + 60);
+            const wchar_t* nm = reinterpret_cast<const wchar_t*>(p + 88);
+            std::wstring entry(nm, nameLen / sizeof(wchar_t));
+            if (_wcsicmp(entry.c_str(), name) == 0) { found = true; break; }
+            if (next == 0) break;
+            p += next;
+        }
+        if (found) break;
+    }
+    CloseHandle(hDup);
+    return found ? kOk : kNotFound;
+}
+
+// Regression (Item 3): Attempt to plant an NTFS mount-point junction on <dir>
+// pointing to <target> via DeviceIoControl(FSCTL_SET_REPARSE_POINT).
+#ifndef FSCTL_SET_REPARSE_POINT
+#define FSCTL_SET_REPARSE_POINT 0x000900A4
+#endif
+int DoSetJunction(const wchar_t* dir, const wchar_t* target) {
+    HANDLE h = CreateFileW(
+        dir, GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        // Also try opening with FILE_WRITE_ATTRIBUTES only (bypasses GENERIC_WRITE
+        // if CreateFileW only gated generic write, directly testing DeviceIoControl).
+        h = CreateFileW(
+            dir, FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    }
+
+    std::wstring subst = L"\\??\\";
+    subst += target;
+    const USHORT substBytes = static_cast<USHORT>(subst.size() * sizeof(wchar_t));
+    const USHORT printBytes = 0;
+    const DWORD totalSize = 8 + 8 + substBytes + sizeof(wchar_t) + printBytes + sizeof(wchar_t);
+    std::vector<uint8_t> rdb(totalSize, 0);
+    *reinterpret_cast<ULONG*>(rdb.data() + 0) = IO_REPARSE_TAG_MOUNT_POINT;
+    *reinterpret_cast<USHORT*>(rdb.data() + 4) = static_cast<USHORT>(totalSize - 8);
+    *reinterpret_cast<USHORT*>(rdb.data() + 8) = 0;
+    *reinterpret_cast<USHORT*>(rdb.data() + 10) = substBytes;
+    *reinterpret_cast<USHORT*>(rdb.data() + 12) = static_cast<USHORT>(substBytes + sizeof(wchar_t));
+    *reinterpret_cast<USHORT*>(rdb.data() + 14) = printBytes;
+    memcpy(rdb.data() + 16, subst.data(), substBytes);
+
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT,
+                              rdb.data(), totalSize, nullptr, 0, &ret, nullptr);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (ok) return kOk;
+    SetLastError(err);
+    return MapLastError();
+}
+
+// Regression (Item 6): Connect via WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
+// WSAID_CONNECTEX) to ensure extension function pointers cannot bypass -N / -n.
+int DoConnectEx(const wchar_t* host, const wchar_t* portStr) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return (WSAGetLastError() == WSAEACCES) ? kDenied : kOtherError;
+    }
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        int e = WSAGetLastError();
+        WSACleanup();
+        return (e == WSAEACCES) ? kDenied : kOtherError;
+    }
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    // Bind to loopback so Detoured_bind succeeds under -N (LoopbackOnly),
+    // ensuring pConnectEx itself is exercised for both loopback and external targets.
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = 0;
+    if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        int e = WSAGetLastError();
+        closesocket(s);
+        WSACleanup();
+        return (e == WSAEACCES) ? kDenied : kOtherError;
+    }
+
+    struct GuidPod {
+        uint32_t Data1;
+        uint16_t Data2;
+        uint16_t Data3;
+        uint8_t Data4[8];
+    };
+    static const GuidPod kConnectExGuid = {
+        0x25a207b9, 0xddf3, 0x4660, {0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e}};
+    using ConnectExFn = BOOL(PASCAL*)(SOCKET, const sockaddr*, int, PVOID, DWORD, LPDWORD, LPOVERLAPPED);
+    ConnectExFn pConnectEx = nullptr;
+    DWORD bytes = 0;
+    constexpr DWORD kSioGetExtFnPtr = 0xC8000006; // SIO_GET_EXTENSION_FUNCTION_POINTER
+    if (WSAIoctl(s, kSioGetExtFnPtr,
+                 const_cast<GuidPod*>(&kConnectExGuid), sizeof(kConnectExGuid),
+                 &pConnectEx, sizeof(pConnectEx), &bytes, nullptr, nullptr) != 0 ||
+        pConnectEx == nullptr) {
+        int e = WSAGetLastError();
+        closesocket(s);
+        WSACleanup();
+        return (e == WSAEACCES) ? kDenied : kOtherError;
+    }
+
+    char hostA[256]{};
+    WideCharToMultiByte(CP_ACP, 0, host, -1, hostA, sizeof(hostA), nullptr, nullptr);
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(static_cast<unsigned short>(_wtoi(portStr)));
+    if (InetPtonA(AF_INET, hostA, &remote.sin_addr) != 1) {
+        closesocket(s);
+        WSACleanup();
+        return kBadUsage;
+    }
+
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    BOOL ok = pConnectEx(s, reinterpret_cast<sockaddr*>(&remote), sizeof(remote),
+                         nullptr, 0, nullptr, &ov);
+    int e = ok ? 0 : WSAGetLastError();
+    if (!ok && e == ERROR_IO_PENDING) {
+        WaitForSingleObject(ov.hEvent, 200);
+        e = 0; // Reached network stack!
+    }
+    CloseHandle(ov.hEvent);
+    closesocket(s);
+    WSACleanup();
+    return (e == WSAEACCES || e == ERROR_ACCESS_DENIED) ? kDenied : kOk;
+}
+
+// Regression (Item 6): Clear BAZEL_SANDBOX_NETWORK in parent environment, then
+// spawn child probe to verify manifest-carried network policy still blocks!
+int DoClearEnvSpawnConnect(const wchar_t* childExe, const wchar_t* host, const wchar_t* portStr) {
+    SetEnvironmentVariableW(L"BAZEL_SANDBOX_NETWORK", nullptr);
+    SetEnvironmentVariableW(L"BAZEL_SANDBOX_NET", L"allow");
+    std::wstring cmd = L"\"";
+    cmd += childExe;
+    cmd += L"\" connect ";
+    cmd += host;
+    cmd += L" ";
+    cmd += portStr;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+    if (!CreateProcessW(childExe, mutableCmd.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi)) {
+        return MapLastError();
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = kOtherError;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+// Regression (Item 6): Open \Device\Afd\Endpoint directly via NtCreateFile.
+int DoOpenAfd() {
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (ntCreateFile == nullptr) return kOtherError;
+
+    const wchar_t* kAfd = L"\\Device\\Afd\\Endpoint";
+    UNICODE_STRING us;
+    us.Buffer = const_cast<wchar_t*>(kAfd);
+    us.Length = static_cast<USHORT>(wcslen(kAfd) * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>(us.Length + sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE h = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    NTSTATUS st = ntCreateFile(
+        &h, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, nullptr,
+        0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, nullptr, 0);
+    if (st == 0 && h != nullptr) CloseHandle(h);
+    if (st == static_cast<NTSTATUS>(0xC0000022L)) return kDenied;
+    return kOk; // Any other status (e.g. invalid EA) means hook allowed it through to AFD!
+}
+
+// Regression (Item 6): Convert a drive-letter Win32 path (X:\foo\bar) to its
+// native NT device path (\Device\HarddiskVolumeN\foo\bar) via QueryDosDeviceW
+// and open it via NtCreateFile.
+int DoNtDevRead(const wchar_t* win32Path) {
+    if (win32Path == nullptr || wcslen(win32Path) < 3 || win32Path[1] != L':') {
+        return kBadUsage;
+    }
+    wchar_t drive[3] = {win32Path[0], L':', L'\0'};
+    wchar_t devBuf[MAX_PATH * 2]{};
+    if (QueryDosDeviceW(drive, devBuf, _countof(devBuf)) == 0) {
+        return kOtherError;
+    }
+    std::wstring ntPath = devBuf;
+    ntPath += (win32Path + 2);
+
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (ntCreateFile == nullptr) return kOtherError;
+
+    UNICODE_STRING us;
+    us.Buffer = const_cast<wchar_t*>(ntPath.c_str());
+    us.Length = static_cast<USHORT>(ntPath.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((ntPath.size() + 1) * sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE h = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    NTSTATUS st = ntCreateFile(
+        &h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, nullptr,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, nullptr, 0);
+    if (st == 0) {
+        if (h) CloseHandle(h);
+        return kOk;
+    }
+    if (st == static_cast<NTSTATUS>(0xC0000022L)) return kDenied;
+    if (st == static_cast<NTSTATUS>(0xC0000034L) ||
+        st == static_cast<NTSTATUS>(0xC000003AL)) return kNotFound;
+    return kOtherError;
+}
+
+// Regression (Item 6): Open <dir>, DuplicateHandle to an unregistered handle,
+// close original, and call NtCreateFile with RootDirectory = hDup and relative
+// ObjectName = <relName>.
+int DoNtRootDupRead(const wchar_t* dir, const wchar_t* relName) {
+    HANDLE hOrig = CreateFileW(
+        dir, FILE_TRAVERSE | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hOrig == INVALID_HANDLE_VALUE) return MapLastError();
+
+    HANDLE hDup = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), hOrig, GetCurrentProcess(), &hDup,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(hOrig);
+        return kOtherError;
+    }
+    CloseHandle(hOrig);
+
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (ntCreateFile == nullptr) { CloseHandle(hDup); return kOtherError; }
+
+    UNICODE_STRING us;
+    us.Buffer = const_cast<wchar_t*>(relName);
+    us.Length = static_cast<USHORT>(wcslen(relName) * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>(us.Length + sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, hDup, nullptr);
+
+    HANDLE h = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    NTSTATUS st = ntCreateFile(
+        &h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, nullptr,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, nullptr, 0);
+    CloseHandle(hDup);
+    if (st == 0) {
+        if (h) CloseHandle(h);
+        return kOk;
+    }
+    if (st == static_cast<NTSTATUS>(0xC0000022L)) return kDenied;
+    if (st == static_cast<NTSTATUS>(0xC0000034L) ||
+        st == static_cast<NTSTATUS>(0xC000003AL)) return kNotFound;
+    return kOtherError;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"stdio") return DoStdio();
+    if (argc >= 2 && std::wstring(argv[1]) == L"openafd") return DoOpenAfd();
     if (argc < 3) {
         fwprintf(stderr, L"usage: probe <op> <arg> [args...]  (see header for the op list)\n");
         return kBadUsage;
@@ -2105,6 +2505,34 @@ int wmain(int argc, wchar_t** argv) {
     if (op == L"volumepath") return DoVolumePath(argv[2]);
     if (op == L"ntread") return DoNtRead(argv[2]);
     if (op == L"ntwriteread") return DoNtWriteRead(argv[2]);
+    if (op == L"openalwaysreadempty") return DoOpenAlwaysReadEmpty(argv[2]);
+    if (op == L"openexistingrw") return DoOpenExistingRw(argv[2]);
+    if (op == L"enumfindntsingle") {
+        if (argc < 4) return kBadUsage;
+        return DoEnumFindNtSingle(argv[2], argv[3]);
+    }
+    if (op == L"enumfindntdup") {
+        if (argc < 4) return kBadUsage;
+        return DoEnumFindNtDup(argv[2], argv[3]);
+    }
+    if (op == L"setjunction") {
+        if (argc < 4) return kBadUsage;
+        return DoSetJunction(argv[2], argv[3]);
+    }
+    if (op == L"connectex") {
+        if (argc < 4) return kBadUsage;
+        return DoConnectEx(argv[2], argv[3]);
+    }
+    if (op == L"clearenvconnect") {
+        if (argc < 5) return kBadUsage;
+        return DoClearEnvSpawnConnect(argv[2], argv[3], argv[4]);
+    }
+    if (op == L"openafd") return DoOpenAfd();
+    if (op == L"ntdevread") return DoNtDevRead(argv[2]);
+    if (op == L"ntrootdupread") {
+        if (argc < 4) return kBadUsage;
+        return DoNtRootDupRead(argv[2], argv[3]);
+    }
     fwprintf(stderr, L"probe: unknown op '%s'\n", argv[1]);
     return kBadUsage;
 }

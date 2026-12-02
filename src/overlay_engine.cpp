@@ -59,27 +59,40 @@ bool ShouldRedirectToOverlay(const PolicyResult& pr)
 // as defensive insurance. Returns "" if the input is not a drive-letter path.
 std::wstring OverlayBackingPath(const std::wstring& virtualPath)
 {
-    if (virtualPath.size() < 3 || virtualPath[1] != L':')
+    if (virtualPath.empty())
     {
         return std::wstring();
     }
 
-    // Preferred path: strip the overlay source root prefix (case-insensitive).
+    // Normalize "UNC\server\share\..." (from \\?\UNC\...) to "\\server\share\..." so
+    // it matches g_bazelOverlaySourceRoot regardless of Win32 vs Win32Nt UNC form.
+    std::wstring normVirtual;
+    const std::wstring* vp = &virtualPath;
+    if (virtualPath.size() >= 4 &&
+        CompareStringOrdinal(virtualPath.c_str(), 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL)
+    {
+        normVirtual = L"\\\\" + virtualPath.substr(4);
+        vp = &normVirtual;
+    }
+
+    // Preferred path: strip the overlay source root prefix (case-insensitive, supports
+    // both drive-letter and UNC working directories).
     if (g_bazelOverlaySourceRoot != nullptr && g_bazelOverlaySourceRoot[0] != L'\0')
     {
         std::wstring src(g_bazelOverlaySourceRoot);
         while (!src.empty() && src.back() == L'\\') src.pop_back();  // trim trailing sep
         const size_t n = src.size();
         const bool prefixMatch =
-            virtualPath.size() >= n &&
-            _wcsnicmp(virtualPath.c_str(), src.c_str(), n) == 0 &&
+            n > 0 &&
+            vp->size() >= n &&
+            CompareStringOrdinal(vp->c_str(), (int)n, src.c_str(), (int)n, TRUE) == CSTR_EQUAL &&
             // Ensure a full path-segment boundary: either an exact match or the
             // next char in the virtual path is a separator (avoids C:\ws matching
             // C:\wsX). At the exact-match boundary the remainder is empty.
-            (virtualPath.size() == n || virtualPath[n] == L'\\');
+            (vp->size() == n || (*vp)[n] == L'\\');
         if (prefixMatch)
         {
-            std::wstring rest = virtualPath.substr(n);  // "\a\b.txt" or ""
+            std::wstring rest = vp->substr(n);  // "\a\b.txt" or ""
             std::wstring backing = L"\\\\?\\";
             backing += g_bazelWriteOverlayRoot;
             if (!rest.empty() && rest.front() != L'\\') backing += L'\\';
@@ -88,13 +101,27 @@ std::wstring OverlayBackingPath(const std::wstring& virtualPath)
         }
     }
 
+    if (vp->size() < 3 || (*vp)[1] != L':' || (*vp)[2] != L'\\')
+    {
+        return std::wstring();
+    }
+
     // Defensive fallback: full drive-letter mirror (\\?\<root>\<drive>\<rest>).
     std::wstring backing = L"\\\\?\\";
     backing += g_bazelWriteOverlayRoot;
     backing += L'\\';
-    backing += virtualPath[0];          // drive letter (colon dropped)
-    backing += virtualPath.substr(2);   // "\ws\scratch.txt"
+    backing += (*vp)[0];          // drive letter (colon dropped)
+    backing += vp->substr(2);     // "\ws\scratch.txt"
     return backing;
+}
+
+bool OverlayCanMapPath(const std::wstring& virtualPathNoPrefix)
+{
+    if (!ShouldWriteOverlay() || g_bazelWriteOverlayRoot == nullptr || g_bazelWriteOverlayRoot[0] == L'\0')
+    {
+        return false;
+    }
+    return !OverlayBackingPath(virtualPathNoPrefix).empty();
 }
 
 // Create every ancestor directory of a backing FILE path (incremental prefixes).
@@ -130,7 +157,7 @@ bool ReverseOverlayFinalPath(const std::wstring& finalPath, std::wstring& out)
     const size_t n = root.size();
     // The final path must be the backing root itself or a descendant of it, at a
     // full path-segment boundary (so <root> does not match <root>Suffix).
-    if (body.size() < n || _wcsnicmp(body.c_str(), root.c_str(), n) != 0) return false;
+    if (body.size() < n || CompareStringOrdinal(body.c_str(), (int)n, root.c_str(), (int)n, TRUE) != CSTR_EQUAL) return false;
     if (body.size() != n && body[n] != L'\\') return false;
 
     std::wstring src(g_bazelOverlaySourceRoot);
@@ -464,19 +491,42 @@ std::wstring ResolveOverlayOpenPath(
 
         EnsureBackingParentDirs(backing);
 
-        // Copy-up: if we have not captured this path yet and the real file exists
-        // and the disposition keeps existing content, seed the backing copy so the
-        // tool observes the current bytes (open-to-modify). TRUNCATE/CREATE_ALWAYS
-        // discard content, and CREATE_NEW starts empty, so no copy is needed there.
+        // Copy-up: ONLY when the real lower file is actually visible to this action
+        // (!OverlayRealFileHiddenByFilter). Under --filter-inputs an undeclared file
+        // on the real execroot is logically non-existent; copying it up on OPEN_ALWAYS
+        // or OPEN_EXISTING + GENERIC_WRITE would leak its hidden bytes into the backing
+        // store! When hidden:
+        //   * OPEN_EXISTING / TRUNCATE_EXISTING redirects to the absent `backing` path
+        //     and naturally fails with FILE_NOT_FOUND, matching linux-sandbox;
+        //   * OPEN_ALWAYS / CREATE_ALWAYS / CREATE_NEW creates a fresh empty file in
+        //     `backing` without reading or touching the hidden real file.
+        // When the lower file IS visible (e.g. --permissive --write-overlay), stage
+        // into a unique sibling temp file and atomically rename into place so racing
+        // readers never observe a half-copied file.
         if (!backingExists &&
             dwCreationDisposition != CREATE_ALWAYS &&
             dwCreationDisposition != TRUNCATE_EXISTING &&
-            dwCreationDisposition != CREATE_NEW)
+            dwCreationDisposition != CREATE_NEW &&
+            !OverlayRealFileHiddenByFilter(policyResult))
         {
-            const std::wstring realWide = L"\\\\?\\" + virtualPath;
+            const std::wstring realWide = (virtualPath.compare(0, 2, L"\\\\") == 0)
+                ? (L"\\\\?\\UNC\\" + virtualPath.substr(2))
+                : (L"\\\\?\\" + virtualPath);
             if (OverlayPathExists(realWide.c_str()))
             {
-                CopyFileW(realWide.c_str(), backing.c_str(), TRUE /*failIfExists*/);
+                static volatile LONG s_copyUpSeq = 0;
+                LONG seq = InterlockedIncrement(&s_copyUpSeq);
+                wchar_t suffix[64];
+                swprintf_s(suffix, L".bzltmp.%lu.%lu.%ld",
+                           GetCurrentProcessId(), GetCurrentThreadId(), seq);
+                std::wstring tmpBacking = backing + suffix;
+                if (CopyFileW(realWide.c_str(), tmpBacking.c_str(), TRUE /*failIfExists*/))
+                {
+                    if (!MoveFileExW(tmpBacking.c_str(), backing.c_str(), 0))
+                    {
+                        DeleteFileW(tmpBacking.c_str());
+                    }
+                }
             }
         }
 
@@ -646,7 +696,7 @@ OverlayDeleteAction ResolveOverlayDelete(PolicyResult& policyResult, std::wstrin
     std::wstring backing = OverlayBackingPath(virtualPath);
     if (backing.empty())
     {
-        return OverlayDeleteAction::PassThrough;
+        return OverlayDeleteAction::DenyAccess;
     }
 
     const std::wstring realWide = L"\\\\?\\" + virtualPath;
@@ -798,6 +848,10 @@ bool IsEnumChildVisible(const PolicyResult& directoryPolicyResult, const wchar_t
 // documented structures.
 static bool TryGetDirInfoLayout(ULONG infoClass, ULONG& fileNameLengthOffset, ULONG& fileNameOffset)
 {
+    static_assert(offsetof(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60, "FILE_ID_BOTH_DIR_INFO layout");
+    static_assert(offsetof(FILE_ID_BOTH_DIR_INFO, FileName) == 104, "FILE_ID_BOTH_DIR_INFO layout");
+    static_assert(offsetof(FILE_ID_EXTD_DIR_INFO, FileNameLength) == 60, "FILE_ID_EXTD_DIR_INFO layout");
+    static_assert(offsetof(FILE_ID_EXTD_DIR_INFO, FileName) == 88, "FILE_ID_EXTD_DIR_INFO layout");
     switch (infoClass)
     {
     case 1:  fileNameLengthOffset = 60; fileNameOffset = 64;  return true; // FileDirectoryInformation
@@ -806,6 +860,8 @@ static bool TryGetDirInfoLayout(ULONG infoClass, ULONG& fileNameLengthOffset, UL
     case 12: fileNameLengthOffset = 8;  fileNameOffset = 12;  return true; // FileNamesInformation
     case 37: fileNameLengthOffset = 60; fileNameOffset = 104; return true; // FileIdBothDirectoryInformation
     case 38: fileNameLengthOffset = 60; fileNameOffset = 80;  return true; // FileIdFullDirectoryInformation
+    case 60: fileNameLengthOffset = 60; fileNameOffset = 88;  return true; // FileIdExtdDirectoryInformation
+    case 63: fileNameLengthOffset = 60; fileNameOffset = 114; return true; // FileIdExtdBothDirectoryInformation
     default: return false;
     }
 }
@@ -829,34 +885,43 @@ bool TryMapHandleDirInfoClass(
     case 14: // FileFullDirectoryInfo
     case 15: // FileFullDirectoryRestartInfo
         ntInfoClass = 2;  continueClass = (FILE_INFO_BY_HANDLE_CLASS)14; return true;
+    case 19: // FileIdExtdDirectoryInfo
+    case 20: // FileIdExtdDirectoryRestartInfo
+        ntInfoClass = 60; continueClass = (FILE_INFO_BY_HANDLE_CLASS)19; return true;
+    case 22: // FileIdExtdBothDirectoryInfo
+    case 23: // FileIdExtdBothDirectoryRestartInfo
+        ntInfoClass = 63; continueClass = (FILE_INFO_BY_HANDLE_CLASS)22; return true;
     default:
         return false;
     }
 }
 
 // Filters a packed chain of FILE_*_INFORMATION records in-place, dropping entries
-// whose names are not visible under directoryPolicyResult and re-linking the
-// surviving records via NextEntryOffset. Surviving records stay at their original
-// byte offsets; hidden records are simply left unreferenced. Returns the number of
-// visible records kept, or SIZE_MAX if the info class is not one we know how to
-// filter (in which case the buffer is left untouched).
-//
-// bufferLen is the number of valid bytes in `buffer` (the caller's buffer). The
-// walk is bounded against it: a record whose fixed header would extend past the
-// buffer stops the scan rather than over-reading, and a final record's name is
-// clamped to what actually fits. This guards the case where an upstream re-query
-// copies back only a truncated prefix of the OS-produced chain, leaving a record's
-// NextEntryOffset pointing past the caller's buffer.
-size_t FilterDirectoryInformation(
+// whose names are not visible under directoryPolicyResult, compacting surviving
+// records forward starting at byte offset 0 (8-byte aligned), and re-linking
+// NextEntryOffset. Compacting from offset 0 is essential when the first record(s)
+// in a batch are hidden (e.g. continuation calls where '.' and '..' are absent).
+static size_t FilterDirectoryInformationImpl(
     PVOID buffer,
     ULONG infoClass,
     ULONG bufferLen,
-    const PolicyResult& directoryPolicyResult)
+    const PolicyResult& directoryPolicyResult,
+    ULONG* compactedBytesOut)
 {
+    if (compactedBytesOut != nullptr)
+    {
+        *compactedBytesOut = 0;
+    }
+
     ULONG nameLenOff, nameOff;
     if (!TryGetDirInfoLayout(infoClass, nameLenOff, nameOff))
     {
         return SIZE_MAX;
+    }
+
+    if (buffer == nullptr || bufferLen == 0)
+    {
+        return 0;
     }
 
     // Minimum bytes we must be able to read at a record before touching its fixed
@@ -868,7 +933,9 @@ size_t FilterDirectoryInformation(
 
     BYTE* base = reinterpret_cast<BYTE*>(buffer);
     ULONG offset = 0;
+    ULONG writeOffset = 0;
     BYTE* lastKept = nullptr;
+    ULONG lastKeptOffset = 0;
     size_t kept = 0;
 
     for (;;)
@@ -894,17 +961,38 @@ size_t FilterDirectoryInformation(
         }
         size_t nameChars = nameLen / sizeof(wchar_t);
 
+        // Compute the raw byte span of this record before moving it.
+        ULONG rawRecBytes = nameOff + nameLen;
+        if (next != 0 && next <= bufferLen - offset && next > rawRecBytes)
+        {
+            rawRecBytes = next;
+        }
+
         if (IsEnumChildVisible(directoryPolicyResult, name, nameChars))
         {
+            ULONG alignedWrite = (writeOffset + 7u) & ~7u;
+            // OS records are 8-byte aligned, so alignedWrite <= offset always holds,
+            // guaranteeing memmove never clobbers unvisited records ahead of `offset`.
+            if (alignedWrite > offset)
+            {
+                alignedWrite = offset;
+            }
+            BYTE* dst = base + alignedWrite;
+            if (dst != rec)
+            {
+                memmove(dst, rec, rawRecBytes);
+            }
             if (lastKept != nullptr)
             {
-                *reinterpret_cast<ULONG*>(lastKept) = static_cast<ULONG>(rec - lastKept);
+                *reinterpret_cast<ULONG*>(lastKept) = alignedWrite - lastKeptOffset;
             }
-            lastKept = rec;
+            lastKept = dst;
+            lastKeptOffset = alignedWrite;
+            writeOffset = alignedWrite + (nameOff + nameLen);
             kept++;
         }
 
-        if (next == 0)
+        if (next == 0 || next < headerMin || next > bufferLen - offset)
         {
             break;
         }
@@ -914,9 +1002,27 @@ size_t FilterDirectoryInformation(
     if (lastKept != nullptr)
     {
         *reinterpret_cast<ULONG*>(lastKept) = 0; // terminate the surviving chain
+        if (compactedBytesOut != nullptr)
+        {
+            *compactedBytesOut = writeOffset;
+        }
+    }
+    else
+    {
+        // Zero any stale header at offset 0 when every record in the batch was hidden.
+        memset(base, 0, bufferLen < headerMin ? bufferLen : headerMin);
     }
 
     return kept;
+}
+
+size_t FilterDirectoryInformation(
+    PVOID buffer,
+    ULONG infoClass,
+    ULONG bufferLen,
+    const PolicyResult& directoryPolicyResult)
+{
+    return FilterDirectoryInformationImpl(buffer, infoClass, bufferLen, directoryPolicyResult, nullptr);
 }
 
 
@@ -943,11 +1049,23 @@ void ApplyEnumerationFilterNt(
             break;
         }
 
-        size_t kept = FilterDirectoryInformation(FileInformation, (ULONG)FileInformationClass, Length, directoryPolicyResult);
-        if (kept == SIZE_MAX || kept > 0)
+        ULONG validLen = Length;
+        if (IoStatusBlock != nullptr && IoStatusBlock->Information > 0 && IoStatusBlock->Information < Length)
         {
-            // Either an info class we don't filter (leave as-is), or we kept at
-            // least one visible entry.
+            validLen = static_cast<ULONG>(IoStatusBlock->Information);
+        }
+        ULONG compactedBytes = 0;
+        size_t kept = FilterDirectoryInformationImpl(FileInformation, (ULONG)FileInformationClass, validLen, directoryPolicyResult, &compactedBytes);
+        if (kept == SIZE_MAX)
+        {
+            break;
+        }
+        if (kept > 0)
+        {
+            if (IoStatusBlock != nullptr)
+            {
+                IoStatusBlock->Information = compactedBytes;
+            }
             break;
         }
 
@@ -996,9 +1114,23 @@ void ApplyEnumerationFilterNtEx(
             break;
         }
 
-        size_t kept = FilterDirectoryInformation(FileInformation, (ULONG)FileInformationClass, Length, directoryPolicyResult);
-        if (kept == SIZE_MAX || kept > 0)
+        ULONG validLen = Length;
+        if (IoStatusBlock != nullptr && IoStatusBlock->Information > 0 && IoStatusBlock->Information < Length)
         {
+            validLen = static_cast<ULONG>(IoStatusBlock->Information);
+        }
+        ULONG compactedBytes = 0;
+        size_t kept = FilterDirectoryInformationImpl(FileInformation, (ULONG)FileInformationClass, validLen, directoryPolicyResult, &compactedBytes);
+        if (kept == SIZE_MAX)
+        {
+            break;
+        }
+        if (kept > 0)
+        {
+            if (IoStatusBlock != nullptr)
+            {
+                IoStatusBlock->Information = compactedBytes;
+            }
             break;
         }
 
@@ -1270,7 +1402,8 @@ static void FillOverlayDirRecordMetadata(BYTE* rec, ULONG infoClass, const std::
     *reinterpret_cast<ULONG*>(rec + 56) = fad.dwFileAttributes;                // FileAttributes
     // FileId for the Id classes (offset differs by class; see TryGetDirInfoLayout).
     if (infoClass == 37)      *reinterpret_cast<LONGLONG*>(rec + 96) = SynthOverlayFileId(backingFullPath);
-    else if (infoClass == 38) *reinterpret_cast<LONGLONG*>(rec + 72) = SynthOverlayFileId(backingFullPath);
+    else if (infoClass == 38 || infoClass == 60 || infoClass == 63)
+        *reinterpret_cast<LONGLONG*>(rec + 72) = SynthOverlayFileId(backingFullPath);
 }
 
 // Win32 analogue of the NT record emit: fill `data` with the next un-emitted overlay

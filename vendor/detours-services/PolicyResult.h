@@ -182,3 +182,4 @@ private:
 // read/enumeration-visibility decisions are answered from the (cross-process)
 // backing store. Returns false when the overlay is inactive.
 bool OverlayBackingExists(const std::wstring& virtualPathNoPrefix);
+bool OverlayCanMapPath(const std::wstring& virtualPathNoPrefix);

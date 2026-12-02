@@ -128,7 +128,11 @@ inline bool CheckReportAnyAccess(FileAccessManifestFlag flags, bool accessDenied
     /* it created even though they were redirected off the real execroot. Off */ \
     /* by default: the shipped subtractive-filter path is byte-for-byte */ \
     /* unchanged. See docs/design/detours-write-overlay-vfs.md. */ \
-    m(WriteOverlay,                                0x1000)
+    m(WriteOverlay,                                0x1000) \
+    /* Network sandboxing policy carried immutably in the manifest payload. */ \
+    /* CODESYNC: src/manifest_builder.h ExtraFlag_Network*. */ \
+    m(NetworkLoopbackOnly,                         0x2000) \
+    m(NetworkBlockAll,                             0x4000)
 
 enum class FileAccessManifestExtraFlag {
     FOR_ALL_FAM_EXTRA_FLAGS(GEN_FAM_FLAG_ENUM_NAME_VALUE)

@@ -509,6 +509,12 @@ static bool TryGetFileNameFromFileInformation(
             return false;
         }
 
+        wstring virtualDirPath;
+        if (ReverseOverlayFinalPath(dirPath, virtualDirPath))
+        {
+            dirPath = std::move(virtualDirPath);
+        }
+
         CanonicalizedPath dirPathCan = CanonicalizedPath::Canonicalize(dirPath.c_str());
         CanonicalizedPath dirPathExtended = dirPathCan.Extend(result.c_str());
 
@@ -678,7 +684,7 @@ NTSTATUS HandleFileRenameInformation(
             targetPath.c_str(),
             filesAndDirectoriesToReport))
         {
-            return FALSE;
+            return DETOURS_STATUS_ACCESS_DENIED;
         }
     }
 
@@ -707,7 +713,7 @@ NTSTATUS HandleFileRenameInformation(
                 : backing;
             const ULONG nameBytes = (ULONG)(nt.size() * sizeof(wchar_t));
             const size_t hdr = FIELD_OFFSET(FILE_RENAME_INFO, FileName);
-            redirectedRenameBuf.resize(hdr + nameBytes);
+            redirectedRenameBuf.assign(hdr + nameBytes + sizeof(wchar_t), 0);
             memcpy(redirectedRenameBuf.data(), FileInformation, hdr);
             auto* ni = (PFILE_RENAME_INFO)redirectedRenameBuf.data();
             ni->RootDirectory = NULL;
@@ -817,7 +823,36 @@ NTSTATUS HandleFileLinkInformation(
     if (!targetPolicyResult.Initialize(targetPath.c_str()))
     {
         targetPolicyResult.ReportIndeterminatePolicyAndSetLastError(targetOpContext);
-        return FALSE;
+        return DETOURS_STATUS_ACCESS_DENIED;
+    }
+
+    // Verify read permission on the link source handle as well before creating any hardlink.
+    wstring linkSourcePath;
+    if (DetourGetFinalPathByHandle(FileHandle, linkSourcePath) == ERROR_SUCCESS &&
+        !IsNullOrEmptyW(linkSourcePath.c_str()) &&
+        !IsSpecialDeviceName(linkSourcePath.c_str()))
+    {
+        wstring virtualSrc;
+        if (ReverseOverlayFinalPath(linkSourcePath, virtualSrc))
+        {
+            linkSourcePath = std::move(virtualSrc);
+        }
+        PolicyResult linkSourcePolicy;
+        if (linkSourcePolicy.Initialize(linkSourcePath.c_str()))
+        {
+            FileReadContext linkSrcCtx;
+            linkSrcCtx.OpenedDirectory = false;
+            linkSrcCtx.Existence = FileExistence::Existent;
+            AccessCheckResult srcCheck = linkSourcePolicy.CheckReadAccess(RequestedReadAccess::Read, linkSrcCtx);
+            if (srcCheck.ShouldDenyAccess())
+            {
+                FileOperationContext srcOpCtx = FileOperationContext::CreateForRead(L"ZwSetLinkInformationFile_Source", linkSourcePath.c_str());
+                DWORD denyErr = srcCheck.DenialError(ShouldDeniedReadsAsNotFound());
+                ReportIfNeeded(srcCheck, srcOpCtx, linkSourcePolicy, denyErr);
+                SetLastError(denyErr);
+                return srcCheck.DenialNtStatus(ShouldDeniedReadsAsNotFound());
+            }
+        }
     }
 
     AccessCheckResult targetAccessCheck = targetPolicyResult.CheckWriteAccess();
@@ -853,7 +888,7 @@ NTSTATUS HandleFileLinkInformation(
                 : backing;
             const ULONG nameBytes = (ULONG)(nt.size() * sizeof(wchar_t));
             const size_t hdr = FIELD_OFFSET(FILE_LINK_INFORMATION, FileName);
-            redirectedLinkBuf.resize(hdr + nameBytes);
+            redirectedLinkBuf.assign(hdr + nameBytes + sizeof(wchar_t), 0);
             memcpy(redirectedLinkBuf.data(), FileInformation, hdr);
             auto* ni = (PFILE_LINK_INFORMATION)redirectedLinkBuf.data();
             ni->RootDirectory = NULL;
@@ -1869,7 +1904,18 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     if (accessCheck.ShouldDenyAccess())
     {
-        error = accessCheck.DenialError(ShouldDeniedReadsAsNotFound());
+        // When write access was allowed and redirected to an absent overlay backing
+        // path (e.g. OPEN_EXISTING + GENERIC_READ|GENERIC_WRITE on a hidden or
+        // non-existent file under --filter-inputs --write-overlay), Real_CreateFileW
+        // already failed authentically with FILE_NOT_FOUND / PATH_NOT_FOUND. Preserve
+        // that authentic not-found error (matching Detoured_ZwCreateFile) instead of
+        // letting the combined write+read Access bitmask turn it into ACCESS_DENIED.
+        if (!(!overlayOpenPath.empty() &&
+              handle == INVALID_HANDLE_VALUE &&
+              (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)))
+        {
+            error = accessCheck.DenialError(ShouldDeniedReadsAsNotFound());
+        }
         reportedError = error;
 
         if (handle != INVALID_HANDLE_VALUE)
@@ -2344,6 +2390,58 @@ BOOL WINAPI Detoured_CopyFileA(
         bFailIfExists);
 }
 
+// Evaluates pre-operation read access on a compound Win32 operation's source path
+// (CopyFileExW, CopyFile2, CreateHardLinkW, ReplaceFileW) BEFORE mutating or creating
+// any destination path, preserving CreateFileW's DeclaredInput reparse-target fallback.
+static AccessCheckResult CheckCompoundSourceReadPreOp(
+    LPCWSTR effectiveSourcePath,
+    const PolicyResult& sourcePolicyResult,
+    bool followReparse,
+    FileReadContext& outReadContext)
+{
+    DWORD lastErrSaved = GetLastError();
+    DWORD attrs = Real_GetFileAttributesW(effectiveSourcePath);
+    DWORD attrErr = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
+    SetLastError(lastErrSaved);
+
+    outReadContext.OpenedDirectory =
+        (attrs != INVALID_FILE_ATTRIBUTES) && IsDirectoryFromAttributes(attrs, !followReparse);
+    outReadContext.InferExistenceFromError(attrErr);
+
+    AccessCheckResult check = sourcePolicyResult.CheckReadAccess(RequestedReadAccess::Read, outReadContext);
+    if (check.ShouldDenyAccess() && attrs != INVALID_FILE_ATTRIBUTES && followReparse)
+    {
+        HANDLE hProbe = Real_CreateFileW(
+            effectiveSourcePath,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE)
+        {
+            wstring resolvedPath;
+            if (DetourGetFinalPathByHandle(hProbe, resolvedPath) == ERROR_SUCCESS && !resolvedPath.empty())
+            {
+                PolicyResult resolvedPolicy;
+                if (resolvedPolicy.Initialize(resolvedPath.c_str()))
+                {
+                    AccessCheckResult resolvedCheck =
+                        resolvedPolicy.CheckReadAccess(RequestedReadAccess::Read, outReadContext);
+                    if (!resolvedCheck.ShouldDenyAccess() && resolvedPolicy.IsDeclaredInput())
+                    {
+                        check = resolvedCheck;
+                    }
+                }
+            }
+            CloseHandle(hProbe);
+        }
+        SetLastError(lastErrSaved);
+    }
+    return check;
+}
+
 static BOOL WINAPI DetoursCopyFileEx(
     _In_     bool               transacted,
     _In_     LPCWSTR            lpExistingFileName,
@@ -2462,6 +2560,25 @@ static BOOL WINAPI DetoursCopyFileEx(
         {
             effExistingFileName = overlayCopySource.c_str();
         }
+    }
+
+    // Enforce source read policy PRE-OPERATION so a denied source never truncates or
+    // writes bytes to the destination (or creates overlay backing directories).
+    FileReadContext preSourceReadContext;
+    AccessCheckResult preSourceCheck = CheckCompoundSourceReadPreOp(
+        effExistingFileName, sourcePolicyResult, !copySymlink, preSourceReadContext);
+    if (preSourceCheck.ShouldDenyAccess())
+    {
+        sourceOpContext.OpenedFileOrDirectoryAttributes =
+            GetAttributesForFileOrDirectory(preSourceReadContext.OpenedDirectory);
+        DWORD denyError = preSourceCheck.DenialError(ShouldDeniedReadsAsNotFound());
+        ReportIfNeeded(preSourceCheck, sourceOpContext, sourcePolicyResult, denyError, denyError);
+        SetLastError(denyError);
+        return FALSE;
+    }
+
+    if (ShouldWriteOverlay())
+    {
         overlayCopyDest = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayCopyDest.empty())
         {
@@ -2647,6 +2764,10 @@ HRESULT WINAPI Detoured_CopyFile2(
         return Real_CopyFile2(pwszExistingFileName, pwszNewFileName, pExtendedParameters);
     }
 
+    std::wstring revCopy2Src, revCopy2Dst;
+    if (ReverseMapWin32Path(pwszExistingFileName, revCopy2Src)) pwszExistingFileName = revCopy2Src.c_str();
+    if (ReverseMapWin32Path(pwszNewFileName, revCopy2Dst)) pwszNewFileName = revCopy2Dst.c_str();
+
     FileOperationContext sourceOpContext = FileOperationContext::CreateForRead(L"CopyFile2_Source", pwszExistingFileName);
     PolicyResult sourcePolicyResult;
     if (!sourcePolicyResult.Initialize(pwszExistingFileName))
@@ -2692,6 +2813,25 @@ HRESULT WINAPI Detoured_CopyFile2(
         {
             effExistingFileName = overlayCopySource.c_str();
         }
+    }
+
+    const bool copy2Symlink = pExtendedParameters != nullptr &&
+                              (pExtendedParameters->dwCopyFlags & COPY_FILE_COPY_SYMLINK) != 0;
+    FileReadContext preCopy2ReadCtx;
+    AccessCheckResult preCopy2Check = CheckCompoundSourceReadPreOp(
+        effExistingFileName, sourcePolicyResult, !copy2Symlink, preCopy2ReadCtx);
+    if (preCopy2Check.ShouldDenyAccess())
+    {
+        sourceOpContext.OpenedFileOrDirectoryAttributes =
+            GetAttributesForFileOrDirectory(preCopy2ReadCtx.OpenedDirectory);
+        DWORD denied = preCopy2Check.DenialError(ShouldDeniedReadsAsNotFound());
+        ReportIfNeeded(preCopy2Check, sourceOpContext, sourcePolicyResult, denied, denied);
+        SetLastError(denied);
+        return HRESULT_FROM_WIN32(denied);
+    }
+
+    if (ShouldWriteOverlay())
+    {
         overlayCopyDest = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayCopyDest.empty())
         {
@@ -3153,22 +3293,29 @@ BOOL WINAPI Detoured_ReplaceFileW(
     __reserved LPVOID  lpExclude,
     __reserved LPVOID  lpReserved)
 {
+    DetouredScope scope;
+    if (scope.Detoured_IsDisabled()
+        || IsNullOrEmptyW(lpReplacedFileName)
+        || IsNullOrEmptyW(lpReplacementFileName)
+        || IsSpecialDeviceName(lpReplacedFileName)
+        || IsSpecialDeviceName(lpReplacementFileName)
+        || (!IsNullOrEmptyW(lpBackupFileName) && IsSpecialDeviceName(lpBackupFileName)))
     {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled()
-            || IsNullOrEmptyW(lpReplacedFileName)
-            || IsNullOrEmptyW(lpReplacementFileName)
-            || IsSpecialDeviceName(lpReplacedFileName)
-            || IsSpecialDeviceName(lpReplacementFileName))
-        {
-            return Real_ReplaceFileW(
-                lpReplacedFileName,
-                lpReplacementFileName,
-                lpBackupFileName,
-                dwReplaceFlags,
-                lpExclude,
-                lpReserved);
-        }
+        return Real_ReplaceFileW(
+            lpReplacedFileName,
+            lpReplacementFileName,
+            lpBackupFileName,
+            dwReplaceFlags,
+            lpExclude,
+            lpReserved);
+    }
+
+    std::wstring revReplaced, revReplacement, revBackup;
+    if (ReverseMapWin32Path(lpReplacedFileName, revReplaced)) lpReplacedFileName = revReplaced.c_str();
+    if (ReverseMapWin32Path(lpReplacementFileName, revReplacement)) lpReplacementFileName = revReplacement.c_str();
+    if (!IsNullOrEmptyW(lpBackupFileName) && ReverseMapWin32Path(lpBackupFileName, revBackup))
+    {
+        lpBackupFileName = revBackup.c_str();
     }
 
     // ReplaceFile atomically overwrites lpReplacedFileName with the contents of
@@ -3189,7 +3336,13 @@ BOOL WINAPI Detoured_ReplaceFileW(
         return FALSE;
     }
 
-    FileOperationContext replacementOpContext = FileOperationContext::CreateForRead(L"ReplaceFile_Replacement", lpReplacementFileName);
+    FileOperationContext replacementOpContext = FileOperationContext(
+        L"ReplaceFile_Replacement",
+        GENERIC_READ | DELETE,
+        0,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        lpReplacementFileName);
     PolicyResult replacementPolicy;
     if (!replacementPolicy.Initialize(lpReplacementFileName))
     {
@@ -3198,15 +3351,22 @@ BOOL WINAPI Detoured_ReplaceFileW(
     }
 
     const bool hasBackup = !IsNullOrEmptyW(lpBackupFileName);
+    FileOperationContext backupOpContext = FileOperationContext(
+        L"ReplaceFile_Backup",
+        GENERIC_WRITE,
+        0,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        hasBackup ? lpBackupFileName : L"");
     PolicyResult backupPolicy;
     if (hasBackup && !backupPolicy.Initialize(lpBackupFileName))
     {
-        backupPolicy.ReportIndeterminatePolicyAndSetLastError(replacedOpContext);
+        backupPolicy.ReportIndeterminatePolicyAndSetLastError(backupOpContext);
         return FALSE;
     }
 
-
-    // The replaced target is the destructive write - ensure it is allowed before acting.
+    // Check write permission on replaced target, replacement source (consumed/renamed by
+    // ReplaceFileW), and optional backup destination BEFORE touching disk.
     AccessCheckResult replacedAccess = replacedPolicy.CheckWriteAccess();
     if (replacedAccess.ShouldDenyAccess())
     {
@@ -3216,14 +3376,38 @@ BOOL WINAPI Detoured_ReplaceFileW(
         return FALSE;
     }
 
-    // Model W (write-overlay): ReplaceFile is a self-contained kernel op (opens its
-    // own handles), so the per-open overlay redirect never fires. Left alone it would
-    // mutate/leak the real execroot. Redirect every path into the backing store:
-    //   replacement (source, consumed) -> backing copy when one exists;
-    //   replaced (dest)                -> backing store; since ReplaceFile requires the
-    //                                     target to already exist, copy-up the real
-    //                                     original when we have no backing copy yet;
-    //   backup (dest)                  -> backing store.
+    AccessCheckResult replacementWriteAccess = replacementPolicy.CheckWriteAccess();
+    if (replacementWriteAccess.ShouldDenyAccess())
+    {
+        DWORD denyError = replacementWriteAccess.DenialError();
+        ReportIfNeeded(replacementWriteAccess, replacementOpContext, replacementPolicy, denyError);
+        replacementWriteAccess.SetLastErrorToDenialError();
+        return FALSE;
+    }
+
+    if (ShouldWriteOverlay())
+    {
+        std::wstring replDelBacking;
+        if (ResolveOverlayDelete(replacementPolicy, replDelBacking) == OverlayDeleteAction::DenyAccess)
+        {
+            ReportIfNeeded(replacementWriteAccess, replacementOpContext, replacementPolicy, ERROR_ACCESS_DENIED);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+
+    if (hasBackup)
+    {
+        AccessCheckResult backupAccess = backupPolicy.CheckWriteAccess();
+        if (backupAccess.ShouldDenyAccess())
+        {
+            DWORD denyError = backupAccess.DenialError();
+            ReportIfNeeded(backupAccess, backupOpContext, backupPolicy, denyError);
+            backupAccess.SetLastErrorToDenialError();
+            return FALSE;
+        }
+    }
+
     LPCWSTR effReplaced = lpReplacedFileName;
     LPCWSTR effReplacement = lpReplacementFileName;
     LPCWSTR effBackup = lpBackupFileName;
@@ -3235,18 +3419,36 @@ BOOL WINAPI Detoured_ReplaceFileW(
         {
             effReplacement = ovReplacement.c_str();
         }
+    }
 
+    FileReadContext replacementReadCtx;
+    AccessCheckResult replacementReadAccess = CheckCompoundSourceReadPreOp(
+        effReplacement, replacementPolicy, true, replacementReadCtx);
+    if (replacementReadAccess.ShouldDenyAccess())
+    {
+        DWORD denyError = replacementReadAccess.DenialError(ShouldDeniedReadsAsNotFound());
+        ReportIfNeeded(replacementReadAccess, replacementOpContext, replacementPolicy, denyError, denyError);
+        SetLastError(denyError);
+        return FALSE;
+    }
+
+    if (ShouldWriteOverlay())
+    {
         if (ShouldRedirectToOverlay(replacedPolicy))
         {
             ovReplaced = ResolveOverlayRenameDest(replacedPolicy);
             if (!ovReplaced.empty())
             {
-                if (!OverlayPathExists(ovReplaced.c_str()))
+                if (!OverlayPathExists(ovReplaced.c_str()) &&
+                    !OverlayRealFileHiddenByFilter(replacedPolicy))
                 {
-                    const std::wstring realWide = L"\\\\?\\" + std::wstring(replacedPolicy.GetTranslatedPathWithoutTypePrefix());
+                    const std::wstring vpath(replacedPolicy.GetTranslatedPathWithoutTypePrefix());
+                    const std::wstring realWide = (vpath.compare(0, 2, L"\\\\") == 0)
+                        ? (L"\\\\?\\UNC\\" + vpath.substr(2))
+                        : (L"\\\\?\\" + vpath);
                     if (OverlayPathExists(realWide.c_str()))
                     {
-                        Real_CopyFileW(realWide.c_str(), ovReplaced.c_str(), FALSE);
+                        Real_CopyFileW(realWide.c_str(), ovReplaced.c_str(), TRUE);
                     }
                 }
                 effReplaced = ovReplaced.c_str();
@@ -3509,6 +3711,10 @@ BOOL WINAPI Detoured_CreateHardLinkW(
             lpSecurityAttributes);
     }
 
+    std::wstring revHlDest, revHlSrc;
+    if (ReverseMapWin32Path(lpFileName, revHlDest)) lpFileName = revHlDest.c_str();
+    if (ReverseMapWin32Path(lpExistingFileName, revHlSrc)) lpExistingFileName = revHlSrc.c_str();
+
     FileOperationContext sourceOpContext = FileOperationContext::CreateForRead(L"CreateHardLink_Source", lpExistingFileName);
     PolicyResult sourcePolicyResult;
     if (!sourcePolicyResult.Initialize(lpExistingFileName))
@@ -3567,6 +3773,23 @@ BOOL WINAPI Detoured_CreateHardLinkW(
         {
             effExistingFileName = overlayLinkSource.c_str();
         }
+    }
+
+    // Enforce source read policy PRE-OPERATION so a denied source never creates a hardlink
+    // on disk (previously Real_CreateHardLinkW executed first and left a live link behind!).
+    FileReadContext preHlReadContext;
+    AccessCheckResult preHlSourceCheck = CheckCompoundSourceReadPreOp(
+        effExistingFileName, sourcePolicyResult, true, preHlReadContext);
+    if (preHlSourceCheck.ShouldDenyAccess())
+    {
+        DWORD denyError = preHlSourceCheck.DenialError(ShouldDeniedReadsAsNotFound());
+        ReportIfNeeded(preHlSourceCheck, sourceOpContext, sourcePolicyResult, denyError, denyError);
+        SetLastError(denyError);
+        return FALSE;
+    }
+
+    if (ShouldWriteOverlay())
+    {
         overlayLinkDest = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayLinkDest.empty())
         {
@@ -3650,26 +3873,49 @@ BOOLEAN WINAPI Detoured_CreateSymbolicLinkW(
             dwFlags);
     }
 
-    // Reparse-point policy is disabled (our default in-place config), so the full
-    // policy path is skipped. Model W must STILL keep an in-cone symlink off the real
-    // execroot: redirect the link LOCATION into the backing store. The link TARGET
-    // string is stored verbatim in the reparse point (never opened here), so it is left
-    // unchanged. Note: a symlink whose target is itself an overlay-only path cannot be
-    // transparently read back - the kernel resolves the reparse target internally,
-    // bypassing the detours - but the essential guarantee (no real-execroot leak) holds.
+    std::wstring revSymDest;
+    if (ReverseMapWin32Path(lpSymlinkFileName, revSymDest))
+    {
+        lpSymlinkFileName = revSymDest.c_str();
+    }
+
+    FileOperationContext symOpContext(
+        L"CreateSymbolicLinkW",
+        GENERIC_WRITE,
+        0,
+        CREATE_NEW,
+        (dwFlags & SYMBOLIC_LINK_FLAG_DIRECTORY) != 0 ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL,
+        lpSymlinkFileName);
+
+    PolicyResult pr;
+    if (!pr.Initialize(lpSymlinkFileName))
+    {
+        pr.ReportIndeterminatePolicyAndSetLastError(symOpContext);
+        return FALSE;
+    }
+
+    AccessCheckResult writeCheck = pr.CheckWriteAccess();
+    if (writeCheck.ShouldDenyAccess())
+    {
+        DWORD denyError = writeCheck.DenialError();
+        ReportIfNeeded(writeCheck, symOpContext, pr, denyError);
+        writeCheck.SetLastErrorToDenialError();
+        return FALSE;
+    }
+
     std::wstring ovDest;
     if (ShouldWriteOverlay())
     {
-        PolicyResult pr;
-        if (pr.Initialize(lpSymlinkFileName))
-        {
-            ovDest = ResolveOverlayRenameDest(pr);
-        }
+        ovDest = ResolveOverlayRenameDest(pr);
     }
-    return Real_CreateSymbolicLinkW(
+    BOOLEAN created = Real_CreateSymbolicLinkW(
         ovDest.empty() ? lpSymlinkFileName : ovDest.c_str(),
         lpTargetFileName,
         dwFlags);
+    DWORD err = GetLastError();
+    ReportIfNeeded(writeCheck, symOpContext, pr, GetReportedError(created != 0, err), err);
+    SetLastError(err);
+    return created;
 }
 
 IMPLEMENTED(Detoured_CreateSymbolicLinkA)
@@ -4222,6 +4468,59 @@ BOOL WINAPI Detoured_FindNextFileA(
     return result;
 }
 
+// Resolves or lazily registers a directory HandleOverlay for `hFile` so directory
+// handles created via DuplicateHandle (or inherited from a parent) still undergo
+// Bazel enumeration filtering and write-overlay entry splicing.
+static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
+{
+    HandleOverlayRef overlay = TryLookupHandleOverlay(hFile);
+    if (overlay != nullptr)
+    {
+        return overlay;
+    }
+    if ((!ShouldFilterDirectoryEnumeration() && !ShouldWriteOverlay()) || IsNullOrInvalidHandle(hFile))
+    {
+        return nullptr;
+    }
+
+    DWORD savedErr = GetLastError();
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!Real_GetFileInformationByHandle(hFile, &bhfi) ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    {
+        SetLastError(savedErr);
+        return nullptr;
+    }
+
+    wstring dirPath;
+    if (DetourGetFinalPathByHandle(hFile, dirPath) != ERROR_SUCCESS ||
+        IsNullOrEmptyW(dirPath.c_str()) ||
+        IsSpecialDeviceName(dirPath.c_str()))
+    {
+        SetLastError(savedErr);
+        return nullptr;
+    }
+
+    wstring virtualDirPath;
+    if (ReverseOverlayFinalPath(dirPath, virtualDirPath))
+    {
+        dirPath = std::move(virtualDirPath);
+    }
+
+    PolicyResult dirPolicy;
+    if (!dirPolicy.Initialize(dirPath.c_str()))
+    {
+        SetLastError(savedErr);
+        return nullptr;
+    }
+
+    AccessCheckResult allowCheck(RequestedAccess::Enumerate, ResultAction::Allow, ReportLevel::Ignore);
+    RegisterHandleOverlay(hFile, allowCheck, dirPolicy, HandleType::Directory);
+    overlay = TryLookupHandleOverlay(hFile);
+    SetLastError(savedErr);
+    return overlay;
+}
+
 IMPLEMENTED(Detoured_GetFileInformationByHandleEx)
 BOOL WINAPI Detoured_GetFileInformationByHandleEx(
     _In_  HANDLE                    hFile,
@@ -4259,7 +4558,7 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
         if ((doFilter || doOverlay) &&
             TryMapHandleDirInfoClass(fileInformationClass, ntInfoClass, continueClass))
         {
-            HandleOverlayRef dirOverlay = TryLookupHandleOverlay(hFile);
+            HandleOverlayRef dirOverlay = TryResolveOrRegisterDirectoryOverlay(hFile);
             if (dirOverlay != nullptr && dirOverlay->Type == HandleType::Directory)
             {
                 PolicyResult directoryPolicyResult = dirOverlay->Policy;
@@ -4301,7 +4600,10 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
                         : (error == ERROR_NO_MORE_FILES ? kNoMoreFiles
                                                         : (NTSTATUS)0xC0000001 /* generic */);
                     const bool restart =
-                        (int)fileInformationClass == 11 || (int)fileInformationClass == 15;
+                        (int)fileInformationClass == 11 ||
+                        (int)fileInformationClass == 15 ||
+                        (int)fileInformationClass == 20 ||
+                        (int)fileInformationClass == 23;
                     IO_STATUS_BLOCK iosb; iosb.Status = st; iosb.Information = 0;
                     InsertOverlayEntries(
                         lpFileInformation, dwBufferSize, &iosb, ntInfoClass,
@@ -4573,7 +4875,7 @@ static BOOL RenameUsingSetFileInformationByHandle(
         {
             const ULONG nameBytes = (ULONG)(backing.size() * sizeof(wchar_t));
             const size_t hdr = FIELD_OFFSET(FILE_RENAME_INFO, FileName);
-            redirectedRenameBuf.resize(hdr + nameBytes);
+            redirectedRenameBuf.assign(hdr + nameBytes + sizeof(wchar_t), 0);
             memcpy(redirectedRenameBuf.data(), lpFileInformation, hdr);
             auto* ni = (PFILE_RENAME_INFO)redirectedRenameBuf.data();
             ni->RootDirectory = NULL;
@@ -5405,10 +5707,16 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
             isEnumeration = PathContainsWildcard(filter.c_str());
         }
 
-        // See if the handle is known
-        overlay = TryLookupHandleOverlay(FileHandle);
+        // See if the handle is known (or lazily resolve duplicated directory handles).
+        overlay = TryResolveOrRegisterDirectoryOverlay(FileHandle);
 
-        if (overlay == nullptr || overlay->EnumerationHasBeenReported)
+        if (overlay == nullptr)
+        {
+            noDetour = true;
+        }
+        else if (overlay->EnumerationHasBeenReported &&
+                 !ShouldFilterDirectoryEnumeration() &&
+                 !ShouldWriteOverlay())
         {
             noDetour = true;
         }
@@ -5520,11 +5828,14 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
             directoryAccessCheck.Level = ReportLevel::Report;
         }
 
-        // Remember that we already enumerated this directory if successful
-        overlay->EnumerationHasBeenReported = NT_SUCCESS(result) && directoryAccessCheck.ShouldReport();
+        if (!overlay->EnumerationHasBeenReported)
+        {
+            // Remember that we already enumerated this directory if successful
+            overlay->EnumerationHasBeenReported = NT_SUCCESS(result) && directoryAccessCheck.ShouldReport();
 
-        // We can report the status for directory now.
-        ReportIfNeeded(directoryAccessCheck, fileOperationContext, directoryPolicyResult, reportedError, lastError, filter.c_str());
+            // We can report the status for directory now.
+            ReportIfNeeded(directoryAccessCheck, fileOperationContext, directoryPolicyResult, reportedError, lastError, filter.c_str());
+        }
     }
 
     return result;
@@ -5603,9 +5914,15 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
             isEnumeration = PathContainsWildcard(filter.c_str());
         }
 
-        overlay = TryLookupHandleOverlay(FileHandle);
+        overlay = TryResolveOrRegisterDirectoryOverlay(FileHandle);
 
-        if (overlay == nullptr || overlay->EnumerationHasBeenReported)
+        if (overlay == nullptr)
+        {
+            noDetour = true;
+        }
+        else if (overlay->EnumerationHasBeenReported &&
+                 !ShouldFilterDirectoryEnumeration() &&
+                 !ShouldWriteOverlay())
         {
             noDetour = true;
         }
@@ -5699,9 +6016,12 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
             directoryAccessCheck.Level = ReportLevel::Report;
         }
 
-        overlay->EnumerationHasBeenReported = NT_SUCCESS(result) && directoryAccessCheck.ShouldReport();
+        if (!overlay->EnumerationHasBeenReported)
+        {
+            overlay->EnumerationHasBeenReported = NT_SUCCESS(result) && directoryAccessCheck.ShouldReport();
 
-        ReportIfNeeded(directoryAccessCheck, fileOperationContext, directoryPolicyResult, reportedError, lastError, filter.c_str());
+            ReportIfNeeded(directoryAccessCheck, fileOperationContext, directoryPolicyResult, reportedError, lastError, filter.c_str());
+        }
     }
 
     return result;
@@ -5742,19 +6062,54 @@ static bool PathFromObjectAttributesViaId(POBJECT_ATTRIBUTES objectAttributes, U
     }
 
     wstring fullPath;
+    DWORD finalPathErr = DetourGetFinalPathByHandle(hFile, fullPath);
+    NtClose(hFile);
 
-    if (DetourGetFinalPathByHandle(hFile, fullPath) != ERROR_SUCCESS)
+    if (finalPathErr != ERROR_SUCCESS)
     {
         SetLastError(lastError);
         return false;
     }
 
-    NtClose(hFile);
+    wstring virtualFullPath;
+    if (ReverseOverlayFinalPath(fullPath, virtualFullPath))
+    {
+        fullPath = std::move(virtualFullPath);
+    }
     path = CanonicalizedPath::Canonicalize(fullPath.c_str());
 
     SetLastError(lastError);
 
     return true;
+}
+
+static bool IsBlockedAfdObjectAttributes(POBJECT_ATTRIBUTES objectAttributes)
+{
+    if (!bazelsandbox::IsAllNetworkBlocked() ||
+        objectAttributes == nullptr ||
+        objectAttributes->ObjectName == nullptr ||
+        objectAttributes->ObjectName->Buffer == nullptr ||
+        objectAttributes->ObjectName->Length == 0)
+    {
+        return false;
+    }
+    wstring rawName(
+        objectAttributes->ObjectName->Buffer,
+        (size_t)(objectAttributes->ObjectName->Length / sizeof(wchar_t)));
+    if (bazelsandbox::IsAfdDeviceName(rawName.c_str()))
+    {
+        return true;
+    }
+    if (objectAttributes->RootDirectory != nullptr)
+    {
+        wstring rootName;
+        if (DetourGetFinalPathByHandle(objectAttributes->RootDirectory, rootName) == ERROR_SUCCESS &&
+            bazelsandbox::IsAfdDeviceName(rootName.c_str()))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Helper function converts OBJECT_ATTRIBUTES into CanonicalizedPath
@@ -5770,38 +6125,56 @@ static bool PathFromObjectAttributes(POBJECT_ATTRIBUTES objectAttributes, ULONG 
         return false;
     }
 
-    HandleOverlayRef overlay;
+    CanonicalizedPath rootCanonical;
+    bool hasRootPath = false;
 
-    // Check for the root directory
+    // Check for the root directory (also resolving duplicated/inherited directory handles
+    // not yet present in the HandleOverlay table so RootDirectory-relative NtCreateFile
+    // opens cannot bypass policy).
     if (objectAttributes->RootDirectory != nullptr)
     {
-        overlay = TryLookupHandleOverlay(objectAttributes->RootDirectory);
-        // If root directory is specified, we better know about it by know -- ignore unknown relative paths
-        if (overlay == nullptr || overlay->Policy.GetCanonicalizedPath().IsNull())
+        HandleOverlayRef overlay = TryLookupHandleOverlay(objectAttributes->RootDirectory);
+        if (overlay != nullptr && !overlay->Policy.GetCanonicalizedPath().IsNull())
         {
-            return false;
+            rootCanonical = overlay->Policy.GetCanonicalizedPath();
+            hasRootPath = true;
+        }
+        else
+        {
+            DWORD savedErr = GetLastError();
+            wstring rootPath;
+            if (DetourGetFinalPathByHandle(objectAttributes->RootDirectory, rootPath) == ERROR_SUCCESS &&
+                !rootPath.empty())
+            {
+                wstring virtualRoot;
+                if (ReverseOverlayFinalPath(rootPath, virtualRoot))
+                {
+                    rootPath = std::move(virtualRoot);
+                }
+                rootCanonical = CanonicalizedPath::Canonicalize(rootPath.c_str());
+                hasRootPath = !rootCanonical.IsNull();
+            }
+            SetLastError(savedErr);
+            if (!hasRootPath)
+            {
+                return false;
+            }
         }
     }
 
     // Convert the ObjectName (buffer with a size) to be null-terminated.
     wstring name(objectAttributes->ObjectName->Buffer, (size_t)(objectAttributes->ObjectName->Length / sizeof(wchar_t)));
 
-    if (overlay != nullptr)
+    if (hasRootPath)
     {
-        // If there is no 'name' set (name is empty), just use the canonicalized path. Otherwise need to extend,
-        // so '\' is appended to the canonicalized path and then the name is appended.
-        path = name.empty() ? overlay->Policy.GetCanonicalizedPath() : overlay->Policy.GetCanonicalizedPath().Extend(name.c_str());
+        path = name.empty() ? rootCanonical : rootCanonical.Extend(name.c_str());
     }
     else
     {
         path = CanonicalizedPath::Canonicalize(name.c_str());
     }
 
-    // Nt* functions require an NT-style path syntax. Opening 'C:\foo' will fail with STATUS_OBJECT_PATH_SYNTAX_BAD;
-    // instead something like '\??\C:\foo' or '\Device\HarddiskVolume1\foo' would work. If the caller provides a path
-    // that couldn't be canonicalized or looks doomed to fail (not NT-style), we give up.
-    // TODO: CanonicalizedPath may deserve an NT-specific Canonicalize equivalent (e.g. PathType::Win32Nt also matches \\?\, but that doesn't make sense here).
-    return !path.IsNull() && (overlay != nullptr || path.Type == PathType::Win32Nt);
+    return !path.IsNull() && (hasRootPath || path.Type == PathType::Win32Nt);
 }
 
 static DWORD MapNtCreateOptionsToWin32FileFlags(ULONG createOptions)
@@ -5882,6 +6255,12 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
     // Prior investigations have shown that some tools do mention this hint, and as a result the cache manager holds on to pages more aggressively than
     // expected, even in very low memory conditions.
     CreateOptions &= ~FILE_RANDOM_ACCESS;
+
+    if (!scope.Detoured_IsDisabled() && IsBlockedAfdObjectAttributes(ObjectAttributes))
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return DETOURS_STATUS_ACCESS_DENIED;
+    }
 
     CanonicalizedPath path;
 
@@ -6290,6 +6669,12 @@ NTSTATUS NTAPI Detoured_NtCreateFile(
     // Prior investigations have shown that some tools do mention this hint, and as a result the cache manager holds on to pages more aggressively than
     // expected, even in very low memory conditions.
     CreateOptions &= ~FILE_RANDOM_ACCESS;
+
+    if (!scope.Detoured_IsDisabled() && IsBlockedAfdObjectAttributes(ObjectAttributes))
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return DETOURS_STATUS_ACCESS_DENIED;
+    }
 
     CanonicalizedPath path;
 
@@ -6830,10 +7215,57 @@ BOOL WINAPI Detoured_DeviceIoControl(
     _Out_               LPOVERLAPPED lpOverlapped
 )
 {
-    // FSCTL_GET_REPARSE_POINT was only detoured to apply path translation to the
-    // returned reparse target; with path translation removed this hook has nothing
-    // to do but forward to the real API.
     DetouredScope scope;
+    if (!scope.Detoured_IsDisabled() &&
+        !IsNullOrInvalidHandle(hDevice) &&
+        (dwIoControlCode == FSCTL_SET_REPARSE_POINT || dwIoControlCode == FSCTL_DELETE_REPARSE_POINT))
+    {
+        DWORD savedErr = GetLastError();
+        wstring rawTargetPath;
+        if (DetourGetFinalPathByHandle(hDevice, rawTargetPath) == ERROR_SUCCESS &&
+            !IsNullOrEmptyW(rawTargetPath.c_str()) &&
+            !IsSpecialDeviceName(rawTargetPath.c_str()))
+        {
+            wstring virtualTarget;
+            const bool isOverlayBackingHandle = ReverseOverlayFinalPath(rawTargetPath, virtualTarget);
+            const wstring& policyPath = isOverlayBackingHandle ? virtualTarget : rawTargetPath;
+
+            FileOperationContext ioctlOpCtx(
+                L"DeviceIoControl_ReparsePoint",
+                GENERIC_WRITE,
+                0,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_DIRECTORY,
+                policyPath.c_str());
+
+            PolicyResult devPolicy;
+            if (!devPolicy.Initialize(policyPath.c_str()))
+            {
+                devPolicy.ReportIndeterminatePolicyAndSetLastError(ioctlOpCtx);
+                return FALSE;
+            }
+
+            AccessCheckResult writeCheck = devPolicy.CheckWriteAccess();
+            if (writeCheck.ShouldDenyAccess())
+            {
+                DWORD denyError = writeCheck.DenialError();
+                ReportIfNeeded(writeCheck, ioctlOpCtx, devPolicy, denyError);
+                writeCheck.SetLastErrorToDenialError();
+                return FALSE;
+            }
+
+            // Under --write-overlay, disallow planting/removing reparse points directly on
+            // a real in-cone handle (would mutate the real execroot rather than backing).
+            if (!isOverlayBackingHandle && ShouldRedirectToOverlay(devPolicy))
+            {
+                ReportIfNeeded(writeCheck, ioctlOpCtx, devPolicy, ERROR_ACCESS_DENIED);
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+        SetLastError(savedErr);
+    }
+
     return Real_DeviceIoControl(
         hDevice,
         dwIoControlCode,

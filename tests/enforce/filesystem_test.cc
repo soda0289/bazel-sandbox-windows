@@ -244,5 +244,31 @@ TEST_F(EnforceTest, ReadAbsentFileUnderWritableReportsNotFound) {
     EXPECT_EQ(kNotFound, RunProbe({L"-W", ws, L"-w", ws}, {L"read", Join(ws, L"nope.txt")}));
 }
 
+// Regression (Item 3): Compound CopyFileW / CreateHardLinkW / ReplaceFileW with
+// a blocked source must fail pre-op WITHOUT clobbering an existing writable
+// destination file.
+TEST_F(EnforceTest, CompoundSourceDeniedDoesNotClobberWritableDestination) {
+    auto ws = NewWorkspace();
+    auto src = Join(ws, L"secret_src.txt");
+    auto outDir = Join(ws, L"out");
+    MakeDirs(outDir);
+    auto dst = Join(outDir, L"existing_dst.txt");
+    WriteText(src, "SECRET");
+    WriteText(dst, "KEEP_ME");
+
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", src, L"-w", outDir}, {L"copy", src, dst}));
+    EXPECT_EQ("KEEP_ME", ReadText(dst));
+
+    auto linkDst = Join(outDir, L"hardlink_dst.txt");
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", src, L"-w", outDir}, {L"hardlink", linkDst, src}));
+    EXPECT_FALSE(Exists(linkDst));
+
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", ws, L"-b", src, L"-w", outDir}, {L"replace", dst, src}));
+    EXPECT_EQ("KEEP_ME", ReadText(dst));
+}
+
 }  // namespace
 }  // namespace bsx

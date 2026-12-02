@@ -54,8 +54,22 @@ extern _locale_t g_invariantLocale;
 
 inline PathChar NormalizePathChar(PathChar c) noexcept
 {
-    const PathChar pc{ towupper(c) };
-    return pc;
+    // CODESYNC: UppercasePathChar in src/manifest_builder.cpp.
+    // Fast-path ASCII and use OS invariant non-linguistic case mapping for
+    // non-ASCII BMP characters (towupper under the default "C" locale leaves
+    // U+0080..U+FFFF unchanged, breaking case-insensitive policy matching on
+    // non-ASCII paths).
+    if (c < 0x80)
+    {
+        return (c >= L'a' && c <= L'z') ? static_cast<PathChar>(c - (L'a' - L'A')) : c;
+    }
+    PathChar upper = c;
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, &c, 1, &upper, 1,
+                      nullptr, nullptr, 0) == 1)
+    {
+        return upper;
+    }
+    return c;
 }
 
 /// IsPathCharEqual

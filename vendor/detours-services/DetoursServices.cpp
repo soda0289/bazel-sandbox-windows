@@ -737,12 +737,19 @@ static bool DllProcessAttach()
 
     g_isAttached = true;
 
-    // BazelSandbox: apply the network policy (-N / -n) carried in the
-    // BAZEL_SANDBOX_NETWORK environment variable (inherited by every child).
-    // This reads the policy and, if the process is network-restricted, attaches
-    // the Winsock detours in their own transaction. Must run before the child's
-    // entry point, which it does (all of DllProcessAttach completes first).
-    bazelsandbox::InitializeAndAttachNetworkDetours();
+    // BazelSandbox: apply the network policy (-N / -n) carried immutably in the
+    // FileAccessManifest extra-flags word (propagated via Detours payload to
+    // every child). Fail closed if attaching Winsock detours fails.
+    bazelsandbox::NetworkPolicy netPolicy = bazelsandbox::NetworkPolicy::Allow;
+    if (CheckNetworkBlockAll(g_fileAccessManifestExtraFlags)) {
+        netPolicy = bazelsandbox::NetworkPolicy::BlockAll;
+    } else if (CheckNetworkLoopbackOnly(g_fileAccessManifestExtraFlags)) {
+        netPolicy = bazelsandbox::NetworkPolicy::LoopbackOnly;
+    }
+    if (!bazelsandbox::InitializeAndAttachNetworkDetours(netPolicy)) {
+        Dbg(L"Failed to attach Winsock network detours.");
+        return false;
+    }
 
     return true;
 }
