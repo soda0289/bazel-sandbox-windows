@@ -48,30 +48,27 @@ struct Options {
     // Network sandboxing (Bazel linux-sandbox parity): 0 = allow (default),
     // 1 = loopback only (-N), 2 = no network at all (-n).
     int networkPolicy = 0;
-    // -H / --hermetic: strict read hermeticity. When false (default) the working
-    // directory is READABLE (writes still confined to -w), matching the default
-    // linux-sandbox where "the entire filesystem is made read-only" and only the
-    // working dir is writable - i.e. reads are never confined to declared inputs.
-    // When true, the working directory is denied by default and only -r/-w grants
-    // expose it, matching --experimental_use_hermetic_linux_sandbox (Goal 2).
-    bool hermetic = false;
-    // --filter-inputs: strict "match linux-sandbox reads" mode. Implies hermetic
-    // (execroot denied by default; only -r/-w visible) and additionally makes the
-    // sandbox SUBTRACTIVE: denied reads of existing-but-undeclared paths report
-    // NOT_FOUND instead of ACCESS_DENIED, and undeclared entries are removed from
-    // directory enumerations - so undeclared inputs are invisible, as under
-    // linux-sandbox's symlink forest. See docs/design/detours-input-filtering.md.
-    bool filterInputs = false;
-    // --write-overlay: EXPERIMENTAL Model W write-overlay kill-switch. Enables the
-    // enumeration-insertion path in the DLL so a tool sees files that live only in
-    // its process-private write overlay. Off by default (the shipped subtractive
-    // path is unchanged). See docs/design/detours-write-overlay-vfs.md.
-    bool writeOverlay = false;
+    // Strict hermetic input filtering + Model W write-overlay are ON by default so
+    // Bazel's backend-agnostic windows-sandbox runner needs no Detours-specific CLI
+    // flags to get linux-sandbox parity (undeclared inputs masked NOT_FOUND and
+    // hidden from directory listings; undeclared scratch writes inside -W redirected
+    // to a per-invocation overlay backing store).
+    //
+    // Explicit flags remain available to select isolated enforcement modes:
+    //   --permissive        unconstrain reads inside -W (implies --no-filter-inputs)
+    //   -H / --hermetic     deny undeclared reads inside -W
+    //   --filter-inputs     imply -H and mask denied reads as NOT_FOUND (default)
+    //   --no-filter-inputs  report denied reads as ACCESS_DENIED without masking
+    //   --write-overlay     redirect undeclared writes in -W to overlay (default)
+    //   --no-write-overlay  deny undeclared writes in -W with ACCESS_DENIED
+    bool hermetic = true;
+    bool filterInputs = true;
+    bool writeOverlay = true;
     // Model W write-overlay: optional explicit location for the overlay backing
     // store (where redirected undeclared writes physically land). Empty => the
-    // launcher auto-creates one under %TMP%. A configurable location lets the
-    // caller co-locate the backing store on the source-root volume (avoiding
-    // cross-volume promotion copies) or point it at a RAM-backed disk.
+    // launcher co-locates under the parent directory of -S <stats> when outside -W
+    // (Bazel's per-spawn sandbox dir on the same volume as execroot), falling back
+    // to %TMP%.
     std::wstring overlayDir;
     std::vector<std::wstring> args;  // tool + arguments
 };
@@ -130,48 +127,70 @@ void PrintUsage(int exitCode) {
         L"  -b <path>  make a file/directory inaccessible in the sandbox\n"
         L"  -N         allow only loopback network access (block external)\n"
         L"  -n         block all network access (no loopback either)\n"
-        L"  -H         hermetic reads: deny the working dir by default so only\n"
-        L"             -r/-w inputs are readable (default: reads unconfined, like\n"
-        L"             the default linux-sandbox; writes still confined to -w)\n"
-        L"  --filter-inputs  strict mode: implies -H and makes undeclared inputs\n"
-        L"             invisible - denied reads return NOT_FOUND and directory\n"
-        L"             listings hide undeclared entries (matches linux-sandbox)\n"
-        L"  --write-overlay  EXPERIMENTAL Model W kill-switch: allow directory\n"
-        L"             listings to include files that live only in a process-private\n"
-        L"             write overlay (off by default; see design doc)\n"
-        L"  --overlay-dir <dir>  location for the write-overlay backing store (a\n"
-        L"             per-invocation subdir is created under it); default: %%TMP%%.\n"
-        L"             Co-locate on the working-dir volume or a RAM disk for speed\n"
+        L"  --filter-inputs     mask undeclared inputs in -W as NOT_FOUND and hide\n"
+        L"                      them from directory listings (default: on)\n"
+        L"  --no-filter-inputs  report denied reads as ACCESS_DENIED without masking\n"
+        L"  --write-overlay     redirect undeclared writes in -W to a per-invocation\n"
+        L"                      write overlay (default: on)\n"
+        L"  --no-write-overlay  deny undeclared writes in -W with ACCESS_DENIED\n"
+        L"  -H, --hermetic      deny undeclared reads inside -W (implied by default)\n"
+        L"  --permissive        allow undeclared reads inside -W (implies --no-filter-inputs)\n"
+        L"  --overlay-dir <dir> location for the write-overlay backing store (default:\n"
+        L"                      parent of -S when outside -W, else %%TMP%%)\n"
         L"  -D <file>  write launcher diagnostics to a file\n"
         L"  --trace <file>  write a per-access report (from the sandbox DLL) to a file\n"
         L"  -S <file>  write child resource-usage statistics (protobuf) to a file\n"
-        L"  @FILE      read newline-separated arguments from FILE (one arg per line;\n"
-        L"             cannot carry an argument that itself contains a newline -- keep\n"
+        L"  @FILE      read UTF-8 newline-separated arguments from FILE (one raw unquoted\n"
+        L"             arg per line; cannot carry an argument containing a newline -- keep\n"
         L"             the '--' command tail inline for multi-line 'bash -c' scripts)\n"
         L"  --         command to run in the sandbox, followed by arguments\n");
     exit(exitCode);
 }
 
-// Expand @response-files; expansion stops at the first "--".
-// NOTE: each line of a @FILE becomes exactly one argument (a trailing '\r' is
-// stripped). This encoding cannot represent an argument that itself contains a
-// newline, so callers must keep any such argument (e.g. a multi-line `bash -c`
-// script) INLINE after "--" rather than spilling it into a response file.
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) {
+        Die(L"invalid UTF-8 sequence in response file");
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+// Expand UTF-8 @response-files; expansion stops at the first "--".
+// NOTE: each '\n'-delimited line of @FILE becomes one raw, unquoted argument
+// (an optional UTF-8 BOM on line 0 and trailing '\r' are stripped). This
+// encoding cannot represent an argument that itself contains a newline, so
+// callers must keep any such argument (e.g. a multi-line `bash -c` script)
+// INLINE after "--" rather than spilling it into a response file.
 std::vector<std::wstring> ExpandArguments(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> out;
     for (size_t i = 0; i < args.size(); i++) {
         const std::wstring& a = args[i];
         if (a.size() > 1 && a[0] == L'@') {
-            std::wifstream f(a.substr(1));
+            std::ifstream f(a.substr(1).c_str(), std::ios::binary);
             if (!f) {
                 Die(L"cannot open response file: " + a.substr(1));
             }
-            std::wstring line;
+            std::string line;
+            bool firstLine = true;
             while (std::getline(f, line)) {
-                if (!line.empty() && line.back() == L'\r') {
+                if (firstLine) {
+                    firstLine = false;
+                    if (line.size() >= 3 &&
+                        static_cast<unsigned char>(line[0]) == 0xEF &&
+                        static_cast<unsigned char>(line[1]) == 0xBB &&
+                        static_cast<unsigned char>(line[2]) == 0xBF) {
+                        line.erase(0, 3);
+                    }
+                }
+                if (!line.empty() && line.back() == '\r') {
                     line.pop_back();
                 }
-                out.push_back(line);
+                out.push_back(Utf8ToWide(line));
             }
         } else if (a == L"--") {
             for (size_t j = i; j < args.size(); j++) {
@@ -227,11 +246,18 @@ Options ParseOptions(std::vector<std::wstring> args) {
                 o.networkPolicy = 2;
             } else if (name == L"H" || name == L"-hermetic") {
                 o.hermetic = true;
+            } else if (name == L"-permissive" || name == L"-no-hermetic") {
+                o.hermetic = false;
+                o.filterInputs = false;
             } else if (name == L"-filter-inputs") {
                 o.filterInputs = true;
                 o.hermetic = true;
+            } else if (name == L"-no-filter-inputs") {
+                o.filterInputs = false;
             } else if (name == L"-write-overlay") {
                 o.writeOverlay = true;
+            } else if (name == L"-no-write-overlay") {
+                o.writeOverlay = false;
             } else if (name == L"-overlay-dir") {
                 o.overlayDir = ToAbsolute(next());
             } else if (name == L"D") {
@@ -365,24 +391,48 @@ std::wstring BuildChildCommandLine(const std::vector<std::wstring>& args) {
 }
 
 // Model W write-overlay: create a fresh per-invocation backing-store root and
-// return its absolute path, or "" on failure. When `explicitDir` is empty the
-// wrapper dir is created under the temp dir (e.g. %TMP%\bzlsbx-<pid>-<tick>);
-// otherwise it is created under `explicitDir` (which may be a fast/RAM-backed
-// volume or the source-root volume). The final layout is
-// <base>\bzlsbx-<pid>-<tick>\overlay in both cases, so cleanup logic is uniform.
-// Undeclared writes in the source-root cone are redirected under here by the DLL
-// (mapping the virtual path), so the real source tree is never touched and each
-// action's scratch is isolated. Fresh per invocation ⇒ a retried action starts
-// clean (structurally, not by cleanup).
-std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir) {
+// return its absolute path, or "" on failure. Resolution order:
+//   1. Explicit `--overlay-dir <dir>`
+//   2. `BAZEL_SANDBOX_OVERLAY_DIR` environment variable
+//   3. Parent directory of `-S <statsPath>` when outside `workingDir` (under
+//      Bazel this is `<output_base>/sandbox/windows-sandbox/<id>`, guaranteeing
+//      the overlay is on the same NTFS volume as execroot for atomic renames)
+//   4. `%TMP%` via GetTempPathW
+// The final layout is <base>\bzlsbx-<pid>-<tick>\overlay in all cases, so
+// cleanup logic is uniform.
+std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
+                                   const std::wstring& statsPath,
+                                   const std::wstring& workingDir) {
+    std::wstring chosenDir = explicitDir;
+    if (chosenDir.empty()) {
+        wchar_t envDir[1024];
+        DWORD en = GetEnvironmentVariableW(L"BAZEL_SANDBOX_OVERLAY_DIR", envDir, 1024);
+        if (en > 0 && en < 1024) {
+            chosenDir = ToAbsolute(std::wstring(envDir, en));
+        }
+    }
+    if (chosenDir.empty() && !statsPath.empty()) {
+        std::wstring statsDir = ParentDir(statsPath);
+        if (!statsDir.empty() &&
+            _wcsicmp(statsDir.c_str(), workingDir.c_str()) != 0 &&
+            !IsStrictlyUnder(statsDir, workingDir) &&
+            GetFileAttributesW(statsDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            chosenDir = statsDir;
+        }
+    }
+
     std::wstring base;
-    if (explicitDir.empty()) {
-        wchar_t tmp[MAX_PATH];
-        DWORD n = GetTempPathW(MAX_PATH, tmp);
-        if (n == 0 || n >= MAX_PATH) return std::wstring();
-        base.assign(tmp, n);
+    if (chosenDir.empty()) {
+        DWORD needed = GetTempPathW(0, nullptr);
+        if (needed == 0) return std::wstring();
+        std::vector<wchar_t> tmp(needed + 1);
+        DWORD n = GetTempPathW(static_cast<DWORD>(tmp.size()), tmp.data());
+        if (n == 0 || n >= tmp.size()) return std::wstring();
+        // Canonicalize via ToAbsolute: Bazel's test wrapper sets TMP with '/'
+        // separators, which NT \??\ paths (e.g. FileRenameInformation) reject.
+        base = ToAbsolute(std::wstring(tmp.data(), n));
     } else {
-        base = explicitDir;
+        base = chosenDir;
         // Create the caller-provided dir if it does not exist yet.
         if (!CreateDirectoryW(base.c_str(), nullptr) &&
             GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -838,7 +888,7 @@ int wmain(int argc, wchar_t** argv) {
     // Build() like the created-set region above.
     std::wstring writeOverlayRoot;
     if (o.writeOverlay) {
-        writeOverlayRoot = SetupWriteOverlayRoot(o.overlayDir);
+        writeOverlayRoot = SetupWriteOverlayRoot(o.overlayDir, o.statsPath, o.workingDir);
         if (writeOverlayRoot.empty()) Die(L"cannot create write-overlay backing store");
         if (!mb.AddScope(writeOverlayRoot, Policy_MaskAll, Policy_AllowAll))
             Die(L"bad write-overlay root: " + writeOverlayRoot);

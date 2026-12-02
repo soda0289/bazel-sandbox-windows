@@ -107,8 +107,13 @@ comment; keep hex values stable):
   `DirectoryCreationAccessEnforcement` (1), `ProbeDirectorySymlinkAsDirectory`
   (1), `IgnoreCodeCoverage` (1), `ReportProcessArgs` (1),
   `HardExitOnErrorInDetours` (1). (todo `dc-fam-flags`)
-- [ ] Consider hardcoding the always-SET flags too (e.g. always
-  MonitorNtCreateFile) and deleting the guards + the manifest wiring.
+- [x] Consider hardcoding the always-SET flags too (e.g. always
+  MonitorNtCreateFile) and deleting the guards + the manifest wiring. **Done
+  2026-07-25**: all 6 always-on flags hardcoded in the DLL and removed from the
+  wire (`FailUnexpectedFileAccesses`, `MonitorNtCreateFile`,
+  `MonitorChildProcesses`, `MonitorZwCreateOpenQueryFile`, `IgnoreReparsePoints`,
+  `IgnoreFullReparsePointResolving`); the flags word now carries only the two
+  optional `--trace` report bits.
 - [ ] ExtraFlags: drop the BuildXL-only enumerators we never set (Linux/PTrace,
   32-bit remote inject, MonitorCreateProcessAsUser, etc.), keeping our fork bits
   (`DeniedReadsAsNotFound`, `FilterDirectoryEnumeration`, `WriteOverlay`).
@@ -239,3 +244,40 @@ Candidates to fold into DetouredFunctions/DetoursHelpers or a tiny helper:
   GetFinalPathNameByHandleA reduced to pure passthroughs; GetFinalPathNameByHandleW
   and the two reparse-resolution sites simplified (guards were always empty/false).
   Build + 10/10 tests pass.
+- 2026-07-25: **Tier 2 (simplify manifest wire format + hardcode always-on
+  flags).** Removed the `DebugFlag` and always-0 `PathId` wire fields. Hardcoded
+  all 6 always-on FAM flags in the DLL and deleted their dead off-branches
+  (`FailUnexpectedFileAccesses` -> always Deny/"error : "; `MonitorNtCreateFile`,
+  `MonitorChildProcesses`, `MonitorZwCreateOpenQueryFile` -> unwrapped guards;
+  `Detoured_ZwQueryDirectoryFile` reduced to a pass-through). Full removal of the
+  dead reparse-point resolution subsystem (both reparse flags always on): deleted
+  `ResolvedPathCache.h`, the symlink-traversal helper cluster
+  (`SplitPathsReverse`/`TryResolveRelativeTarget`/`TryGetNextPath`/
+  `TryGetReparsePointTarget`/`GetReparsePointType`/`IsActionableReparsePointType`/
+  `FlagsAndAttributesContainReparsePointFlag` + ~15 resolve functions), the 8
+  no-op `PathCache_Invalidate` call sites, and the dead `Detoured_CreateSymbolicLinkW`
+  full-policy tail; collapsed the two chain-enforcement entry points to no-op
+  stubs and `ShouldTreatDirectoryReparsePointAsFile` to `return false`. Kept the
+  live handle-resolution read/probe fallback (pnpm/ngc fix) and
+  `DetourGetFinalPathByHandle`. Removed the last 2 flags (`IgnoreReparsePoints`,
+  `IgnoreFullReparsePointResolving`) from `FOR_ALL_FAM_FLAGS`, `manifest_builder.h`,
+  and `main.cpp` (`flags = Flag_None`). Build + 10/10 unit/enforcement tests +
+  all 8 e2e modules (native, coreutils, python, go, java, dotnet, msys2, nodejs)
+  pass. Left uncommitted for the user.
+- 2026-07-25: **Dead-code + refactor scan (post-Tier 2).** Verified `t2-report-block`
+  was already satisfied (report block is a plain padded WCHAR path; no union/
+  `IsReportHandle`). Removed dead functions found by a project-wide caller scan:
+  `GetTargetNameFromReparseData`, `AppendStringFromWriteChars`, `ParseByte`
+  (DetoursHelpers); `BuildCommandLine`, `PutChars`, `PutU64` (src); `IsUncPathName`
+  (StringOperations.h); `IsNetworkRestricted` (network_detours.h); dead methods
+  `AdjustPath`/`CreateForWrite` + the now-orphaned `_nonCanonicalPathBuffer`
+  member (FileAccessHelpers.h), `PathLength`/`GetTranslatedPath` (PolicyResult.h),
+  `isValid` (UniqueHandle.h). Trimmed never-called injector API
+  (`SetHandles`/`OtherHandleCount`/`OtherHandles`/`Payload`/`PayloadSize`/
+  `IsInitialized`). **Collapsed the redundant `PolicyResult::m_translatedPath`**
+  (a leftover of the removed translate-paths feature; always == the canonicalized
+  path) — `GetTranslatedPathWithoutTypePrefix` now delegates to
+  `CanonicalizedPath::GetPathStringWithoutTypePrefix`, member + ctor/move handling
+  + the `.cpp` assign removed. Removed the pre-existing latent dead
+  `using std::map;` + `<map>`/`<memory>` includes from DetouredFunctions.cpp.
+  Build + 10/10 unit tests + all 8 e2e modules pass. Left uncommitted.

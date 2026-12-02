@@ -214,7 +214,7 @@ std::wstring OverlayTest::WriteBat(const std::vector<std::wstring>& lines) {
 
 RunResult OverlayTest::RunOverlay(const std::wstring& ws,
                                   const std::vector<std::wstring>& toolCmd) {
-    std::vector<std::wstring> args = {L"--write-overlay", L"-W", ws, L"--"};
+    std::vector<std::wstring> args = {L"--permissive", L"--write-overlay", L"-W", ws, L"--"};
     for (const auto& a : toolCmd) args.push_back(a);
     return RunArgs(args);
 }
@@ -222,7 +222,7 @@ RunResult OverlayTest::RunOverlay(const std::wstring& ws,
 RunResult OverlayTest::RunOverlayWithWritable(const std::wstring& ws,
                                               const std::vector<std::wstring>& writableOutputs,
                                               const std::vector<std::wstring>& toolCmd) {
-    std::vector<std::wstring> args = {L"--write-overlay", L"-W", ws};
+    std::vector<std::wstring> args = {L"--permissive", L"--write-overlay", L"-W", ws};
     for (const auto& w : writableOutputs) {
         args.push_back(L"-w");
         args.push_back(w);
@@ -235,7 +235,7 @@ RunResult OverlayTest::RunOverlayWithWritable(const std::wstring& ws,
 RunResult OverlayTest::RunFiltered(const std::wstring& ws,
                                    const std::vector<std::wstring>& declaredInputs,
                                    const std::vector<std::wstring>& toolCmd) {
-    std::vector<std::wstring> args = {L"--filter-inputs", L"-W", ws};
+    std::vector<std::wstring> args = {L"--filter-inputs", L"--no-write-overlay", L"-W", ws};
     for (const auto& in : declaredInputs) {
         args.push_back(L"-r");
         args.push_back(in);

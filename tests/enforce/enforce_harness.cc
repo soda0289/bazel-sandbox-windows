@@ -146,7 +146,17 @@ int EnforceTest::RunProbeImpl(bool hermetic,
     const Tools& t = GetTools();
 
     std::vector<std::wstring> args;
-    if (hermetic) args.push_back(L"-H");
+    // Isolate individual policy axes so each test exercises the exact mode it
+    // asks for; later flags in sandboxArgs (-H, --filter-inputs, --write-overlay)
+    // override these baseline opt-outs.
+    if (hermetic) {
+        args.push_back(L"-H");
+        args.push_back(L"--no-filter-inputs");
+        args.push_back(L"--no-write-overlay");
+    } else {
+        args.push_back(L"--permissive");
+        args.push_back(L"--no-write-overlay");
+    }
     for (const auto& a : sandboxArgs) args.push_back(a);
     args.push_back(L"--");
     args.push_back(t.probe);

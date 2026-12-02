@@ -12,30 +12,35 @@ execution you must run a **patched Bazel**.
 
 ## What the patch does
 
-It only touches the Java host (no native/C++ changes), completing the
-`windows-sandbox` spawn runner so it drives this launcher's full contract:
+It only touches the Java host (no native/C++ changes) and is completely
+**backend-agnostic** — it emits only standard `windows-sandbox` flags (`-W`,
+`-T`, `-t`, `-l`, `-L`, `-w`, `-r`, `-b`, `-N`, `-n`, `-D`, `-S`, `@argfile`,
+`--`), while `BazelSandbox.exe` enables `--filter-inputs` and `--write-overlay`
+by default and places its per-invocation overlay store under the per-spawn
+sandbox directory (`<output_base>/sandbox/windows-sandbox/<id>`):
 
 | File | Change |
 |------|--------|
-| `.../sandbox/WindowsSandboxUtil.java` | Adds builder support for `-n`/`-N` (network), `--filter-inputs`, `--write-overlay`, `--overlay-dir <dir>`, `-D <file>`, `-S <file>`; `-D` now takes a path. |
-| `.../sandbox/WindowsSandboxedSpawnRunner.java` | Materializes runfiles symlink trees (like local exec); grants both the in-place link path **and** its real target for every input (name-agnostic, covers runfiles forests + pnpm store); grants the `*.runfiles_manifest` sibling; grants each declared output file as `-w` (the launcher itself pre-creates + reveals the output parent-dir chain); enables `--filter-inputs` + `--write-overlay` ("mode 2"), creating and owning the per-action `--overlay-dir` backing store (discarded with the action temp, retained under `--sandbox_debug`); wires network blocking; spills to an `@argfile` past the `CreateProcessW` 32K command-line limit. |
-| `.../sandbox/WindowsSandboxedSpawn.java` | Plumbs the sandbox-debug and statistics output paths. |
-| `.../exec/local/WindowsLocalEnvProvider.java` | Also sets `TMPDIR` (msys/Cygwin `mktemp` honors only `TMPDIR`, else falls back to the shared `/tmp` the sandbox denies). |
-| `.../sandbox/BUILD` | Adds the `artifacts` / `runfiles_tree` / `runfiles_tree_updater` deps the above needs. |
+| `.../sandbox/WindowsSandboxUtil.java` | Adds `NetworkPolicy` (`-N` loopback-only / `-n` block-all), `Set<Path>` readable paths, `-D <file>` debug output path, and `-S <file>` execution statistics path. |
+| `.../sandbox/WindowsSandboxedSpawnRunner.java` | Allocates per-spawn scratch under `<sandboxBase>/windows-sandbox/<id>` (fixing the old `execRoot/windows-sandbox.*` leak); passes `-W <execRoot>`; materializes `RunfilesTree` inputs; grants both each declared input's in-place execroot path and its resolved target (covering runfiles forests + external repos) as well as unresolved symlinks and `<bin>.runfiles_manifest` / `<bin>.runfiles/MANIFEST`; wires network isolation (`-N`/`-n`), `-D`, and `-S`; spills sandbox flags before `--` to `@sandbox_args.txt` past `CreateProcessW`'s 32K command-line limit while keeping child arguments inline. |
+| `.../sandbox/WindowsSandboxedSpawn.java` | Plumbs `sandboxDebugPath` and `statisticsPath`, and deletes the per-spawn `sandboxPath` via `TreeDeleter` in `delete()`. |
+| `.../sandbox/SandboxModule.java` | Passes `sandboxBase` and `treeDeleter` to `WindowsSandboxedSpawnRunner`. |
+| `.../exec/local/WindowsLocalEnvProvider.java` | Also sets `TMPDIR` alongside `TMP`/`TEMP` (MSYS2/Cygwin `mktemp` honors `TMPDIR`, else falls back to a shared `/tmp` outside the sandbox writable set). |
+| `.../sandbox/BUILD` & unit tests | Adds `:sandbox_options` / `artifacts` / `runfiles_tree` / `runfiles_tree_updater` / `tree_deleter` deps and unit tests (`WindowsSandboxUtilTest`, `WindowsSandboxedSpawnTest`, `WindowsLocalEnvProviderTest`). |
 
-There are **no filename special-cases** — grants are driven purely by the
-action's declared inputs/outputs.
+There are **no filename special-cases** and **no Detours-specific flags** in
+Bazel — grants are driven purely by the action's declared inputs/outputs.
 
 ## Target version
 
-The patch was generated against a **recent Bazel `master`** and verified to apply
-cleanly with `git apply` at commit
-[`a987dfc`](https://github.com/bazelbuild/bazel/commit/a987dfc9d1474455305b82c69ea04d4bb2fb49a2)
-(2026-07-16). It relies on the post-9.x `SandboxOptions` **getter** API
-(`getSandboxDebug()` etc.), so it does **not** apply to the `9.1.1` release tag
-as-is (that release still uses public fields, e.g. `sandboxDebug`). `master`
-moves, so on a later HEAD `git apply` may need `-3` (3-way merge) or `patch -p1`;
-to reproduce the exact tree, check out the pinned commit above.
+The patch was generated against **Bazel `master`** and verified to build and
+pass unit tests at commit
+[`dbd767eb6f`](https://github.com/bazelbuild/bazel/commit/dbd767eb6f69d90bffde0b1d00703356addc03dc).
+It relies on the post-9.x `SandboxOptions` **getter** API (`getSandboxDebug()`,
+`getSandboxEnableLoopbackDevice()`, etc.), so it does **not** apply to the
+`9.1.1` release tag as-is (that release still uses public fields, e.g.
+`sandboxDebug`). `master` moves, so on a later HEAD `git apply` may need `-3`
+(3-way merge); to reproduce the exact tree, check out the pinned commit above.
 
 > This repo's [`.bazelversion`](../.bazelversion) (`9.1.1`) pins the Bazel used to
 > **build this sandbox**, which is unrelated to the Bazel you patch to *consume*
@@ -48,13 +53,14 @@ to reproduce the exact tree, check out the pinned commit above.
 #    SandboxOptions getter API and does NOT apply to the 9.1.1 release tag).
 git clone https://github.com/bazelbuild/bazel
 cd bazel
-git checkout a987dfc9d1474455305b82c69ea04d4bb2fb49a2   # verified; or a nearby master
+git checkout dbd767eb6f69d90bffde0b1d00703356addc03dc   # verified; or a nearby master
 
 # 2. Apply the patch (from this repo).
 git apply --3way C:\path\to\bazel-sandbox-windows\integration\bazel-windows-sandbox.patch
 
-# 3. Build a Bazel binary (needs an existing Bazel/Bazelisk to bootstrap).
-bazel build //src:bazel
+# 3. Build a Bazel binary (needs an existing Bazel/Bazelisk to bootstrap;
+#    recent master uses hermetic msvc_runtime and requires accepting the VS EULA).
+bazel build --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 //src:bazel
 
 # 4. Copy it somewhere on PATH; the smoke harness expects C:\tmp\bazel-dev.exe.
 Copy-Item bazel-bin\src\bazel.exe C:\tmp\bazel-dev.exe

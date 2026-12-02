@@ -214,5 +214,83 @@ TEST_F(EnforceTest, OutputParentDirRevelation) {
                                      {L"enumfind", outdir, L"secret.txt"}));
 }
 
+// --- Bare CLI defaults (backend-agnostic Bazel invocation) -------------------
+// With zero Detours-specific mode flags, BazelSandbox enables BOTH
+// --filter-inputs and --write-overlay by default, and co-locates the overlay
+// beside -S <stats> when outside -W.
+TEST_F(EnforceTest, DefaultCliEnablesFilterInputsAndWriteOverlay) {
+    auto ws = NewWorkspace();
+    auto declaredIn = Join(ws, L"a.txt");
+    auto undeclaredIn = Join(ws, L"secret.txt");
+    auto declaredOut = Join(ws, L"declared.out");
+    auto scratchOut = Join(ws, L"scratch.tmp");
+    WriteText(undeclaredIn, "hidden");
+
+    auto statsDir = NewWorkspace();
+    auto statsFile = Join(statsDir, L"stats.out");
+    auto dbgFile = Join(statsDir, L"debug.out");
+
+    // Undeclared input is masked as NOT_FOUND (not ACCESS_DENIED).
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"--",
+                          ProbePath(), L"read", undeclaredIn}));
+    // Undeclared input is hidden from directory enumeration.
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"--",
+                          ProbePath(), L"enumfind", ws, L"secret.txt"}));
+    // Declared input is readable.
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"--",
+                          ProbePath(), L"read", declaredIn}));
+    // Undeclared scratch write succeeds via write-overlay and leaves real ws clean.
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"-S", statsFile, L"-D", dbgFile,
+                          L"--", ProbePath(), L"writeread", scratchOut}));
+    EXPECT_FALSE(Exists(scratchOut));
+    // Overlay root was co-located under statsDir (parent of -S outside -W).
+    std::string dbg = ReadText(dbgFile);
+    std::string statsDirNarrow(statsDir.begin(), statsDir.end());
+    EXPECT_NE(dbg.find("scope ov: " + statsDirNarrow), std::string::npos);
+    // Declared -w output writes in place to the real filesystem.
+    EXPECT_EQ(kOk,
+              RunSandbox({L"-W", ws, L"-r", declaredIn, L"-w", declaredOut,
+                          L"--", ProbePath(), L"write", declaredOut, L"real"}));
+    EXPECT_TRUE(Exists(declaredOut));
+}
+
+// @response-file decodes UTF-8 paths (including non-ASCII characters and
+// optional UTF-8 BOM) rather than the process ANSI codepage.
+TEST_F(EnforceTest, ResponseFileDecodesUtf8NonAsciiPaths) {
+    auto ws = NewWorkspace();
+    auto unicodeIn = Join(ws, L"caf\u00E9_\u65E5\u672C.txt");
+    auto secretIn = Join(ws, L"secret.txt");
+    WriteText(unicodeIn, "utf8-ok");
+    WriteText(secretIn, "hidden");
+
+    auto toUtf8 = [](const std::wstring& w) -> std::string {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                    nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                            out.data(), n, nullptr, nullptr);
+        return out;
+    };
+
+    auto rspDir = NewWorkspace();
+    auto rspFile = Join(rspDir, L"sandbox_args.txt");
+    WriteText(rspFile, "-W\n" + toUtf8(ws) + "\n-r\n" + toUtf8(unicodeIn) + "\n");
+
+    EXPECT_EQ(kOk,
+              RunSandbox({L"@" + rspFile, L"--", ProbePath(), L"read", unicodeIn}));
+    EXPECT_EQ(kNotFound,
+              RunSandbox({L"@" + rspFile, L"--", ProbePath(), L"read", secretIn}));
+
+    // Also verify BOM-prefixed CRLF UTF-8 response files work identically.
+    auto rspBom = Join(rspDir, L"sandbox_args_bom.txt");
+    WriteText(rspBom, "\xEF\xBB\xBF-W\r\n" + toUtf8(ws) + "\r\n-r\r\n" + toUtf8(unicodeIn) + "\r\n");
+    EXPECT_EQ(kOk,
+              RunSandbox({L"@" + rspBom, L"--", ProbePath(), L"read", unicodeIn}));
+}
+
 }  // namespace
 }  // namespace bsx

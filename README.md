@@ -169,10 +169,10 @@ output-dir / network flags), so it cannot reach parity with `linux-sandbox` /
 remote execution on its own.
 
 [`integration/bazel-windows-sandbox.patch`](integration/bazel-windows-sandbox.patch)
-completes that runner (Java host only, no filename special-cases). It targets a
-**recent Bazel `master`** (verified at commit `a987dfc`, 2026-07-16; it uses the
-post-9.x `SandboxOptions` getter API and does **not** apply to the `9.1.1`
-release tag). In short:
+completes that runner (Java host only, backend-agnostic, no filename
+special-cases). It targets **Bazel `master`** (verified at commit `dbd767eb6f`;
+it uses the post-9.x `SandboxOptions` getter API and does **not** apply to the
+`9.1.1` release tag). In short:
 
 ```powershell
 # 1. Build this repo's launcher + DLL.
@@ -180,9 +180,9 @@ bazel build //...
 
 # 2. Patch + build Bazel itself (recent master, not the 9.1.1 tag).
 git clone https://github.com/bazelbuild/bazel; cd bazel
-git checkout a987dfc9d1474455305b82c69ea04d4bb2fb49a2   # verified; or a nearby master
+git checkout dbd767eb6f69d90bffde0b1d00703356addc03dc   # verified; or a nearby master
 git apply --3way C:\path\to\bazel-sandbox-windows\integration\bazel-windows-sandbox.patch
-bazel build //src:bazel
+bazel build --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 //src:bazel
 Copy-Item bazel-bin\src\bazel.exe C:\tmp\bazel-dev.exe
 
 # 3. Build your workspace under the sandbox with the patched Bazel.
@@ -213,17 +213,23 @@ BazelSandbox [option...] -- command [arg...]
   -b <path>  make a file/directory inaccessible in the sandbox
   -N         allow only loopback network access (block external)
   -n         block all network access (no loopback either)
-  -H         hermetic reads: deny the working dir by default (default: reads
-             unconfined like the default linux-sandbox; writes still need -w)
-  --filter-inputs  strict mode: implies -H and makes undeclared inputs
-             invisible (denied reads return NOT_FOUND, directory listings hide
-             undeclared entries) - matches hermetic linux-sandbox / remote exec
+  -H         hermetic reads: deny the working dir by default (default: on)
+  --permissive, --no-hermetic
+             allow unconfined reads inside the working directory too
+  --filter-inputs  strict mode (default: on): implies -H and makes undeclared
+             inputs invisible (denied reads return NOT_FOUND, directory listings
+             hide undeclared entries) - matches hermetic linux-sandbox / RBE
+  --no-filter-inputs  disable ENOENT / directory-listing masking
   --write-overlay  redirect undeclared writes in the working dir into a
-             process-private overlay backing store (so the real execroot is
-             never mutated) and splice overlay-only files into directory
-             listings; pre-existing undeclared/input files are never clobbered
+             process-private overlay backing store (default: on; the real
+             execroot is never mutated) and splice overlay-only files into
+             directory listings; pre-existing undeclared/input files are never
+             clobbered
+  --no-write-overlay  deny undeclared writes in the working dir instead of
+             redirecting them to an overlay
   --overlay-dir <dir>  location for the write-overlay backing store (a
-             per-invocation subdir is created under it); default: %TMP%
+             per-invocation subdir is created under it); default: parent dir of
+             -S <file> when outside -W, else %TMP%
   -D <file>  write launcher diagnostics to a file
   --trace <file>  write a per-access report (from the sandbox DLL) to a file
   -S <file>  write child resource-usage statistics (protobuf) to a file
@@ -233,16 +239,22 @@ BazelSandbox [option...] -- command [arg...]
 
 ### Policy model
 
-By default the sandbox makes the **entire file system read-only**, matching the
-default `linux-sandbox` ("the entire filesystem is made read-only"): reads are
-**not** confined to declared inputs, and only **writes** are restricted. The tool
-being launched is granted read access automatically. Callers then open up
-exactly the paths an action needs to **write**:
+By default `BazelSandbox` runs in **hermetic input-filtering + write-overlay
+mode** (`--filter-inputs --write-overlay`), so an uncustomized backend-agnostic
+Bazel `windows-sandbox` runner gets full `linux-sandbox` / RBE isolation out of
+the box without passing Detours-specific flags:
 
-* `-r <path>` grants read-only access to a file or directory subtree. (Redundant
-  in the default permissive mode, where reads are already allowed; required under
-  `-H`/`--filter-inputs`.)
-* `-w <path>` grants read-write access.
+* Outside the working directory (`-W`), the file system is **read-only** so
+  system DLLs and toolchains work without enumerating `C:\Windows`, while writes
+  outside `-w` are denied.
+* Inside `-W`, reads are **denied and masked (`NOT_FOUND`) by default** unless
+  granted via `-r` or `-w`, and undeclared writes inside `-W` are redirected to
+  a process-private write-overlay backing store.
+* Pass `--permissive --no-write-overlay` if you want a traditional read-only
+  filesystem wrapper where reads inside `-W` are unconfined and undeclared
+  writes fail with `ACCESS_DENIED`.
+* `-r <path>` grants read-only access to a file or directory subtree.
+* `-w <path>` grants read-write access in place.
 * `-b <path>` blocks a file or directory subtree (overrides read access too).
 * **Output parent directories** are handled automatically, with no CLI flag: for
   each `-w` (output) path the launcher derives its parent-directory chain (below
@@ -251,23 +263,22 @@ exactly the paths an action needs to **write**:
   while each directory's subtree stays denied (undeclared files inside remain
   hidden and unwritable). This mirrors `linux-sandbox`, which pre-creates output
   parent dirs in its writable execroot and likewise has no output-dir flag.
-* `-H` switches to **hermetic reads**: the working directory is denied by
-  default, so only `-r`/`-w` inputs are readable. This is the Windows analog of
-  Bazel's `--experimental_use_hermetic_linux_sandbox` and enforces read
-  hermeticity for Goal-2 builds. Writes are confined to `-w` in both modes.
+* `-H` / `--no-filter-inputs` / `--permissive` / `--no-write-overlay` let direct
+  CLI callers and unit tests select each enforcement axis independently.
 
 Scopes are hierarchical and later/more-specific scopes override broader ones, so
 e.g. `-w outdir -b outdir\secret.txt` makes `outdir` writable while keeping
 `secret.txt` inaccessible.
 
-### Input filtering (`--filter-inputs`) — the `windows-sandbox` default
+### Input filtering (`--filter-inputs`) and write overlay (`--write-overlay`)
 
 The Bazel `windows-sandbox` spawn strategy runs actions **in place in the real
-execroot** (there is no throwaway symlink forest, unlike `linux-sandbox`) and
-passes `--filter-inputs` on every spawn. This turns the sandbox **subtractive**
-so that it reaches the same practical isolation as **hermetic `linux-sandbox` /
-remote execution (RBE)** — where only *declared* inputs are visible — without
-building any virtual filesystem:
+execroot** (there is no throwaway symlink forest, unlike `linux-sandbox`) using
+only standard `windows-sandbox` flags. Because `--filter-inputs` and
+`--write-overlay` are enabled by default in `BazelSandbox.exe`, every spawn is
+**subtractive** and reaches the same practical isolation as **hermetic
+`linux-sandbox` / remote execution (RBE)** — where only *declared* inputs are
+visible — without building an execroot symlink tree per action:
 
 * `--filter-inputs` implies `-H` (execroot denied by default; only `-r`/`-w`
   grants are visible) and additionally makes undeclared inputs **invisible**:

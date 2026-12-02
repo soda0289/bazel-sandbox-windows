@@ -107,6 +107,57 @@ Set-Content -LiteralPath (Join-Path $ws 'MODULE.bazel') 'module(name = "sbx_e2e"
 Set-Content -LiteralPath (Join-Path $ws 'a.txt') 'declared-input-content'
 Set-Content -LiteralPath (Join-Path $ws 'b.txt') 'UNDECLARED-secret-content'
 @'
+def _symlink_bundle_impl(ctx):
+    # Reproduce aspect_rules_js / pnpm virtual-store layout in bazel-out:
+    # a TreeArtifact directory (vstore/pkg) + a sibling declare_symlink
+    # (vstore/peer_pkg -> ../peer_store/peer) mapped together into a test's
+    # runfiles tree. When the test resolves vstore/pkg/entry.txt via realpath
+    # out of .runfiles into bazel-out/.../bin/vstore/pkg/entry.txt and walks up
+    # to sibling bazel-out/.../bin/vstore/peer_pkg/peer.txt, windows-sandbox
+    # must grant the backing declare_symlink path in bazel-out as well as the
+    # .runfiles link path.
+    pkg_dir = ctx.actions.declare_directory("vstore/pkg")
+    peer_target = ctx.actions.declare_directory("peer_store/peer")
+    win_pkg = pkg_dir.path.replace("/", "\\")
+    win_peer = peer_target.path.replace("/", "\\")
+    ctx.actions.run(
+        outputs = [pkg_dir, peer_target],
+        executable = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        arguments = [
+            "-NoProfile",
+            "-Command",
+            "New-Item -ItemType Directory -Force -Path '%s','%s' | Out-Null; Set-Content -LiteralPath '%s\\entry.txt' -Value 'entry-ok'; Set-Content -LiteralPath '%s\\peer.txt' -Value 'peer-dep-content'" % (
+                win_pkg, win_peer, win_pkg, win_peer,
+            ),
+        ],
+    )
+    peer_link = ctx.actions.declare_symlink("vstore/peer.txt")
+    ctx.actions.symlink(output = peer_link, target_path = "../peer_store/peer/peer.txt")
+
+    runner = ctx.actions.declare_file(ctx.label.name + ".bat")
+    script = (
+        "@echo off\r\n" +
+        "powershell.exe -NoProfile -Command \"" +
+        "$root = if ($env:RUNFILES_DIR) { Join-Path $env:RUNFILES_DIR '_main' } elseif ($env:TEST_SRCDIR) { Join-Path $env:TEST_SRCDIR '_main' } else { '.' }; " +
+        "$pkgItem = Get-Item -LiteralPath (Join-Path $root 'vstore\\pkg'); " +
+        "$resolvedPkg = if ($pkgItem.Target) { [string]($pkgItem.Target | Select-Object -First 1) } else { $pkgItem.FullName }; " +
+        "if ($resolvedPkg -notmatch 'bazel-out') { Write-Error ('Expected bazel-out realpath, got: ' + $resolvedPkg); exit 2 }; " +
+        "$vstoreDir = Split-Path -Parent $resolvedPkg; " +
+        "$peer = [System.IO.File]::ReadAllText((Join-Path $vstoreDir 'peer.txt')); " +
+        "if ($peer -notmatch 'peer-dep-content') { exit 1 }\"\r\n"
+    )
+    ctx.actions.write(output = runner, content = script, is_executable = True)
+    runfiles = ctx.runfiles(files = [pkg_dir, peer_link, peer_target])
+    return [DefaultInfo(executable = runner, runfiles = runfiles)]
+
+symlink_runfiles_test = rule(
+    implementation = _symlink_bundle_impl,
+    test = True,
+)
+'@ | Set-Content -LiteralPath (Join-Path $ws 'defs.bzl')
+@'
+load(":defs.bzl", "symlink_runfiles_test")
+
 # good declares a.txt as an input; bad reads b.txt WITHOUT declaring it.
 # baseline is a distinct action (own output) that also reads the undeclared b.txt,
 # used only to prove b.txt is reachable under --spawn_strategy=local. It must be a
@@ -146,10 +197,23 @@ genrule(
     outs = ["overlay.out"],
     cmd_bat = "echo overlay-scratch> scratch_undeclared.txt && type a.txt > $@",
 )
+
+# tmp_isolated verifies TMP, TEMP, and TMPDIR are isolated to <sandboxPath>\work
+# instead of leaking the client environment's %TMP%/%TEMP%.
+genrule(
+    name = "tmp_isolated",
+    srcs = ["a.txt"],
+    outs = ["tmp_isolated.out"],
+    cmd_bat = "(echo TMP=%TMP%& echo TEMP=%TEMP%& echo TMPDIR=%TMPDIR%& echo ok> \"%TMP%\\probe.tmp\") > $@",
+)
+
+symlink_runfiles_test(
+    name = "symlink_runfiles",
+)
 '@ | Set-Content -LiteralPath (Join-Path $ws 'BUILD.bazel')
 
 # --- Helpers ----------------------------------------------------------------
-$startup = @("--output_user_root=$OutputUserRoot")
+$startup = @("--output_user_root=$OutputUserRoot", '--windows_enable_symlinks')
 if ($HostJvmArgs) { $startup += "--host_jvm_args=$HostJvmArgs" }
 $sbxFlags = @(
     '--spawn_strategy=windows-sandbox',
@@ -161,7 +225,7 @@ function Invoke-Bazel {
     param([string[]]$BuildArgs)
     Push-Location $ws
     try {
-        $out = & $Bazel @startup @BuildArgs 2>&1 | Out-String
+        $out = & $Bazel @startup @BuildArgs '--enable_runfiles=yes' '--repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1' 2>&1 | Out-String
         return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
     } finally { Pop-Location }
 }
@@ -229,6 +293,37 @@ try {
     } else {
         Fail 'undeclared write redirected into overlay (--write-overlay engaged)' "exit $($ov.Code)"
         Write-Host $ov.Output
+    }
+
+    # 5) tmp_isolated under windows-sandbox must isolate TMP/TEMP/TMPDIR to
+    #    ...\sandbox\windows-sandbox\<id>\work rather than leaking client %TMP%.
+    Write-Host "-- //:tmp_isolated under windows-sandbox (expect isolated <sandboxPath>\work TMP)"
+    $tmpRes = Invoke-Bazel (@('build', '//:tmp_isolated') + $sbxFlags)
+    if ($tmpRes.Code -eq 0) {
+        $tmpOutFile = Get-ChildItem -Path (Join-Path $ws 'bazel-bin') -Filter 'tmp_isolated.out' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $tmpText = if ($tmpOutFile) { Get-Content -LiteralPath $tmpOutFile.FullName -Raw } else { '' }
+        if ($tmpText -match 'TMP=.*\\sandbox\\windows-sandbox\\\d+\\work' -and
+            $tmpText -match 'TEMP=.*\\sandbox\\windows-sandbox\\\d+\\work' -and
+            $tmpText -match 'TMPDIR=.*\\sandbox\\windows-sandbox\\\d+\\work') {
+            Pass 'TMP/TEMP/TMPDIR isolated to <sandboxPath>\work'
+        } else {
+            Fail 'TMP/TEMP/TMPDIR isolated to <sandboxPath>\work' "unexpected env output: $tmpText"
+        }
+    } else {
+        Fail 'TMP/TEMP/TMPDIR isolated to <sandboxPath>\work' "exit $($tmpRes.Code)"
+        Write-Host $tmpRes.Output
+    }
+
+    # 6) symlink_runfiles_test under windows-sandbox must grant both the .runfiles
+    #    symlink path and the backing bazel-out declare_symlink artifact when a
+    #    consumer resolves realpath out of .runfiles into bazel-out.
+    Write-Host "-- //:symlink_runfiles under windows-sandbox (expect backing declare_symlink readable)"
+    $symRes = Invoke-Bazel (@('test', '//:symlink_runfiles', '--test_output=errors') + $sbxFlags)
+    if ($symRes.Code -eq 0 -and $symRes.Output -match 'windows-sandbox') {
+        Pass 'declare_symlink backing artifact in bazel-out readable via runfiles realpath'
+    } else {
+        Fail 'declare_symlink backing artifact in bazel-out readable via runfiles realpath' "exit $($symRes.Code)"
+        Write-Host $symRes.Output
     }
 
     $summary = "$script:Passed passed, $script:Failed failed"

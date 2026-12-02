@@ -115,7 +115,7 @@ TEST_F(EnforceTest, LongPathAwareChild) {
     // Drive the launcher directly with probe_lpa as the target.
     auto runLpa = [&](const std::vector<std::wstring>& sandboxArgs,
                       const std::vector<std::wstring>& probeArgs) {
-        std::vector<std::wstring> a = {L"-H"};
+        std::vector<std::wstring> a = {L"-H", L"--no-filter-inputs", L"--no-write-overlay"};
         for (auto& s : sandboxArgs) a.push_back(s);
         a.push_back(L"--");
         a.push_back(ProbeLpaPath());

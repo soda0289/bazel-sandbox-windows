@@ -218,7 +218,7 @@ forest.
   `-w` output preserved, pre-existing undeclared file preserved, scratch preserved
   under `-D`.
 
-### A8. Concurrent actions collide on a fixed-name undeclared file in the shared in-place execroot — OPEN
+### A8. Concurrent actions collide on a fixed-name undeclared file in the shared in-place execroot — RESOLVED (write-overlay)
 
 * **Symptom:** `goyacc` fails under `windows-sandbox` with
   `error creating y.output: open y.output: Access is denied.`
@@ -308,7 +308,19 @@ forest.
     (which recommends the build-scoped created-set (a) now, and — only against a
     demonstrated need — a full write-redirection overlay rather than the
     placeholder/junction shortcuts it evaluates and rejects).
-* **Status:** Open. Tracked as a P1 gap below.
+* **Status:** RESOLVED via fix direction **(c)**, the per-action write-overlay.
+  The `windows-sandbox` runner now runs every action with `--write-overlay` +
+  `--overlay-dir` (`setFilterInputs(true).setWriteOverlay(true)` in the integration
+  patch), i.e. a **throwaway per-action backing store**. Undeclared cwd writes such
+  as `goyacc`'s `y.output` are redirected into *that action's private overlay*, so
+  two concurrent actions never share a real execroot path and the cross-action
+  no-clobber collision described above cannot occur — this is the "it *is* a
+  throwaway execroot" option that also generalizes A7/B2. Verified end to end by the
+  overlay work: the JavaBuilder `_javac` and `unzip` `tool_jdk.NNNN` scratch-dir
+  creations and the jlink-runtime-in-overlay exec all build green under the overlay
+  binary (the earlier whole-tree `_javac`/`tool_jdk` denials were a **stale
+  `bazel-dev.exe` that predated the `--write-overlay` runner wiring**, not an engine
+  bug). See [`design/detours-write-overlay-vfs.md`](design/detours-write-overlay-vfs.md).
 
 ---
 
@@ -465,32 +477,35 @@ Ordered by impact on the two goals. **P0** = blocks real builds (Goal 1); **P1**
 P0 items — Goal-1 (nothing that reads under default linux-sandbox is wrongly
 denied) is met on every repo smoke-tested to date.
 
-1. **P1 - A8: concurrent actions collide on fixed-name undeclared scratch.** In the
-   shared in-place execroot, two parallel actions writing the same undeclared cwd
-   path (e.g. `goyacc`'s `y.output`) can hit an `ERROR_ACCESS_DENIED` no-clobber
-   denial. Fix by **build provenance**: share the created-set across all
-   `BazelSandbox.exe` of one build and allow writing/deleting a pre-existing cone
-   path only if some action created it this build (never by "declared vs.
-   undeclared" — that would allow clobbering/deleting real undeclared source); or
-   move to a per-action write overlay (see §6 of
-   `comparison/linux-sandbox-comparison.md`). See A8.
-2. **P1 - B2: junction-in-`-w` write escape.** Resolve write targets through
+1. **P1 - B2: junction-in-`-w` write escape.** Resolve write targets through
    reparse points before allowing, or refuse writes that traverse an untrusted
    junction inside a writable scope. Applies in **all** modes (writes are always
    confined, independent of the read mode). **Test:** `enforce_limitations`
    (reparse-escape case).
-3. **P2 - B3: 8.3 short-name / non-ASCII case `-b` bypass.** Canonicalize paths
+2. **P2 - B3: 8.3 short-name / non-ASCII case `-b` bypass.** Canonicalize paths
    (expand short names, normalize case-fold) before matching block entries.
    **Test:** `enforce_limitations` (short-name / non-ASCII cases).
-4. **P2 - B5: detour the raw NT attribute syscalls. — DONE.**
+3. **P2 - B5: detour the raw NT attribute syscalls. — DONE.**
    `Detoured_NtQueryAttributesFile` / `Detoured_NtQueryFullAttributesFile` now hook
    the handle-less `ntdll` attribute probes (shared `DetoursNtQueryAttributesCommon`),
    mirroring the `GetFileAttributesExW` reverse-map + denial masking. Motivated by
    the `LoadLibrary` loader probe; covered by `OverlayRelativeLoadLibraryWorks`.
    See B5 above.
-5. **P2 - >260 raw-path child truncation.** Child-side (CRT truncates the raw
+4. **P2 - >260 raw-path child truncation.** Child-side (CRT truncates the raw
    path before the engine sees it); not an engine bug. Kept as a `Note-Exit`.
    Only actionable by encouraging long-path-aware manifests in child tools.
+
+Recently resolved (moved off this list):
+
+* **A8 - concurrent fixed-name undeclared scratch collision — closed by the
+  per-action write-overlay.** The runner runs every action with `--write-overlay` +
+  `--overlay-dir` (a throwaway per-action backing store), so undeclared cwd writes
+  (e.g. `goyacc`'s `y.output`) are redirected into that action's private overlay and
+  two concurrent actions never share a real execroot path. This is fix direction
+  (c) — "it *is* a throwaway execroot" — which also subsumes A7/B2. The earlier
+  whole-tree `_javac`/`tool_jdk` write denials were traced to a **stale
+  `bazel-dev.exe` predating the `--write-overlay` wiring**, not an engine gap. See
+  A8.
 
 Recently resolved (moved off this list):
 
