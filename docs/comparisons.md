@@ -37,21 +37,21 @@ Two distinct Windows sandboxing architectures have been built for Bazel's `windo
 | Flag | `linux-sandbox` Behavior | `BazelSandbox.exe` Behavior | Status |
 |------|--------------------------|-----------------------------|--------|
 | `-W <dir>` | Working directory (`chdir`) | Sets child working directory (`execroot`) and anchors `-H` / `--filter-inputs` / `--write-overlay` | **Implemented** |
-| `-T <sec>` | `SIGALRM` -> `SIGTERM` timeout | Job Object wait timeout | **Implemented** |
-| `-t <sec>` | Grace delay before `SIGKILL` | Polls Job active-process count up to `<sec>` before `TerminateJobObject` | **Implemented** |
+| `-T <sec>` | `SIGALRM` -> `SIGTERM` timeout | Root-process wait timeout (returns exit code `1` once `-T` expires) | **Implemented** |
+| `-t <sec>` | Grace delay before `SIGKILL` | Passively waits up to `<sec>` on the root child handle before `TerminateJobObject` + Job process-zero drain | **Implemented** |
 | `-l <file>` / `-L <file>` | Redirect stdout / stderr | Redirects child `hStdOutput` / `hStdError` (repairing invalid/null `hStdInput`) | **Implemented** |
 | `-w <path>` | Writable file or directory | In-place read/write grant + automatic output parent-dir creation | **Implemented** |
-| `-r <path>` | Read-only input grant (extension on Windows) | Grants `AllowRead | DeclaredInput` in FAM path trie | **Implemented** |
-| `-b <path>` | Inaccessible path | Grants `DenyAll` (overrides `-r` and `-w` at equal or broader specificity) | **Implemented** |
-| `-N` | New netns with `lo` up (loopback only) | Detours Winsock to allow `127.0.0.0/8`, `::1`, `localhost` only | **Implemented** |
+| `-r <path>` | Read-only input grant (extension on Windows) | Grants `AllowRead` + `DeclaredInput` in FAM path trie | **Implemented** |
+| `-b <path>` | Inaccessible path | Grants `Policy_ExplicitBlock` (overrides `-r` and `-w` at equal or broader specificity) | **Implemented** |
+| `-N` | New netns with `lo` up (loopback only) | Detours Winsock outbound destinations/DNS to `127.0.0.0/8`, `::1`, `localhost` | **Implemented** |
 | `-n` | New netns with `lo` down (no network) | Blocks all Winsock calls + blocks `\Device\Afd` in `NtCreateFile` | **Implemented** |
 | `-D <file>` | Write debug logs to `<file>` | Writes resolved config, scopes, exit code, and deduplicated `denied accesses` summary | **Implemented** |
 | `-S <file>` | Write `ExecutionStatistics` protobuf | Writes `ExecutionStatistics` protobuf from Win32 Job Object accounting | **Implemented** |
 | `@<file>` | Response-file expansion | Expands UTF-8 newline-separated options prior to `--` | **Implemented** |
-| *(default)* | Symlink farm hides undeclared inputs; scratch writes discarded | `--filter-inputs` masks undeclared inputs as `NOT_FOUND`; `--write-overlay` isolates scratch writes to `_w\` | **Implemented** |
+| *(default)* | Symlink farm hides undeclared inputs; scratch writes discarded | `--filter-inputs` masks undeclared inputs as `NOT_FOUND`; `--write-overlay` isolates scratch writes to `bzlsbx-*\overlay` | **Implemented** |
 | `-M` / `-m` | Bind-mount source to target | Not implemented (`WindowsSandboxedSpawnRunner.canExec` declines path-mapped spawns) | **N/A (in-place)** |
 | `-U` / `-R` / `-H` (hostname) | UID/GID userns & UTS hostname faking | Linux namespace primitives with no Win32 user-mode equivalent | **N/A on Windows** |
-| `-i` | `SETSID` / block terminal `TIOCSTI` | Child runs with detached/repaired console handles under Job Object | **Equivalent** |
+| `-i` | Forward `SIGINT` to child as `SIGTERM` | Not implemented (unrecognized flag on Windows) | **Unsupported** |
 
 ---
 

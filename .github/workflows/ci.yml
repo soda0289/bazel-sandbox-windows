@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       full_e2e:
-        description: "Run heavy language-SDK hermetic E2E modules (python, go, java, dotnet)"
+        description: "Run extended language-SDK hermetic E2E modules (msys2, python, nodejs, go, java, dotnet)"
         type: boolean
         default: false
 
@@ -23,7 +23,7 @@ jobs:
   build-and-test:
     name: Build & Enforcement Suite (Windows x64)
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.full_e2e && 60 || 25 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,9 +32,10 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command bazel -ErrorAction SilentlyContinue)) {
-            $dest = "$RUNNER_TEMP\bazelbin"
+            $dest = Join-Path $env:RUNNER_TEMP "bazelbin"
             New-Item -ItemType Directory -Force -Path $dest | Out-Null
             Invoke-WebRequest -Uri "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-windows-amd64.exe" -OutFile "$dest\bazel.exe"
+            $env:PATH = "$dest;$env:PATH"
             Add-Content -Path $env:GITHUB_PATH -Value $dest
           }
           bazel --version
@@ -50,13 +51,13 @@ jobs:
             bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-
             bazel-win-
 
-      - name: Build BazelSandbox and DetoursServices.dll
+      - name: Build release binaries (-c opt)
         shell: pwsh
         run: |
-          bazel --output_user_root=C:/b build `
+          bazel --output_user_root=C:/b build -c opt `
             --repository_cache=$env:BAZEL_REPO_CACHE `
             --disk_cache=$env:BAZEL_DISK_CACHE `
-            //...
+            //:BazelSandbox //:DetoursServices.dll
 
       - name: Run unit and enforcement test suites
         shell: pwsh
@@ -70,7 +71,7 @@ jobs:
       - name: Stage release binaries
         shell: pwsh
         run: |
-          $binDir = (bazel --output_user_root=C:/b info bazel-bin).Trim()
+          $binDir = (bazel --output_user_root=C:/b info -c opt bazel-bin).Trim()
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "$binDir\BazelSandbox.exe" dist\
           Copy-Item "$binDir\DetoursServices.dll" dist\
@@ -109,7 +110,7 @@ jobs:
         shell: pwsh
         run: |
           $env:USE_BAZEL_VERSION = (Get-Content .bazelversion -Raw).Trim()
-          foreach ($mod in @('msys2', 'python', 'go', 'java', 'dotnet')) {
+          foreach ($mod in @('msys2', 'python', 'nodejs', 'go', 'java', 'dotnet')) {
             Write-Host "=== Running extended E2E module: $mod ==="
             Push-Location "tests\e2e\$mod"
             try {

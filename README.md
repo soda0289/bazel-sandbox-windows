@@ -6,8 +6,8 @@ A zero-admin, user-mode Windows process sandbox for [Bazel](https://bazel.build/
 
 * **Hermetic read isolation (`--filter-inputs`, default on):** Undeclared files in the Bazel `execroot` return `ERROR_FILE_NOT_FOUND` / `STATUS_OBJECT_NAME_NOT_FOUND` and are stripped from directory listings, matching `linux-sandbox` and remote execution.
 * **Copy-on-write scratch isolation (`--write-overlay`, default on):** Undeclared scratch writes inside the working directory are transparently redirected to a private per-action overlay directory and discarded on exit — concurrent actions never collide or pollute `execroot`.
-* **Network isolation (`-N` / `-n`):** Enforces Bazel's `block-network` / `--sandbox_default_allow_network=false` policies across Winsock2 (`ws2_32.dll`) and raw `\Device\Afd` socket creation.
-* **Process-tree & Job containment:** Automatically propagates Detours hooks and shared overlay state across child/grandchild `CreateProcess*` trees, collects tree-wide CPU/RAM/I/O protobuf metrics (`-S`), and terminates lingering descendants via a kill-on-close Job Object.
+* **Network isolation (`-N` / `-n`):** Enforces Bazel's `block-network` / `--sandbox_default_allow_network=false` policies across Winsock2 (`ws2_32.dll` destination/DNS filtering under `-N`, plus raw `\Device\Afd` socket creation blocking under `-n`).
+* **Process-tree & Job containment:** Automatically propagates Detours hooks and shared overlay state across `CreateProcessW`/`CreateProcessA` child trees, collects tree-wide CPU/RAM/I/O protobuf metrics (`-S`), and terminates lingering descendants via a kill-on-close Job Object.
 * **Actionable diagnostics (`-D` / `--trace`):** Emits a deduplicated, human-readable denial summary under Bazel's `--sandbox_debug` so missing `deps` / `data` declarations are obvious in seconds.
 
 ---
@@ -27,7 +27,7 @@ A zero-admin, user-mode Windows process sandbox for [Bazel](https://bazel.build/
 git clone https://github.com/soda0289/bazel-sandbox-windows.git
 cd bazel-sandbox-windows
 
-bazel build //:BazelSandbox //:DetoursServices.dll
+bazel build -c opt //:BazelSandbox //:DetoursServices.dll
 
 # Install both binaries side-by-side in a stable directory:
 New-Item -ItemType Directory -Force -Path C:\tools\bazel-sandbox | Out-Null
@@ -94,9 +94,11 @@ startup --windows_enable_symlinks
 build:windows --enable_runfiles
 
 # Activate windows-sandbox for build & test spawns.
+# Use 'worker,windows-sandbox,local' to keep persistent workers fast while sandboxing
+# non-worker spawns, or 'windows-sandbox,local' to force one-shot sandboxes everywhere.
 build:windows --experimental_use_windows_sandbox=yes
 build:windows --experimental_windows_sandbox_path=C:/tools/bazel-sandbox/BazelSandbox.exe
-build:windows --spawn_strategy=windows-sandbox,worker,local
+build:windows --spawn_strategy=worker,windows-sandbox,local
 
 # Optional: block external network access by default (allow only targets tagged 'requires-network').
 # build:windows --nosandbox_default_allow_network
@@ -166,7 +168,7 @@ Core Bazel windows-sandbox flags:
   -t <seconds>          Grace period before force-kill after timeout
   -l <file>             Redirect child stdout to <file>
   -L <file>             Redirect child stderr to <file>
-  -N                    Allow loopback network only (127.0.0.0/8, ::1, localhost)
+  -N                    Allow loopback destinations/localhost DNS only (Winsock)
   -n                    Block all network access (Winsock + raw \Device\Afd)
   -D <file>             Write launcher config + deduplicated denial summary
   -S <file>             Write ExecutionStatistics protobuf (CPU, peak memory, I/O)
@@ -178,7 +180,7 @@ Isolation & diagnostic extensions:
   --write-overlay       Redirect undeclared writes in -W to private overlay (default: ON)
   --no-write-overlay    Fail undeclared writes in -W with ACCESS_DENIED
   --overlay-dir <dir>   Parent directory for per-run write-overlay backing store
-  -H                    Hermetic execroot reads without directory masking (default: ON)
+  -H                    Hermetic execroot reads (default: ON; pass -H --no-filter-inputs for ACCESS_DENIED mode)
   --permissive          Allow unconfined reads inside -W (legacy read-only FS mode)
   --trace <file>        Append per-access UTF-16LE ALLOW/DENY trace across child tree
 ```
@@ -189,7 +191,7 @@ When Bazel runs with `--sandbox_debug` (passing `-D debug.out`), `BazelSandbox.e
 
 ```text
 denied accesses (2 unique, 3 total):
-  DENY READ CreateFileW D:\repo\execroot\_main\pkg\undeclared_header.h (err=2) (x2)
+  DENY READ CreateFile D:\repo\execroot\_main\pkg\undeclared_header.h (err=2) (x2)
   DENY NET connect 93.184.216.34:443 (err=10013)
 ```
 

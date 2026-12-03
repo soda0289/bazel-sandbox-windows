@@ -11,7 +11,7 @@ Welcome to the `bazel-sandbox-windows` technical documentation. This directory c
 * **[`integration/README.md`](../integration/README.md)** — Step-by-step instructions for compiling **Bazel 9 LTS** (`bazel-9-windows-sandbox.patch`) or **Bazel 10** (`bazel-10-windows-sandbox.patch`), wiring custom Bazel binaries into **Bazelisk** (`USE_BAZEL_VERSION` & `tools\bazel.bat`), and configuring `.bazelrc`.
 
 ### 2. Architecture & Internals
-* **[`architecture.md`](architecture.md)** — **Software Architect reference.** Covers the subtractive in-place isolation model, module decomposition, 6-stage action lifecycle, binary `FileAccessManifest` FNV-1 path trie, `--filter-inputs` (`NOT_FOUND` masking, `DeclaredInput` `0x2000` junction rescue, `NtQueryDirectoryFile` compaction), `--write-overlay` CoW VFS, cross-process shared-memory state, and `/MT` release CRT invariants.
+* **[`architecture.md`](architecture.md)** — **Software Architect reference.** Covers the subtractive in-place isolation model, module decomposition, 6-stage action lifecycle, binary `FileAccessManifest` FNV-1 path trie, `--filter-inputs` (`NOT_FOUND` masking, `DeclaredInput` `0x2000` junction rescue, `NtQueryDirectoryFile` compaction), `--write-overlay` CoW VFS, cross-process file-append reporting, and `/MT` CRT invariants.
 * **[`hooked-functions.md`](hooked-functions.md)** — Complete module-by-module reference of all **82 intercepted Windows APIs** (`ntdll.dll`, `kernel32.dll` / `kernelbase.dll`, and `ws2_32.dll`).
 * **[`vendor/PROVENANCE.md`](../vendor/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit lineage, vendored file map, and post-fork dead-code pruning record.
 

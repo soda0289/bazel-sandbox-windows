@@ -27,15 +27,11 @@ Notes on the count:
   2 (`ZwCreateFile`, `ZwOpenFile`) are attached only when their `ntdll.dll` export
   address differs from `NtCreateFile` / `NtOpenFile` (avoiding a redundant
   double-trampoline hop on standard Windows where `Zw*` and `Nt*` alias the same
-  stub); and 2 more (`GetFileInformationByName`, `CopyFile2`) are resolved
-  dynamically with `GetProcAddress` and hooked when present (preferring
-  `kernelbase.dll` and falling back to `kernel32.dll`).
+  stub); and 2 more (`GetFileInformationByName` in `kernelbase.dll`, and `CopyFile2`
+  in `kernelbase.dll` with fallback to `kernel32.dll`) are resolved dynamically with
+  `GetProcAddress` and hooked when present.
 * Under `-N` (loopback-only) or `-n` (block all network), `src/network_detours.cpp`
   additionally hooks 15 Winsock entry points in `ws2_32.dll`.
-* **WinDbg exception:** only the four `CreateProcess*` hooks are installed when the
-  host process is WinDbg (`GetProcessKind() == WinDbg`); all file hooks below are
-  skipped in that case so the debugger is not disturbed. Child processes are still
-  detoured.
 
 The ANSI (`*A`) variants that take a path input generally widen their arguments and
 delegate to the corresponding wide (`*W`) hook, inheriting all policy / overlay /
@@ -48,8 +44,10 @@ the wide hook and convert the result back with `WideCharToMultiByte`. See
 
 ## `ntdll.dll` — native syscall layer (10)
 
-These sit *beneath* the Win32 wrappers and are the real enforcement backstop:
-direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here.
+These sit *beneath* the Win32 wrappers and act as the native export backstop:
+`ntdll.dll` callers, the CRT, and internal `kernelbase` paths funnel here (note:
+deliberately hostile code executing inline `syscall` instructions directly in user
+space bypasses `ntdll` exports; see Trust Model in `README.md`).
 
 | Function | Role in the sandbox |
 | --- | --- |
@@ -59,7 +57,7 @@ direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here
 | `ZwOpenFile` | `Zw` alias of `NtOpenFile`; attached only if its `ntdll` stub address differs from `NtOpenFile`. |
 | `NtQueryAttributesFile` | Handle-less native attribute probe: masks undeclared inputs as `NOT_FOUND` under `--filter-inputs`. |
 | `NtQueryFullAttributesFile` | As above, full-attribute variant. |
-| `NtQueryDirectoryFile` | Directory enumeration backstop: applies the enumeration input filter (`ApplyEnumerationFilterNt`) and the write-overlay splice (`InsertOverlayEntries`). This is where **all** `FindFirst/FindNext` enumeration is actually virtualized. |
+| `NtQueryDirectoryFile` | Directory enumeration backstop: applies the enumeration input filter (`ApplyEnumerationFilterNt`) and the write-overlay splice (`InsertOverlayEntries`) alongside the Win32 `FindFirstFileExW` / `FindNextFileW` hooks. |
 | `NtQueryDirectoryFileEx` | Modern enumeration successor; same filter + overlay-splice logic. |
 | `NtClose` | Handle-tracking teardown: keeps the handle→overlay map consistent when tracked handles close (see the `Detoured_NtClose` comment in the source). |
 | `ZwSetInformationFile` | Rename / delete-on-close (`FILE_RENAME_INFORMATION`, `FILE_DISPOSITION`): enforces write policy and applies the overlay redirect to the rename target. |
@@ -72,10 +70,10 @@ direct-syscall callers, the CRT, and internal `kernelbase` paths all funnel here
 
 | Function | Role |
 | --- | --- |
-| `CreateProcessW` | Injects the DetoursServices DLL into the child (propagating the sandbox), enforces policy on the image path, and applies the overlay working-directory redirect. **Always hooked** (even under WinDbg). |
-| `CreateProcessA` | Widens + delegates to the wide path. |
-| `CreateProcessAsUserW` | As `CreateProcessW` for the token-launch variant. |
-| `CreateProcessAsUserA` | Widens + delegates. |
+| `CreateProcessW` | Injects `DetoursServices.dll` + FAM payload into the child (propagating the sandbox), enforces policy on the image path, fails closed on 32-bit children, and applies the overlay working-directory redirect. |
+| `CreateProcessA` | Widens + delegates to `CreateProcessW`. |
+| `CreateProcessAsUserW` | Attached as a passthrough to `Real_CreateProcessAsUserW` (privileged service token launches do not currently re-inject). |
+| `CreateProcessAsUserA` | Widens + delegates to `CreateProcessAsUserW` passthrough. |
 
 ### File open / create (2)
 
@@ -169,7 +167,7 @@ Attached by `src/network_detours.cpp` only when the manifest sets `NetworkLoopba
 | `WSAConnectByNameW` / `WSAConnectByNameA` / `WSAConnectByList` | Hostname/address-list connect variants; loopback-only under `-N`, blocked under `-n`. |
 | `sendto` / `WSASendTo` / `WSASendMsg` | Destination-addressed datagram sends; enforced identically to `connect`. |
 | `WSAIoctl` | Wraps `SIO_GET_EXTENSION_FUNCTION_POINTER` for `WSAID_CONNECTEX` (`ConnectEx`) and `WSAID_WSASENDMSG` (`WSASendMsg`) so extension pointers cannot bypass Winsock hooks. |
-| `bind` | Under `-N`, blocks binding explicit external interface addresses (allowing loopback and wildcard `INADDR_ANY`/`in6addr_any` for local server binding); under `-n`, blocks all binds. |
+| `bind` | Under `-N`, blocks binding explicit non-loopback unicast addresses while permitting loopback and wildcard `INADDR_ANY`/`in6addr_any` (note: `-N` filters outbound destinations/DNS rather than acting as a full inbound kernel network namespace); under `-n`, blocks all binds. |
 | `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` / `GetAddrInfoExA` / `gethostbyname` | Restricts name resolution to loopback literals / `localhost` under `-N` and blocks resolution under `-n`. |
 
 ---

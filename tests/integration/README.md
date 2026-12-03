@@ -44,7 +44,7 @@ Bazel + network/cert environment. They are **not** part of `bazel test //tests:a
 ## Running
 
 ```powershell
-pwsh tests/integration/sandbox-strategy-smoke.ps1 -Bazel <bazel-checkout>\bazel-bin\src\bazel-dev.exe
+pwsh tests/integration/sandbox-strategy-smoke.ps1 -Bazel C:\tmp\bazel-dev.exe
 ```
 
 Optional flags: `-Sandbox <BazelSandbox.exe>` (defaults to this repo's build),
@@ -83,10 +83,11 @@ per-action created-set model, two actions racing on that path collided: while ac
 A held its `y.output`, concurrent action B saw the file already on disk, absent from
 B's created-set, and the no-clobber guard denied it (`ERROR_ACCESS_DENIED`).
 
-The write-overlay model fixes this structurally — Bazel's
-`WindowsSandboxedSpawnRunner` creates a unique per-action temp dir and derives
-`overlayDir = <action-temp>/overlay`, so every action redirects its undeclared
-writes into a **private** overlay. The test launches two overlapping
+The write-overlay model fixes this structurally — `BazelSandbox.exe` allocates a
+unique per-invocation backing directory (`bzlsbx-<pid>-<tick>\overlay`, placed
+under `<sandboxPath>\` when Bazel passes `-S <sandboxPath>\stats.out`), so every
+action redirects its undeclared writes into a **private** overlay. The test
+launches two overlapping
 `BazelSandbox.exe` invocations that both create and briefly hold `y.output` in the
 same execroot root and asserts: both exit `0`, neither reports "Access is denied",
 the real execroot is untouched, and each `y.output` lands in its **own** overlay

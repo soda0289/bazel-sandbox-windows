@@ -34,26 +34,18 @@ All 10 test targets compile cleanly under MSVC `/W4 /WX` and execute serially (`
 
 ## 2. Tier 2: Multi-Ecosystem Hermetic E2E Suite (`tests/e2e/`)
 
-Each subdirectory under [`tests/e2e/`](../tests/e2e/README.md) is an independent Bzlmod workspace driven by the shared GoogleTest runner (`//tests/e2e:e2e_harness`). Every workspace verifies **7 sandbox properties** using real toolchain binaries rather than synthetic Win32 probes:
-
-1. **Declared input read + declared output write succeeds**
-2. **Undeclared sibling file read is masked (`ENOENT`)**
-3. **Directory listing inside `execroot` shows only declared inputs + overlay scratch**
-4. **Undeclared scratch writes inside `execroot` succeed via `--write-overlay` without mutating the real workspace**
-5. **Writes outside `execroot` (e.g. host temp/parent dirs not in `-w`) are denied**
-6. **External network access is blocked under `-N` while loopback (`127.0.0.1`) works**
-7. **Subprocess trees spawned by the runtime inherit full file + network policy**
+Each subdirectory under [`tests/e2e/`](../tests/e2e/README.md) is an independent Bzlmod workspace driven by the shared GoogleTest runner (`//tests/e2e:e2e_harness`). Together the 8 workspaces exercise real runtime/tool binaries across file-read masking, directory-enumeration filtering, `--write-overlay` CoW creation/copy-up/deletion/rename, CWD virtualization, child-process inheritance, and runtime network confinement:
 
 | Suite | Toolchain / Runtime Exercised |
 |-------|-------------------------------|
-| `tests/e2e/native` | MSVC `cl.exe` / `link.exe` C++ compilation & native binaries |
+| `tests/e2e/native` | Windows built-ins (`cmd.exe`, `findstr.exe`, `robocopy.exe`, `powershell.exe`) & native Win32/CRT processes |
 | `tests/e2e/coreutils` | Hermetic Rust `uutils/coreutils` (`ls`, `cp`, `mv`, `rm`, `cat`) |
 | `tests/e2e/msys2` | MSYS2 `bash.exe` pipelines, shell globs, and POSIX path translation (`cygpath`) |
-| `tests/e2e/python` | Hermetic `rules_python` interpreter (`os.listdir`, `pathlib`, `urllib`/`socket`, `subprocess`) |
-| `tests/e2e/nodejs` | Hermetic `rules_nodejs` (`fs.readdirSync`, upward `package.json` walk, `net`/`fetch`, child `node`) |
-| `tests/e2e/go` | Hermetic `rules_go` toolchain compilation + Go stdlib `os`/`net` runtime |
-| `tests/e2e/java` | Hermetic JDK (`Javac` + JVM `java.nio.file` & `Socket` tests) |
-| `tests/e2e/dotnet` | Hermetic `rules_dotnet` C# Roslyn `csc` compilation + CoreCLR runtime |
+| `tests/e2e/python` | Hermetic `rules_python` interpreter (`os.listdir`, `pathlib`, overlay CoW/rename, `subprocess`) |
+| `tests/e2e/nodejs` | Hermetic `rules_nodejs` (`fs.readdirSync`, upward `package.json` walk, `node_modules` symlink tree, child `node`) |
+| `tests/e2e/go` | Hermetic `rules_go` toolchain compilation + Go stdlib `os`/`filepath` runtime |
+| `tests/e2e/java` | Hermetic JDK (`java.nio.file` NIO2 probes, enumeration, overlay writes & subprocesses) |
+| `tests/e2e/dotnet` | Hermetic `rules_dotnet` CoreCLR runtime (`System.IO`, child spawns, and `-N`/`-n` socket isolation) |
 
 Run any E2E workspace with Bazelisk pinned to the repo's `.bazelversion`:
 
@@ -64,13 +56,13 @@ bazel test //... --test_output=errors
 Pop-Location
 ```
 
-> In GitHub Actions (`.github/workflows/ci.yml`), `native` and `coreutils` run automatically on every push/PR, and the full 8-ecosystem matrix can be triggered via `workflow_dispatch` (`full_e2e = true`).
+> In GitHub Actions (`.github/workflows/ci.yml`), `native` and `coreutils` run automatically on every push/PR, and all 8 E2E workspaces run when triggered via `workflow_dispatch` (`full_e2e = true`).
 
 ---
 
 ## 3. Tier 3: Differential Real-World Benchmarks (`tests/integration/smoke.ps1`)
 
-Unit and synthetic E2E tests only prove rules we thought to write. [`tests/integration/smoke.ps1`](../tests/integration/README.md) clones real open-source Bazel repositories and builds/tests identical target sets under both `--spawn_strategy=local` and `--spawn_strategy=windows-sandbox,local` (with `--experimental_local_lockfree_output=no` and `--experimental_ReuseSandboxDirectories=no`), classifying every target into four cells:
+Unit and synthetic E2E tests only prove rules we thought to write. [`tests/integration/smoke.ps1`](../tests/integration/README.md) clones real open-source Bazel repositories and builds identical target sets (`bazel build --keep_going`) across isolated output bases under both `--spawn_strategy=local` and `--spawn_strategy=windows-sandbox,local`, classifying every target via Bazel's Build Event Protocol JSON into four cells:
 
 * **`both-pass`:** Passes identically under `local` and `windows-sandbox`
 * **`both-fail`:** Pre-existing upstream Windows failure (unrelated to sandboxing)

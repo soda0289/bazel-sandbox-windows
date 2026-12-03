@@ -60,7 +60,7 @@ Getting a minimal probe binary to pass `allow`/`deny` unit tests was only step o
 * **How `--filter-inputs` solved all three:**
   * Undeclared reads inside `-W` return `NOT_FOUND` (`STATUS_OBJECT_NAME_NOT_FOUND`), making undeclared files indistinguishable from non-existent files.
   * `NtQueryDirectoryFile[Ex]` compacts directory buffers in place to strip undeclared entries before user code sees them.
-  * A dedicated `FileAccessPolicy_DeclaredInput` (`0x2000`) marker bit is stamped *only* on explicit `-r`/`-w` grants (never on the host OS baseline), allowing symlink/junction targets if and only if Bazel declared that target as an action input.
+  * A dedicated `FileAccessPolicy_DeclaredInput` (`0x2000`) marker bit is stamped *only* on explicit `-r`/`-w`/output-parent/tool grants (never on the host OS baseline), rescuing denied read-only opens inside `-W` that traverse symlinks or junctions if and only if Bazel declared the resolved target as an action input.
 
 ### Iteration 4: Write Confinement — From Created-Sets to `--write-overlay` VFS
 

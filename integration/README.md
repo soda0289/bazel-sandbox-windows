@@ -103,23 +103,25 @@ function bazel-sb {
 
 ### Pattern 2: Workspace `tools\bazel.bat` Wrapper (Automatic Per Repo)
 
-Whenever `<workspace>\tools\bazel.bat` (or `<workspace>\tools\bazel.exe`) exists, **Bazelisk automatically delegates to it** before consulting `.bazelversion` (unless `BAZELISK_SKIP_WRAPPER=true` is set). Drop this 2-line script into a workspace's `tools\bazel.bat` so every `bazel build` / `bazel test` in that workspace uses your patched binary transparently:
+Whenever `<workspace>\tools\bazel.bat` (or `<workspace>\tools\bazel.exe`) exists, **Bazelisk delegates execution to that wrapper** (after resolving `.bazelversion`, unless `BAZELISK_SKIP_WRAPPER=true` is set; keep `.bazelversion` set to a valid upstream version such as `9.2.0`). Drop this 2-line script into a workspace's `tools\bazel.bat` so every `bazel build` / `bazel test` in that workspace invokes your patched binary transparently:
 
 ```bat
 @echo off
 "C:\tools\bazel-sandbox\bazel-9.2.0-sandbox.exe" %*
 ```
 
-If you only want the patched binary when present on a developer's machine and graceful fallback to stock Bazelisk otherwise:
+If you only want the patched binary when present on a developer's machine and graceful fallback to stock Bazelisk otherwise (avoiding `if (...)` blocks so `%ERRORLEVEL%` is never expanded prematurely):
 
 ```bat
 @echo off
-if exist "C:\tools\bazel-sandbox\bazel-9.2.0-sandbox.exe" (
-  "C:\tools\bazel-sandbox\bazel-9.2.0-sandbox.exe" %*
-  exit /b %ERRORLEVEL%
-)
+if not exist "C:\tools\bazel-sandbox\bazel-9.2.0-sandbox.exe" goto :fallback
+"C:\tools\bazel-sandbox\bazel-9.2.0-sandbox.exe" %*
+exit /b %ERRORLEVEL%
+
+:fallback
 set BAZELISK_SKIP_WRAPPER=true
 bazel %*
+exit /b %ERRORLEVEL%
 ```
 
 ---
@@ -145,13 +147,13 @@ common:sandbox --enable_runfiles
 build:sandbox --experimental_use_windows_sandbox=yes
 build:sandbox --experimental_windows_sandbox_path=C:/tools/bazel-sandbox/BazelSandbox.exe
 
-# Strategy ordering:
-#   • 'windows-sandbox,worker,local' sandboxes non-worker actions while keeping
-#     persistent workers (e.g. Javac, TypeScript, Kotlin) fast, falling back to
-#     'local' only for targets marked 'no-sandbox' or path-mapped spawns.
-#   • Use 'windows-sandbox,local' if you want persistent-worker actions forced
-#     through one-shot sandboxes as well (useful for strict CI hermeticity checks).
-build:sandbox --spawn_strategy=windows-sandbox,worker,local
+# Strategy ordering (Bazel selects the FIRST capable strategy in the list):
+#   • 'worker,windows-sandbox,local' keeps persistent workers (e.g. Javac,
+#     TypeScript, Kotlin) fast while sandboxing all non-worker spawns, falling
+#     back to 'local' only for targets tagged 'no-sandbox'.
+#   • Use 'windows-sandbox,local' if you want worker-capable actions forced
+#     through one-shot sandboxes as well (strict CI hermeticity checks).
+build:sandbox --spawn_strategy=worker,windows-sandbox,local
 
 # Optional: strict offline hermeticity (blocks external internet access unless a
 # target or action carries the 'requires-network' tag; loopback remains allowed
