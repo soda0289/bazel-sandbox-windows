@@ -522,14 +522,16 @@ bool StageOverlayCopyFromReal(
     return true;
 }
 
-std::wstring ResolveOverlayOpenPath(
+OverlayOpenAction ResolveOverlayOpen(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,
-    DWORD dwCreationDisposition)
+    DWORD dwCreationDisposition,
+    std::wstring& backingOut)
 {
+    backingOut.clear();
     if (!ShouldRedirectToOverlay(policyResult))
     {
-        return std::wstring();
+        return OverlayOpenAction::PassThrough;
     }
 
     const std::wstring virtualPath(policyResult.GetTranslatedPathWithoutTypePrefix());
@@ -540,7 +542,7 @@ std::wstring ResolveOverlayOpenPath(
     std::wstring baseBacking = OverlayBackingPath(baseVirtual);
     if (baseBacking.empty())
     {
-        return std::wstring();
+        return OverlayOpenAction::PassThrough;
     }
     std::wstring backing = baseBacking + streamSuffix;
 
@@ -556,11 +558,33 @@ std::wstring ResolveOverlayOpenPath(
     {
         if (OverlayIsDirectory(realWidePath) && !hiddenByFilter)
         {
-            return std::wstring();
+            if (dwCreationDisposition == CREATE_NEW)
+            {
+                return OverlayOpenAction::PassThrough;
+            }
+            if ((dwDesiredAccess & (DELETE | WRITE_DAC | WRITE_OWNER)) != 0 ||
+                dwCreationDisposition == CREATE_ALWAYS ||
+                dwCreationDisposition == TRUNCATE_EXISTING)
+            {
+                return OverlayOpenAction::FailAccessDenied;
+            }
+            if (WantsWriteAccess(dwDesiredAccess))
+            {
+                EnsureBackingParentDirs(baseBacking);
+                CreateDirectoryW(baseBacking.c_str(), nullptr);
+                if (OverlayIsDirectory(baseBacking))
+                {
+                    backingOut = std::move(baseBacking);
+                    return OverlayOpenAction::Redirect;
+                }
+                return OverlayOpenAction::FailAccessDenied;
+            }
+            return OverlayOpenAction::PassThrough;
         }
         if (OverlayIsDirectory(baseBacking))
         {
-            return baseBacking;
+            backingOut = std::move(baseBacking);
+            return OverlayOpenAction::Redirect;
         }
     }
 
@@ -580,23 +604,17 @@ std::wstring ResolveOverlayOpenPath(
         {
             if (visibleRealExists)
             {
-                return std::wstring();
+                return OverlayOpenAction::PassThrough;
             }
         }
 
         // Non-creating disposition (OPEN_EXISTING / TRUNCATE_EXISTING) when the
         // target is absent from both the backing store and the visible lower tree:
-        // do NOT call EnsureBackingParentDirs (which would materialize phantom
-        // parent directories in the overlay on a guaranteed-to-fail DELETE/chmod
-        // open) and do NOT pass through to a filter-hidden real lower file.
+        // fail directly without materializing phantom parent directories in the
+        // overlay or relying on a synthetic filename.
         if ((dwCreationDisposition == OPEN_EXISTING || dwCreationDisposition == TRUNCATE_EXISTING) &&
             !backingExists && !visibleRealExists)
         {
-            std::wstring root(g_bazelWriteOverlayRoot);
-            while (!root.empty() && root.back() == L'\\') root.pop_back();
-            std::wstring extRoot = (root.compare(0, 2, L"\\\\") == 0)
-                ? (L"\\\\?\\UNC\\" + root.substr(2))
-                : (L"\\\\?\\" + root);
             bool parentVisible = false;
             const size_t vsep = baseVirtual.find_last_of(L'\\');
             const size_t bsep = baseBacking.find_last_of(L'\\');
@@ -612,10 +630,8 @@ std::wstring ResolveOverlayOpenPath(
                     : (L"\\\\?\\" + vParent);
                 if (OverlayIsDirectory(realParentWide))
                 {
-                    std::wstring srcRoot(g_bazelOverlaySourceRoot ? g_bazelOverlaySourceRoot : L"");
-                    while (!srcRoot.empty() && srcRoot.back() == L'\\') srcRoot.pop_back();
-                    if (!srcRoot.empty() &&
-                        CompareStringOrdinal(vParent.c_str(), -1, srcRoot.c_str(), -1, TRUE) == CSTR_EQUAL)
+                    if (!srcRootTrimmed.empty() &&
+                        CompareStringOrdinal(vParent.c_str(), -1, srcRootTrimmed.c_str(), -1, TRUE) == CSTR_EQUAL)
                     {
                         parentVisible = true;
                     }
@@ -629,8 +645,8 @@ std::wstring ResolveOverlayOpenPath(
                 }
             }
             return parentVisible
-                ? (extRoot + L"\\__bsx_nonexistent_leaf__")
-                : (extRoot + L"\\__bsx_nonexistent_dir__\\__bsx_leaf__");
+                ? OverlayOpenAction::FailFileNotFound
+                : OverlayOpenAction::FailPathNotFound;
         }
 
         EnsureBackingParentDirs(baseBacking);
@@ -641,18 +657,18 @@ std::wstring ResolveOverlayOpenPath(
 
         if (!backingExists && visibleRealExists)
         {
-            if (isAlternateNamedStream ||
-                (dwCreationDisposition != CREATE_ALWAYS &&
-                 dwCreationDisposition != TRUNCATE_EXISTING &&
-                 dwCreationDisposition != CREATE_NEW))
+            const DWORD realAttrs = GetFileAttributesW(realWidePath.c_str());
+            const bool canFastSeedTruncate =
+                dwCreationDisposition == TRUNCATE_EXISTING &&
+                !isAlternateNamedStream &&
+                (dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA)) != 0 &&
+                realAttrs != INVALID_FILE_ATTRIBUTES &&
+                (realAttrs & FILE_ATTRIBUTE_READONLY) == 0;
+
+            if (canFastSeedTruncate)
             {
-                StageOverlayCopyFromReal(realWidePath, baseBacking, false);
-            }
-            else if (dwCreationDisposition == TRUNCATE_EXISTING)
-            {
-                // Visible lower file opened with TRUNCATE_EXISTING / FILE_OVERWRITE:
-                // seed a 0-byte backing file so the redirected open truncates cleanly
-                // instead of failing with ERROR_FILE_NOT_FOUND.
+                // Valid writable truncate of a non-readonly lower file: seed a 0-byte
+                // backing file to avoid copying bytes that the OS open is about to discard.
                 HANDLE hSeed = CreateFileW(
                     baseBacking.c_str(), GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -662,33 +678,32 @@ std::wstring ResolveOverlayOpenPath(
                     CloseHandle(hSeed);
                 }
             }
+            else if (isAlternateNamedStream ||
+                     (dwCreationDisposition != CREATE_ALWAYS &&
+                      dwCreationDisposition != CREATE_NEW))
+            {
+                // Copy original bytes + attributes so a rejected TRUNCATE_EXISTING
+                // (e.g. missing GENERIC_WRITE or FILE_ATTRIBUTE_READONLY) fails with
+                // the authentic OS error while preserving the file's original content.
+                StageOverlayCopyFromReal(realWidePath, baseBacking, false);
+            }
         }
 
-        // The backing copy now exists on disk; reads redirect to it (OverlayBackingExists)
-        // and enumeration splices it in (ListBackingChildren).
-        return backing;
+        backingOut = std::move(backing);
+        return OverlayOpenAction::Redirect;
     }
 
     // Read-intent: only redirect when this action already has a backing copy.
     if (backingExists)
     {
-        return backing;
+        backingOut = std::move(backing);
+        return OverlayOpenAction::Redirect;
     }
 
     // The leaf has no backing copy. If its PARENT directory exists ONLY in the
-    // backing store (an overlay-only scratch dir with no real counterpart), a Real
-    // open of the virtual path fails with STATUS_OBJECT_PATH_NOT_FOUND ("a directory
-    // component is missing") because the parent is absent on the real disk. Some
-    // tools treat that differently from STATUS_OBJECT_NAME_NOT_FOUND ("the leaf is
-    // missing but its directory exists"): notably cygwin/msys .exe-completion retries
-    // "<name>.exe" ONLY on NAME_NOT_FOUND and gives up on PATH_NOT_FOUND. So a genrule
-    // that unzips a JDK into a scratch dir and then execs "<scratch>/bin/jlink" never
-    // resolves it to the extracted "<scratch>/bin/jlink.exe" and the exec fails with
-    // ENOENT (Exit 127). Redirect the (missing) leaf open to the backing path so the
-    // OS reports the correct NAME_NOT_FOUND (parent present in backing, leaf absent);
-    // the subsequent "<name>.exe" probe then hits the backingExists branch above and
-    // opens the real scratch binary. Restricted to overlay-only parents so real
-    // directories keep returning their authentic status and real siblings stay visible.
+    // backing store (an overlay-only scratch dir with no real counterpart), redirect
+    // the missing leaf open to the backing path so the OS reports NAME_NOT_FOUND
+    // rather than PATH_NOT_FOUND (needed for cygwin/msys .exe completion).
     {
         const size_t vsep = baseVirtual.find_last_of(L'\\');
         const size_t bsep = baseBacking.find_last_of(L'\\');
@@ -701,9 +716,24 @@ std::wstring ResolveOverlayOpenPath(
             const std::wstring backingParent = baseBacking.substr(0, bsep);
             if (!OverlayPathExists(realParentWide) && OverlayIsDirectory(backingParent))
             {
-                return backing;
+                backingOut = std::move(backing);
+                return OverlayOpenAction::Redirect;
             }
         }
+    }
+    return OverlayOpenAction::PassThrough;
+}
+
+std::wstring ResolveOverlayOpenPath(
+    const PolicyResult& policyResult,
+    DWORD dwDesiredAccess,
+    DWORD dwCreationDisposition)
+{
+    std::wstring backing;
+    if (ResolveOverlayOpen(policyResult, dwDesiredAccess, dwCreationDisposition, backing) ==
+        OverlayOpenAction::Redirect)
+    {
+        return backing;
     }
     return std::wstring();
 }

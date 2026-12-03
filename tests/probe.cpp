@@ -2648,6 +2648,210 @@ int DoNtMkdirThenEnum(const wchar_t* dir, const wchar_t* name) {
     return DoEnumFind(dir, name);
 }
 
+// Win32 directory open with WRITE_DAC (FILE_FLAG_BACKUP_SEMANTICS).
+int DoDirOpenWriteDac(const wchar_t* dir) {
+    HANDLE h = CreateFileW(
+        dir, READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    CloseHandle(h);
+    return kOk;
+}
+
+// Native NtOpenFile on a directory with DesiredAccess = accessMask.
+int RawNtOpenDirWithAccess(const wchar_t* dir, ACCESS_MASK accessMask) {
+    using NtOpenFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
+    auto ntOpenFile = reinterpret_cast<NtOpenFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenFile"));
+    if (ntOpenFile == nullptr) return kOtherError;
+
+    std::wstring nt = L"\\??\\";
+    nt += dir;
+    UNICODE_STRING us{};
+    us.Buffer = const_cast<wchar_t*>(nt.c_str());
+    us.Length = static_cast<USHORT>(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((nt.size() + 1) * sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE h = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    NTSTATUS st = ntOpenFile(
+        &h, accessMask, &oa, &iosb,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (st == 0) {
+        if (h != nullptr) CloseHandle(h);
+        return kOk;
+    }
+    if (st == static_cast<NTSTATUS>(0xC0000022L)) return kDenied;
+    if (st == static_cast<NTSTATUS>(0xC0000034L) ||
+        st == static_cast<NTSTATUS>(0xC000003AL)) return kNotFound;
+    return kOtherError;
+}
+
+int DoNtDirOpenWriteDac(const wchar_t* dir) {
+    return RawNtOpenDirWithAccess(dir, READ_CONTROL | WRITE_DAC | SYNCHRONIZE);
+}
+
+int DoNtDirOpenDelete(const wchar_t* dir) {
+    return RawNtOpenDirWithAccess(dir, DELETE | SYNCHRONIZE);
+}
+
+// Touch directory mtime via FILE_WRITE_ATTRIBUTES (as tar/unzip do).
+int DoDirTouchMtime(const wchar_t* dir) {
+    HANDLE h = CreateFileW(
+        dir, FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    FILETIME ft{};
+    ft.dwLowDateTime = 0x12345678;
+    ft.dwHighDateTime = 0x01D00000;
+    BOOL ok = SetFileTime(h, nullptr, nullptr, &ft);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        SetLastError(err);
+        return MapLastError();
+    }
+    return kOk;
+}
+
+// Python O_TEMPORARY pattern: CREATE_NEW | FILE_FLAG_DELETE_ON_CLOSE (and NT
+// FILE_OVERWRITE_IF | FILE_DELETE_ON_CLOSE) at a path where an undeclared lower
+// file sits hidden by --filter-inputs. Both must create in the overlay, allow I/O,
+// and vanish on close without touching the hidden lower file.
+int DoCreateDelOnCloseOverHidden(const wchar_t* path) {
+    HANDLE h = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    const char msg[] = "temp";
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, msg, sizeof(msg) - 1, &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != sizeof(msg) - 1) return kOtherError;
+    if (DoRead(path) != kNotFound) return kOtherError;
+
+    // Also test native NtCreateFile with FILE_OVERWRITE_IF | FILE_DELETE_ON_CLOSE.
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (ntCreateFile == nullptr) return kOtherError;
+
+    std::wstring nt = L"\\??\\";
+    nt += path;
+    UNICODE_STRING us{};
+    us.Buffer = const_cast<wchar_t*>(nt.c_str());
+    us.Length = static_cast<USHORT>(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((nt.size() + 1) * sizeof(wchar_t));
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE nh = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    constexpr ULONG kFileOverwriteIf = 0x00000005;
+    NTSTATUS st = ntCreateFile(
+        &nh, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &oa, &iosb,
+        nullptr, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        kFileOverwriteIf, FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_SYNCHRONOUS_IO_NONALERT,
+        nullptr, 0);
+    if (st != 0) return (st == static_cast<NTSTATUS>(0xC0000034L)) ? kNotFound : kOtherError;
+    CloseHandle(nh);
+    return (DoRead(path) == kNotFound) ? kOk : kOtherError;
+}
+
+// Rejected TRUNCATE_EXISTING (GENERIC_READ without GENERIC_WRITE) must fail with
+// ERROR_ACCESS_DENIED and NOT leave a 0-byte shadow hiding the file's original bytes.
+int DoBadTruncatePreservesContent(const wchar_t* path) {
+    HANDLE hBad = CreateFileW(
+        path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hBad != INVALID_HANDLE_VALUE) {
+        CloseHandle(hBad);
+        return kOtherError;
+    }
+    if (GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_INVALID_PARAMETER) {
+        return kOtherError;
+    }
+    HANDLE hRead = CreateFileW(
+        path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hRead == INVALID_HANDLE_VALUE) return MapLastError();
+    char buf[16]{};
+    DWORD n = 0;
+    BOOL ok = ReadFile(hRead, buf, sizeof(buf), &n, nullptr);
+    CloseHandle(hRead);
+    return (ok && n > 0) ? kOk : kOtherError;
+}
+
+// Creating a scratch file named __bsx_nonexistent_leaf__ must never cause an
+// unrelated missing write-open to collide with it.
+int DoNoSyntheticMissingCollision(const wchar_t* ws) {
+    std::wstring decoy = std::wstring(ws) + L"\\__bsx_nonexistent_leaf__";
+    if (DoWrite(decoy.c_str()) != kOk) return kOtherError;
+    std::wstring missing = std::wstring(ws) + L"\\truly_missing_target.txt";
+    HANDLE h = CreateFileW(
+        missing.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return kOtherError;
+    }
+    return MapLastError();
+}
+
+// Verify OPEN_ALWAYS and NT FILE_OPEN_IF without write bits on an existing read-only
+// file still succeed and preserve ERROR_ALREADY_EXISTS / FILE_OPENED after TOCTOU downgrade.
+int DoOpenAlwaysExistingReadOnly(const wchar_t* path) {
+    SetLastError(0);
+    HANDLE h = CreateFileW(
+        path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return MapLastError();
+    DWORD winErr = GetLastError();
+    CloseHandle(h);
+    if (winErr != ERROR_ALREADY_EXISTS) return kOtherError;
+
+    using NtCreateFileFn = NTSTATUS(NTAPI*)(
+        PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (ntCreateFile == nullptr) return kOtherError;
+
+    std::wstring nt = L"\\??\\";
+    nt += path;
+    UNICODE_STRING us{};
+    us.Buffer = const_cast<wchar_t*>(nt.c_str());
+    us.Length = static_cast<USHORT>(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((nt.size() + 1) * sizeof(wchar_t));
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    HANDLE nh = nullptr;
+    IO_STATUS_BLOCK iosb{};
+    constexpr ULONG kFileOpenIf = 0x00000003;
+    constexpr ULONG_PTR kFileOpenedInfo = 1;
+    NTSTATUS st = ntCreateFile(
+        &nh, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, nullptr,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        kFileOpenIf, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        nullptr, 0);
+    if (st != 0) return (st == static_cast<NTSTATUS>(0xC0000022L)) ? kDenied : kOtherError;
+    CloseHandle(nh);
+    return (iosb.Information == kFileOpenedInfo) ? kOk : kOtherError;
+}
+
 // Reproduces Bazel's //src:embedded_jdk_minimal (MSYS2 mkdir -p + unzip + mv + rm -rf):
 // 1. Create <base>\target_jdk and <base>\target_jdk\sub via NtCreateFile(FILE_CREATE,
 //    FILE_DIRECTORY_FILE) WITHOUT write bits in DesiredAccess.
@@ -3000,6 +3204,14 @@ int wmain(int argc, wchar_t** argv) {
         if (argc < 4) return kBadUsage;
         return DoNtMkdirThenEnum(argv[2], argv[3]);
     }
+    if (op == L"diropenwritedac") return DoDirOpenWriteDac(argv[2]);
+    if (op == L"ntdiropenwritedac") return DoNtDirOpenWriteDac(argv[2]);
+    if (op == L"ntdiropendelete") return DoNtDirOpenDelete(argv[2]);
+    if (op == L"dirtouchmtime") return DoDirTouchMtime(argv[2]);
+    if (op == L"createdelonclosehidden") return DoCreateDelOnCloseOverHidden(argv[2]);
+    if (op == L"badtruncpreserve") return DoBadTruncatePreservesContent(argv[2]);
+    if (op == L"nosyntheticcollision") return DoNoSyntheticMissingCollision(argv[2]);
+    if (op == L"openalwaysexistingro") return DoOpenAlwaysExistingReadOnly(argv[2]);
     fwprintf(stderr, L"probe: unknown op '%s'\n", argv[1]);
     return kBadUsage;
 }

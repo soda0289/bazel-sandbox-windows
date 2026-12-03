@@ -1807,7 +1807,8 @@ HANDLE WINAPI Detoured_CreateFileW(
             SetLastError(ERROR_ACCESS_DENIED);
             return INVALID_HANDLE_VALUE;
         }
-        if (delAction == OverlayDeleteAction::NotFound)
+        if (delAction == OverlayDeleteAction::NotFound &&
+            (dwCreationDisposition == OPEN_EXISTING || dwCreationDisposition == TRUNCATE_EXISTING))
         {
             SetLastError(ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
@@ -1837,23 +1838,80 @@ HANDLE WINAPI Detoured_CreateFileW(
         sharedAccess |= FILE_SHARE_DELETE;
     }
 
-    // Model W write-overlay: redirect the actual open to the process-private
-    // backing store when appropriate. Policy/reporting above ran on the virtual
-    // path; only the path handed to the OS is swapped. Empty => open unchanged.
-    const std::wstring overlayOpenPath =
-        ResolveOverlayOpenPath(policyResult, dwDesiredAccess, dwCreationDisposition);
-    LPCWSTR realOpenPath = overlayOpenPath.empty() ? lpFileName : overlayOpenPath.c_str();
+    // Model W write-overlay: resolve open routing before calling the OS.
+    std::wstring overlayOpenPath;
+    const OverlayOpenAction overlayAction =
+        ResolveOverlayOpen(policyResult, dwDesiredAccess, dwCreationDisposition, overlayOpenPath);
+    if (overlayAction == OverlayOpenAction::FailAccessDenied)
+    {
+        AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+        ReportIfNeeded(overlayDeny, opContext, policyResult, ERROR_ACCESS_DENIED);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    const bool overlayHandled = (overlayAction != OverlayOpenAction::PassThrough);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    bool downgradedOpenAlways = false;
+    if (overlayAction == OverlayOpenAction::FailFileNotFound ||
+        overlayAction == OverlayOpenAction::FailPathNotFound)
+    {
+        error = (overlayAction == OverlayOpenAction::FailFileNotFound)
+            ? static_cast<DWORD>(ERROR_FILE_NOT_FOUND)
+            : static_cast<DWORD>(ERROR_PATH_NOT_FOUND);
+    }
+    else
+    {
+        LPCWSTR realOpenPath = (overlayAction == OverlayOpenAction::Redirect)
+            ? overlayOpenPath.c_str()
+            : lpFileName;
 
-    HANDLE handle = Real_CreateFileW(
-        realOpenPath,
-        desiredAccess,
-        sharedAccess,
-        lpSecurityAttributes,
-        dwCreationDisposition,
-        dwFlagsAndAttributes,
-        hTemplateFile);
+        // Close TOCTOU on read-only paths: if OPEN_ALWAYS skipped CheckWriteAccess()
+        // solely because the target existed at probe time, pass OPEN_EXISTING to the
+        // kernel so concurrent deletion cannot create an unauthorized file.
+        DWORD effectiveDisposition = dwCreationDisposition;
+        if (dwCreationDisposition == OPEN_ALWAYS &&
+            overlayAction != OverlayOpenAction::Redirect &&
+            !WantsWriteAccess(dwDesiredAccess))
+        {
+            DWORD savedErr = GetLastError();
+            if (policyResult.CheckWriteAccess().ShouldDenyAccess())
+            {
+                effectiveDisposition = OPEN_EXISTING;
+                downgradedOpenAlways = true;
+            }
+            SetLastError(savedErr);
+        }
 
-    error = GetLastError();
+        handle = Real_CreateFileW(
+            realOpenPath,
+            desiredAccess,
+            sharedAccess,
+            lpSecurityAttributes,
+            effectiveDisposition,
+            dwFlagsAndAttributes,
+            hTemplateFile);
+
+        error = GetLastError();
+    }
+    if (downgradedOpenAlways)
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            error = ERROR_ALREADY_EXISTS;
+        }
+        else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        {
+            accessCheck = policyResult.CheckWriteAccess();
+            if (accessCheck.ShouldDenyAccess())
+            {
+                const bool maskRead = ShouldDeniedReadsAsNotFound();
+                DWORD denyError = accessCheck.DenialError(maskRead);
+                ReportIfNeeded(accessCheck, opContext, policyResult, denyError);
+                accessCheck.SetLastErrorToDenialError(maskRead);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+    }
     DWORD reportedError = GetReportedError(handle != INVALID_HANDLE_VALUE, error);
     FileReadContext readContext;
     readContext.InferExistenceFromError(reportedError);
@@ -1949,7 +2007,7 @@ HANDLE WINAPI Detoured_CreateFileW(
         // already failed authentically with FILE_NOT_FOUND / PATH_NOT_FOUND. Preserve
         // that authentic not-found error (matching Detoured_ZwCreateFile) instead of
         // letting the combined write+read Access bitmask turn it into ACCESS_DENIED.
-        if (!(!overlayOpenPath.empty() &&
+        if (!(overlayHandled &&
               handle == INVALID_HANDLE_VALUE &&
               (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)))
         {
@@ -1973,7 +2031,7 @@ HANDLE WINAPI Detoured_CreateFileW(
     if (shouldReportAccessCheck)
     {
         ReportIfNeeded(accessCheck, opContext, policyResult, reportedError,
-                       overlayOpenPath.empty() ? rawError : kUnknownRawError);
+                       !overlayHandled ? rawError : kUnknownRawError);
     }
 
     // Propagate the correct error code to the caller.
@@ -6309,12 +6367,11 @@ static NTSTATUS DetoursNtCreateFileCommon(
         SetLastError(error);
     }
     else if (ntDeleteOnClose ||
-             ((WantsWriteAccess(opContext.DesiredAccess) ||
-               CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
-               CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess) ||
-               CreateDisposition == FILE_CREATE ||
-               (CreateDisposition == FILE_OPEN_IF && !visibleExistingAny)) &&
-              !visibleExistingDir))
+             WantsWriteAccess(opContext.DesiredAccess) ||
+             CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
+             CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess) ||
+             CreateDisposition == FILE_CREATE ||
+             (CreateDisposition == FILE_OPEN_IF && !visibleExistingAny))
     {
         error = GetLastError();
         accessCheck = policyResult.CheckWriteAccess();
@@ -6341,7 +6398,8 @@ static NTSTATUS DetoursNtCreateFileCommon(
             SetLastError(ERROR_ACCESS_DENIED);
             return DETOURS_STATUS_ACCESS_DENIED;
         }
-        if (delAction == OverlayDeleteAction::NotFound)
+        if (delAction == OverlayDeleteAction::NotFound &&
+            (CreateDisposition == FILE_OPEN || CreateDisposition == FILE_OVERWRITE))
         {
             return static_cast<NTSTATUS>(0xC0000034L); // STATUS_OBJECT_NAME_NOT_FOUND
         }
@@ -6368,46 +6426,98 @@ static NTSTATUS DetoursNtCreateFileCommon(
         sharedAccess = sharedAccess | readSharingIfNeeded | FILE_SHARE_DELETE;
     }
 
-    // Model W (write-overlay): redirect the open to the process-private backing store
-    // when this path is in the redirect cone, by rewriting ObjectAttributes to an
-    // absolute NT-form backing path (\??\...). Policy/reporting above ran on the
-    // virtual path; only the path handed to the OS is swapped, mirroring the Win32
-    // CreateFileW redirect. This layer is only reached for tools that call NtCreateFile
-    // directly - Win32 opens are redirected one layer up and suppressed here by the
-    // DetouredScope. Empty => open unchanged.
+    // Model W (write-overlay): resolve open routing before calling the OS.
     POBJECT_ATTRIBUTES effectiveObjectAttributes = ObjectAttributes;
     UNICODE_STRING overlayNtName;
     OBJECT_ATTRIBUTES overlayObjectAttributes;
-    std::wstring overlayBackingNt = ResolveOverlayOpenPath(policyResult, DesiredAccess, win32Disposition);
-    if (!overlayBackingNt.empty())
+    std::wstring overlayBackingNt;
+    const OverlayOpenAction overlayAction =
+        ResolveOverlayOpen(policyResult, DesiredAccess, win32Disposition, overlayBackingNt);
+    if (overlayAction == OverlayOpenAction::FailAccessDenied)
     {
-        if (overlayBackingNt.compare(0, 4, L"\\\\?\\") == 0)
+        AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+        ReportIfNeeded(overlayDeny, opContext, policyResult, ERROR_ACCESS_DENIED);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return DETOURS_STATUS_ACCESS_DENIED;
+    }
+    const bool overlayHandled = (overlayAction != OverlayOpenAction::PassThrough);
+    NTSTATUS result = static_cast<NTSTATUS>(0);
+    bool downgradedOpenIf = false;
+    if (overlayAction == OverlayOpenAction::FailFileNotFound ||
+        overlayAction == OverlayOpenAction::FailPathNotFound)
+    {
+        if (FileHandle != nullptr) *FileHandle = INVALID_HANDLE_VALUE;
+        result = (overlayAction == OverlayOpenAction::FailFileNotFound)
+            ? static_cast<NTSTATUS>(0xC0000034L)  // STATUS_OBJECT_NAME_NOT_FOUND
+            : static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
+    }
+    else
+    {
+        if (overlayAction == OverlayOpenAction::Redirect)
         {
-            overlayBackingNt.replace(0, 4, L"\\??\\");
+            if (overlayBackingNt.compare(0, 4, L"\\\\?\\") == 0)
+            {
+                overlayBackingNt.replace(0, 4, L"\\??\\");
+            }
+            overlayNtName.Buffer = (PWSTR)overlayBackingNt.c_str();
+            overlayNtName.Length = (USHORT)(overlayBackingNt.size() * sizeof(wchar_t));
+            overlayNtName.MaximumLength = (USHORT)((overlayBackingNt.size() + 1) * sizeof(wchar_t));
+            overlayObjectAttributes = *ObjectAttributes;
+            overlayObjectAttributes.RootDirectory = nullptr; // backing path is absolute
+            overlayObjectAttributes.ObjectName = &overlayNtName;
+            effectiveObjectAttributes = &overlayObjectAttributes;
         }
-        overlayNtName.Buffer = (PWSTR)overlayBackingNt.c_str();
-        overlayNtName.Length = (USHORT)(overlayBackingNt.size() * sizeof(wchar_t));
-        overlayNtName.MaximumLength = (USHORT)((overlayBackingNt.size() + 1) * sizeof(wchar_t));
-        overlayObjectAttributes = *ObjectAttributes;
-        overlayObjectAttributes.RootDirectory = nullptr; // backing path is absolute
-        overlayObjectAttributes.ObjectName = &overlayNtName;
-        effectiveObjectAttributes = &overlayObjectAttributes;
+
+        // Close TOCTOU on read-only paths: if FILE_OPEN_IF bypassed create/write checks
+        // solely because the target existed at probe time, pass FILE_OPEN to the kernel.
+        ULONG effectiveCreateDisposition = CreateDisposition;
+        if (CreateDisposition == FILE_OPEN_IF &&
+            overlayAction != OverlayOpenAction::Redirect &&
+            !WantsWriteAccess(opContext.DesiredAccess))
+        {
+            DWORD savedErr = GetLastError();
+            const bool createDenied = ntDirectoryFile
+                ? policyResult.CheckCreateDirectoryAccess().ShouldDenyAccess()
+                : policyResult.CheckWriteAccess().ShouldDenyAccess();
+            SetLastError(savedErr);
+            if (createDenied)
+            {
+                effectiveCreateDisposition = FILE_OPEN;
+                downgradedOpenIf = true;
+            }
+        }
+
+        result = realFn(
+            FileHandle,
+            desiredAccess,
+            effectiveObjectAttributes,
+            IoStatusBlock,
+            AllocationSize,
+            FileAttributes,
+            sharedAccess,
+            effectiveCreateDisposition,
+            CreateOptions,
+            EaBuffer,
+            EaLength);
+
+        error = GetLastError();
     }
 
-    NTSTATUS result = realFn(
-        FileHandle,
-        desiredAccess,
-        effectiveObjectAttributes,
-        IoStatusBlock,
-        AllocationSize,
-        FileAttributes,
-        sharedAccess,
-        CreateDisposition,
-        CreateOptions,
-        EaBuffer,
-        EaLength);
-
-    error = GetLastError();
+    if (downgradedOpenIf &&
+        (result == static_cast<NTSTATUS>(0xC0000034L) ||
+         result == static_cast<NTSTATUS>(0xC000003AL)))
+    {
+        accessCheck = ntDirectoryFile
+            ? policyResult.CheckCreateDirectoryAccess()
+            : policyResult.CheckWriteAccess();
+        if (accessCheck.ShouldDenyAccess())
+        {
+            const bool maskRead = ShouldDeniedReadsAsNotFound();
+            ReportIfNeeded(accessCheck, opContext, policyResult, accessCheck.DenialError(maskRead));
+            accessCheck.SetLastErrorToDenialError(maskRead);
+            return accessCheck.DenialNtStatus(maskRead);
+        }
+    }
 
     if (!NT_SUCCESS(result))
     {
@@ -6436,7 +6546,7 @@ static NTSTATUS DetoursNtCreateFileCommon(
 
         const DWORD ntDosError = RtlNtStatusToDosError(result);
         ReportIfNeeded(accessCheck, opContext, policyResult, ntDosError,
-                       overlayBackingNt.empty() ? ntDosError : kUnknownRawError);
+                       !overlayHandled ? ntDosError : kUnknownRawError);
 
         SetLastError(error);
         return result;
@@ -6514,7 +6624,7 @@ static NTSTATUS DetoursNtCreateFileCommon(
     }
 
     ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result),
-                   overlayBackingNt.empty() ? static_cast<DWORD>(ERROR_SUCCESS) : kUnknownRawError);
+                   !overlayHandled ? static_cast<DWORD>(ERROR_SUCCESS) : kUnknownRawError);
 
     SetLastError(error);
     return result;

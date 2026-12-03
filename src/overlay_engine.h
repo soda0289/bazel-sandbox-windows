@@ -29,6 +29,15 @@ typedef std::shared_ptr<HandleOverlay> HandleOverlayRef;
 // execroot is never mutated. See ResolveOverlayDelete (src/overlay_engine.cpp).
 enum class OverlayDeleteAction { PassThrough, RedirectToBacking, DenyAccess, NotFound };
 
+// Outcome of resolving a CreateFile / NtCreateFile open against the write-overlay.
+enum class OverlayOpenAction {
+    PassThrough,      // Hand the caller's original path to the OS unchanged.
+    Redirect,         // Hand `backingOut` to the OS instead of the virtual path.
+    FailFileNotFound, // Fail immediately with ERROR_FILE_NOT_FOUND / STATUS_OBJECT_NAME_NOT_FOUND.
+    FailPathNotFound, // Fail immediately with ERROR_PATH_NOT_FOUND / STATUS_OBJECT_PATH_NOT_FOUND.
+    FailAccessDenied, // Fail immediately with ERROR_ACCESS_DENIED / STATUS_ACCESS_DENIED.
+};
+
 // Model W write-overlay redirect + input-filter helpers. All policy/reporting runs
 // on the VIRTUAL path; these only compute the path handed to the Real_ call and the
 // filter-visibility of a real file. Everything is gated by ShouldWriteOverlay() /
@@ -44,6 +53,11 @@ bool OverlayIsDirectory(const std::wstring& p);
 void ListBackingChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
 bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult);
 bool StageOverlayCopyFromReal(const std::wstring& realSourcePath, const std::wstring& destBacking, bool allowReplace = false);
+OverlayOpenAction ResolveOverlayOpen(
+    const PolicyResult& policyResult,
+    DWORD dwDesiredAccess,
+    DWORD dwCreationDisposition,
+    std::wstring& backingOut);
 std::wstring ResolveOverlayOpenPath(const PolicyResult& policyResult, DWORD dwDesiredAccess, DWORD dwCreationDisposition);
 // Strips a leading \\?\ extended-length prefix from an overlay backing path so it can be
 // handed to a CHILD process (as its image path or working directory). The \\?\ form is

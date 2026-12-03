@@ -1167,6 +1167,61 @@ TEST_F(EnforceTest, NtCreateFileDirectoryWithoutWriteBitsStaysInOverlayAndEnforc
     WriteText(Join(hiddenDir, L"secret.txt"), "top-secret");
     EXPECT_EQ(kNotFound, RunProbeRaw({L"-W", ws, L"--filter-inputs", L"--write-overlay"},
                                      {L"ntmkdirthenenum", hiddenDir, L"secret.txt"}));
+
+    // 8. Directory ACL/delete opens (Fix #1): WRITE_DAC and DELETE on existing read-only
+    //    or visible lower directories are denied, while FILE_WRITE_ATTRIBUTES (tar/unzip
+    //    directory mtime touch) redirects harmlessly to the overlay without altering the
+    //    real lower directory's timestamp.
+    std::wstring realSubDir = Join(ws, L"real_sub_dir");
+    MakeDirs(realSubDir);
+    std::wstring realSubSeed = Join(realSubDir, L"sub_seed.txt");
+    WriteText(realSubSeed, "sub");
+    WIN32_FILE_ATTRIBUTE_DATA beforeDirAttr{};
+    ASSERT_TRUE(GetFileAttributesExW(realSubDir.c_str(), GetFileExInfoStandard, &beforeDirAttr));
+
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"diropenwritedac", roDir}));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"ntdiropenwritedac", roDir}));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"ntdiropendelete", roDir}));
+
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-r", realSubSeed, L"--write-overlay"},
+                                   {L"diropenwritedac", realSubDir}));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-r", realSubSeed, L"--write-overlay"},
+                                   {L"ntdiropenwritedac", realSubDir}));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-r", realSubSeed, L"--write-overlay"},
+                                   {L"ntdiropendelete", realSubDir}));
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"-r", realSubSeed, L"--write-overlay"},
+                               {L"dirtouchmtime", realSubDir}));
+    WIN32_FILE_ATTRIBUTE_DATA afterDirAttr{};
+    ASSERT_TRUE(GetFileAttributesExW(realSubDir.c_str(), GetFileExInfoStandard, &afterDirAttr));
+    EXPECT_EQ(beforeDirAttr.ftLastWriteTime.dwLowDateTime, afterDirAttr.ftLastWriteTime.dwLowDateTime);
+    EXPECT_EQ(beforeDirAttr.ftLastWriteTime.dwHighDateTime, afterDirAttr.ftLastWriteTime.dwHighDateTime);
+
+    // 9. Create + DELETE_ON_CLOSE over an undeclared hidden lower file (Fix #2):
+    //    succeeds in the overlay and leaves the hidden lower file untouched.
+    std::wstring hiddenTmp = Join(ws, L"hidden_otemporary.txt");
+    WriteText(hiddenTmp, "undeclared-original");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--filter-inputs", L"--write-overlay"},
+                               {L"createdelonclosehidden", hiddenTmp}));
+    EXPECT_EQ("undeclared-original", ReadText(hiddenTmp));
+
+    // 10. Rejected TRUNCATE_EXISTING without GENERIC_WRITE (Fix #3) must not shadow
+    //     a visible lower file with a 0-byte backing file.
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"-r", seedFile, L"--write-overlay"},
+                               {L"badtruncpreserve", seedFile}));
+    EXPECT_EQ("keep-me", ReadText(seedFile));
+
+    // 11. Explicit not-found routing (Fix #4): no collision even if a scratch file
+    //     uses the old __bsx_nonexistent_leaf__ sentinel name.
+    EXPECT_EQ(kNotFound, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                                     {L"nosyntheticcollision", ws}));
+
+    // 12. Read-only OPEN_ALWAYS / FILE_OPEN_IF TOCTOU downgrade (Fix #5) preserves
+    //     ERROR_ALREADY_EXISTS and FILE_OPENED on existing read-only inputs.
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                               {L"openalwaysexistingro", roFile}));
 }
 
 }  // namespace
