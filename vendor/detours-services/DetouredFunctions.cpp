@@ -1771,7 +1771,15 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     // We start with allow / ignore (no access requested) and then restrict based on read / write (maybe both, maybe neither!)
     AccessCheckResult accessCheck(RequestedAccess::None, ResultAction::Allow, ReportLevel::Ignore);
-    if (WantsWriteAccess(dwDesiredAccess))
+    const bool createFileImpliesCreateOrTruncate =
+        dwCreationDisposition == CREATE_NEW ||
+        dwCreationDisposition == CREATE_ALWAYS ||
+        dwCreationDisposition == TRUNCATE_EXISTING ||
+        (dwCreationDisposition == OPEN_ALWAYS &&
+         (GetFileAttributesW(lpFileName) == INVALID_FILE_ATTRIBUTES ||
+          OverlayRealFileHiddenByFilter(policyResult)));
+    const bool createFileDeleteOnClose = (dwFlagsAndAttributes & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    if (WantsWriteAccess(dwDesiredAccess) || createFileImpliesCreateOrTruncate || createFileDeleteOnClose)
     {
         error = GetLastError();
         accessCheck = policyResult.CheckWriteAccess();
@@ -1786,6 +1794,24 @@ HANDLE WINAPI Detoured_CreateFileW(
         }
 
         SetLastError(error);
+    }
+
+    if (createFileDeleteOnClose && ShouldWriteOverlay())
+    {
+        std::wstring delBacking;
+        OverlayDeleteAction delAction = ResolveOverlayDelete(policyResult, delBacking);
+        if (delAction == OverlayDeleteAction::DenyAccess)
+        {
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, opContext, policyResult, ERROR_ACCESS_DENIED);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (delAction == OverlayDeleteAction::NotFound)
+        {
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
     }
 
     // At this point and beyond, we know we are either dealing with a write request that has been approved, or a
@@ -6251,13 +6277,44 @@ static NTSTATUS DetoursNtCreateFileCommon(
     DWORD error = ERROR_SUCCESS;
 
     // Note that write operations are quite sneaky, and can perhaps be implied by any of options, dispositions, or desired access.
-    // (consider FILE_DELETE_ON_CLOSE and FILE_OVERWRITE).
-    // If we are operating on a directory, allow access - BuildXL allows accesses to directories (creation/deletion/etc.) always, as long as they are on a readable mount (at least).
-    if ((WantsWriteAccess(opContext.DesiredAccess) ||
-        CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
-        CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess)) &&
-        // Force directory checking using path, instead of handle, because the value of *FileHandle is still undefined, i.e., neither valid nor not valid.
-        !IsHandleOrPathToDirectory(INVALID_HANDLE_VALUE, path.GetPathString(), /*treatReparsePointAsFile*/ false, /*ref*/opContext.OpenedFileOrDirectoryAttributes))
+    // (consider FILE_DELETE_ON_CLOSE, FILE_CREATE, FILE_OPEN_IF, and FILE_OVERWRITE).
+    const bool ntDeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0;
+    const bool ntDirectoryFile = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+    const bool existingDirOnDisk = IsHandleOrPathToDirectory(
+        INVALID_HANDLE_VALUE, path.GetPathString(), /*treatReparsePointAsFile*/ false,
+        /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
+    const bool existingAnyOnDisk = opContext.OpenedFileOrDirectoryAttributes != INVALID_FILE_ATTRIBUTES;
+    const bool hiddenRealTarget = OverlayRealFileHiddenByFilter(policyResult);
+    const bool visibleExistingDir = existingDirOnDisk && !hiddenRealTarget;
+    const bool visibleExistingAny = existingAnyOnDisk && !hiddenRealTarget;
+
+    if (ntDirectoryFile && (CreateDisposition == FILE_CREATE || (CreateDisposition == FILE_OPEN_IF && !visibleExistingDir)))
+    {
+        error = GetLastError();
+        accessCheck = policyResult.CheckCreateDirectoryAccess();
+        if (accessCheck.ShouldDenyAccess())
+        {
+            if (CreateDisposition == FILE_CREATE && visibleExistingDir)
+            {
+                AccessCheckResult asProbe = CreateDirectoryAsSafeProbe(opContext, policyResult, accessCheck);
+                ReportIfNeeded(asProbe, opContext, policyResult, ERROR_ALREADY_EXISTS);
+                SetLastError(error);
+                return static_cast<NTSTATUS>(0xC0000035L); // STATUS_OBJECT_NAME_COLLISION
+            }
+            const bool maskRead = ShouldDeniedReadsAsNotFound();
+            ReportIfNeeded(accessCheck, opContext, policyResult, accessCheck.DenialError(maskRead));
+            accessCheck.SetLastErrorToDenialError(maskRead);
+            return accessCheck.DenialNtStatus(maskRead);
+        }
+        SetLastError(error);
+    }
+    else if (ntDeleteOnClose ||
+             ((WantsWriteAccess(opContext.DesiredAccess) ||
+               CheckIfNtCreateDispositionImpliesWriteOrDelete(CreateDisposition) ||
+               CheckIfNtCreateMayDeleteFile(CreateOptions, DesiredAccess) ||
+               CreateDisposition == FILE_CREATE ||
+               (CreateDisposition == FILE_OPEN_IF && !visibleExistingAny)) &&
+              !visibleExistingDir))
     {
         error = GetLastError();
         accessCheck = policyResult.CheckWriteAccess();
@@ -6271,6 +6328,23 @@ static NTSTATUS DetoursNtCreateFileCommon(
         }
 
         SetLastError(error);
+    }
+
+    if (ntDeleteOnClose && ShouldWriteOverlay())
+    {
+        std::wstring delBacking;
+        OverlayDeleteAction delAction = ResolveOverlayDelete(policyResult, delBacking);
+        if (delAction == OverlayDeleteAction::DenyAccess)
+        {
+            AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
+            ReportIfNeeded(overlayDeny, opContext, policyResult, ERROR_ACCESS_DENIED);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return DETOURS_STATUS_ACCESS_DENIED;
+        }
+        if (delAction == OverlayDeleteAction::NotFound)
+        {
+            return static_cast<NTSTATUS>(0xC0000034L); // STATUS_OBJECT_NAME_NOT_FOUND
+        }
     }
 
     // At this point and beyond, we know we are either dealing with a write request that has been approved, or a

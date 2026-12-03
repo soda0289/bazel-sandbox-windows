@@ -1089,5 +1089,85 @@ TEST_F(EnforceTest, OverlayShortPath83BackingAndWorkspaceHandles) {
     }
 }
 
+TEST_F(EnforceTest, NtCreateFileDirectoryWithoutWriteBitsStaysInOverlayAndEnforcesPolicy) {
+    SetOverlayNames(L"");
+    std::wstring ws = NewWorkspace();
+    std::wstring roDir = NewWorkspace();
+    std::wstring seedFile = Join(ws, L"seed_lower.txt");
+    WriteText(seedFile, "keep-me");
+
+    // 1. Inside --write-overlay: MSYS2-style NtCreateFile(FILE_CREATE, FILE_DIRECTORY_FILE)
+    //    without write bits in DesiredAccess must create in the overlay (not real disk),
+    //    allowing nested directory rename + rmdir + rename without split-brain pollution.
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"ntmkdirmvrm", ws}));
+    EXPECT_FALSE(Exists(Join(ws, L"target_jdk")));
+    EXPECT_FALSE(Exists(Join(ws, L"target_jdk_tmp")));
+
+    // 2. Outside -w (under -H): NtCreateFile directory creation must be denied!
+    std::wstring blockedDir = Join(roDir, L"escape_dir");
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"ntmkdir", blockedDir}));
+    EXPECT_FALSE(Exists(blockedDir));
+
+    // 3. Existing readable directory probed via NtCreateFile(FILE_CREATE, FILE_DIRECTORY_FILE)
+    //    outside -w (like `mkdir -p` walking existing ancestors) must return
+    //    STATUS_OBJECT_NAME_COLLISION cleanly without polluting -D denial log.
+    std::wstring denyLog = Join(ws, L"safe_probe_denials.log");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir, L"-D", denyLog},
+                               {L"ntmkdirexists", roDir}));
+    if (Exists(denyLog)) {
+        EXPECT_EQ(std::string::npos, ReadText(denyLog).find("DENIED"))
+            << "mkdir -p probe of existing readable ancestor should not record a denial";
+    }
+
+    // 4. NtCreateFile(FILE_CREATE, FILE_NON_DIRECTORY_FILE) without write bits in
+    //    DesiredAccess: denied outside -w under -H, redirected to overlay inside --write-overlay.
+    std::wstring blockedFile = Join(roDir, L"escape_file.txt");
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"ntcreatefilenowrite", blockedFile}));
+    EXPECT_FALSE(Exists(blockedFile));
+
+    std::wstring ovNoWriteFile = Join(ws, L"ov_nowrite_create.txt");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"ntcreatefilenowrite", ovNoWriteFile}));
+    EXPECT_FALSE(Exists(ovNoWriteFile));
+
+    // 5. WRITE_DAC (chmod-style ACL open without GENERIC_WRITE): denied on read-only
+    //    inputs under -H, allowed via overlay copy-up under --write-overlay.
+    std::wstring roFile = Join(roDir, L"ro_seed.txt");
+    WriteText(roFile, "readonly");
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"openwritedac", roFile}));
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"openwritedac", seedFile}));
+
+    // 6. FILE_FLAG_DELETE_ON_CLOSE (Win32) and FILE_DELETE_ON_CLOSE (NT) on a real
+    //    lower file under --write-overlay must be denied without deleting the real file,
+    //    whereas deleting an overlay-created scratch file via FILE_FLAG_DELETE_ON_CLOSE succeeds.
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                                   {L"delonclose", seedFile}));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                                   {L"ntdelonclose", seedFile}));
+    EXPECT_TRUE(Exists(seedFile));
+    EXPECT_EQ(kDenied, RunProbeRaw({L"-W", ws, L"-H", L"-r", roDir},
+                                   {L"ntdelonclose", roDir}));
+    EXPECT_TRUE(Exists(roDir));
+
+    std::wstring scratchDoc = Join(ws, L"scratch_delonclose.txt");
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", ws, L"--write-overlay"},
+                               {L"writedelonclose", scratchDoc}));
+    EXPECT_FALSE(Exists(scratchDoc));
+
+    // 7. Under --filter-inputs --write-overlay, creating a directory whose real lower
+    //    counterpart is undeclared/hidden must create in the overlay and never expose
+    //    undeclared lower children.
+    std::wstring hiddenDir = Join(ws, L"hidden_lower_dir");
+    MakeDirs(hiddenDir);
+    WriteText(Join(hiddenDir, L"secret.txt"), "top-secret");
+    EXPECT_EQ(kNotFound, RunProbeRaw({L"-W", ws, L"--filter-inputs", L"--write-overlay"},
+                                     {L"ntmkdirthenenum", hiddenDir, L"secret.txt"}));
+}
+
 }  // namespace
 }  // namespace bsx

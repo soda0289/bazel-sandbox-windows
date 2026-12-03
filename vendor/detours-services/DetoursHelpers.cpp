@@ -128,7 +128,7 @@ bool GetSpecialCaseRulesForCoverageAndSpecialDevices(
 
 bool WantsWriteAccess(DWORD access)
 {
-    return (access & (GENERIC_ALL | GENERIC_WRITE | DELETE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_APPEND_DATA)) != 0;
+    return (access & (GENERIC_ALL | GENERIC_WRITE | DELETE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER)) != 0;
 }
 
 bool WantsReadAccess(DWORD access)

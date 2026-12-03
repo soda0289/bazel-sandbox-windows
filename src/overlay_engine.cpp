@@ -547,9 +547,14 @@ std::wstring ResolveOverlayOpenPath(
     const std::wstring realWidePath = (baseVirtual.compare(0, 2, L"\\\\") == 0)
         ? (L"\\\\?\\UNC\\" + baseVirtual.substr(2))
         : (L"\\\\?\\" + baseVirtual);
+    std::wstring srcRootTrimmed(g_bazelOverlaySourceRoot ? g_bazelOverlaySourceRoot : L"");
+    while (!srcRootTrimmed.empty() && srcRootTrimmed.back() == L'\\') srcRootTrimmed.pop_back();
+    const bool isSourceRoot = !srcRootTrimmed.empty() &&
+        CompareStringOrdinal(baseVirtual.c_str(), -1, srcRootTrimmed.c_str(), -1, TRUE) == CSTR_EQUAL;
+    const bool hiddenByFilter = !isSourceRoot && OverlayRealFileHiddenByFilter(policyResult);
     if (streamSuffix.empty())
     {
-        if (OverlayIsDirectory(realWidePath))
+        if (OverlayIsDirectory(realWidePath) && !hiddenByFilter)
         {
             return std::wstring();
         }
@@ -559,17 +564,73 @@ std::wstring ResolveOverlayOpenPath(
         }
     }
 
-    const bool wantsWrite = WantsWriteAccess(dwDesiredAccess);
     const bool backingExists = OverlayPathExists(baseBacking);
+    const bool realExists = OverlayPathExists(realWidePath);
+    const bool visibleRealExists = realExists && !hiddenByFilter;
+    const bool dispositionCreatesOrTruncates =
+        dwCreationDisposition == CREATE_NEW ||
+        dwCreationDisposition == CREATE_ALWAYS ||
+        dwCreationDisposition == TRUNCATE_EXISTING ||
+        (dwCreationDisposition == OPEN_ALWAYS && !visibleRealExists);
+    const bool wantsWrite = WantsWriteAccess(dwDesiredAccess) || dispositionCreatesOrTruncates;
 
     if (wantsWrite)
     {
         if (dwCreationDisposition == CREATE_NEW && !backingExists && streamSuffix.empty())
         {
-            if (OverlayPathExists(realWidePath) && !OverlayRealFileHiddenByFilter(policyResult))
+            if (visibleRealExists)
             {
                 return std::wstring();
             }
+        }
+
+        // Non-creating disposition (OPEN_EXISTING / TRUNCATE_EXISTING) when the
+        // target is absent from both the backing store and the visible lower tree:
+        // do NOT call EnsureBackingParentDirs (which would materialize phantom
+        // parent directories in the overlay on a guaranteed-to-fail DELETE/chmod
+        // open) and do NOT pass through to a filter-hidden real lower file.
+        if ((dwCreationDisposition == OPEN_EXISTING || dwCreationDisposition == TRUNCATE_EXISTING) &&
+            !backingExists && !visibleRealExists)
+        {
+            std::wstring root(g_bazelWriteOverlayRoot);
+            while (!root.empty() && root.back() == L'\\') root.pop_back();
+            std::wstring extRoot = (root.compare(0, 2, L"\\\\") == 0)
+                ? (L"\\\\?\\UNC\\" + root.substr(2))
+                : (L"\\\\?\\" + root);
+            bool parentVisible = false;
+            const size_t vsep = baseVirtual.find_last_of(L'\\');
+            const size_t bsep = baseBacking.find_last_of(L'\\');
+            if (bsep != std::wstring::npos && OverlayIsDirectory(baseBacking.substr(0, bsep)))
+            {
+                parentVisible = true;
+            }
+            else if (vsep != std::wstring::npos)
+            {
+                std::wstring vParent = baseVirtual.substr(0, vsep);
+                std::wstring realParentWide = (vParent.compare(0, 2, L"\\\\") == 0)
+                    ? (L"\\\\?\\UNC\\" + vParent.substr(2))
+                    : (L"\\\\?\\" + vParent);
+                if (OverlayIsDirectory(realParentWide))
+                {
+                    std::wstring srcRoot(g_bazelOverlaySourceRoot ? g_bazelOverlaySourceRoot : L"");
+                    while (!srcRoot.empty() && srcRoot.back() == L'\\') srcRoot.pop_back();
+                    if (!srcRoot.empty() &&
+                        CompareStringOrdinal(vParent.c_str(), -1, srcRoot.c_str(), -1, TRUE) == CSTR_EQUAL)
+                    {
+                        parentVisible = true;
+                    }
+                    else
+                    {
+                        PolicyResult parentPolicy;
+                        parentVisible = !ShouldDeniedReadsAsNotFound() ||
+                            !parentPolicy.Initialize(vParent.c_str()) ||
+                            !OverlayRealFileHiddenByFilter(parentPolicy);
+                    }
+                }
+            }
+            return parentVisible
+                ? (extRoot + L"\\__bsx_nonexistent_leaf__")
+                : (extRoot + L"\\__bsx_nonexistent_dir__\\__bsx_leaf__");
         }
 
         EnsureBackingParentDirs(baseBacking);
@@ -578,8 +639,7 @@ std::wstring ResolveOverlayOpenPath(
         // rather than the default unnamed data stream (normalized to "" by SplitNtfsStreamSuffix).
         const bool isAlternateNamedStream = !streamSuffix.empty();
 
-        if (!backingExists && !OverlayRealFileHiddenByFilter(policyResult) &&
-            OverlayPathExists(realWidePath.c_str()))
+        if (!backingExists && visibleRealExists)
         {
             if (isAlternateNamedStream ||
                 (dwCreationDisposition != CREATE_ALWAYS &&
@@ -630,12 +690,15 @@ std::wstring ResolveOverlayOpenPath(
     // opens the real scratch binary. Restricted to overlay-only parents so real
     // directories keep returning their authentic status and real siblings stay visible.
     {
-        const size_t vsep = virtualPath.find_last_of(L'\\');
-        const size_t bsep = backing.find_last_of(L'\\');
+        const size_t vsep = baseVirtual.find_last_of(L'\\');
+        const size_t bsep = baseBacking.find_last_of(L'\\');
         if (vsep != std::wstring::npos && bsep != std::wstring::npos)
         {
-            const std::wstring realParentWide = L"\\\\?\\" + virtualPath.substr(0, vsep);
-            const std::wstring backingParent = backing.substr(0, bsep);
+            const std::wstring vParent = baseVirtual.substr(0, vsep);
+            const std::wstring realParentWide = (vParent.compare(0, 2, L"\\\\") == 0)
+                ? (L"\\\\?\\UNC\\" + vParent.substr(2))
+                : (L"\\\\?\\" + vParent);
+            const std::wstring backingParent = baseBacking.substr(0, bsep);
             if (!OverlayPathExists(realParentWide) && OverlayIsDirectory(backingParent))
             {
                 return backing;
