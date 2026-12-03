@@ -869,6 +869,31 @@ static std::wstring ResolveToolPath(const std::wstring& normalizedArg0,
         SearchToolInPath(nullptr, normalizedArg0.c_str(), defaultExt, resolved)) {
         return ToAbsolute(resolved);
     }
+    // When PATH is unset or empty (e.g. Bazel actions with use_default_shell_env=False
+    // such as rules_python's PyWriteBuildData invoking bare "powershell.exe"),
+    // Win32 SearchPathW(nullptr, ...) searches System32 and Windows but omits the
+    // standard inbox System32 subdirectories on Windows's default system PATH.
+    // Mirror POSIX execvp()'s unset-PATH fallback by checking those inbox System32
+    // subdirectories without mutating the child's environment.
+    wchar_t pathProbe[2]{};
+    if (GetEnvironmentVariableW(L"PATH", pathProbe, 2) == 0) {
+        wchar_t sysDirBuf[MAX_PATH]{};
+        DWORD sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
+        if (sysLen > 0 && sysLen < MAX_PATH) {
+            std::wstring sysDir(sysDirBuf, sysLen);
+            static constexpr const wchar_t* kInboxSubdirs[] = {
+                L"\\WindowsPowerShell\\v1.0",
+                L"\\Wbem",
+                L"\\OpenSSH",
+            };
+            for (const wchar_t* sub : kInboxSubdirs) {
+                std::wstring dir = sysDir + sub;
+                if (SearchToolInPath(dir.c_str(), normalizedArg0.c_str(), defaultExt, resolved)) {
+                    return ToAbsolute(resolved);
+                }
+            }
+        }
+    }
     return ToAbsolute(workingDir + L"\\" + normalizedArg0);
 }
 

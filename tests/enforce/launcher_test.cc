@@ -486,5 +486,71 @@ TEST_F(EnforceTest, ExtensionlessToolPrefersExeOverDecoyBatAndExplicitBatRuns) {
     EXPECT_TRUE(Exists(decoyMarker));
 }
 
+// Regression (Bazel self-build / rules_python PyWriteBuildData): When an action
+// runs with use_default_shell_env=False (PATH unset), bare OS inbox tools under
+// System32 subdirectories (e.g. "powershell.exe" in System32\WindowsPowerShell\v1.0)
+// must still resolve cleanly without leaking a synthetic PATH into the child.
+TEST_F(EnforceTest, BareInboxPowerShellResolvesWhenPathEnvIsUnset) {
+    wchar_t sysDir[MAX_PATH]{};
+    DWORD sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    ASSERT_GT(sysLen, 0u);
+    std::wstring psExe = std::wstring(sysDir, sysLen) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    if (!Exists(psExe)) GTEST_SKIP() << "WindowsPowerShell absent on host";
+
+    auto ws = NewWorkspace();
+    auto actionTmp = NewWorkspace();
+    auto outMarker = Join(ws, L"path_check.txt");
+
+    struct ScopedEnvVar {
+        const wchar_t* name;
+        std::wstring saved;
+        bool hadVal = false;
+        ScopedEnvVar(const wchar_t* n, const wchar_t* v) : name(n) {
+            DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+            if (need > 0) {
+                saved.resize(need);
+                DWORD got = GetEnvironmentVariableW(name, &saved[0], need);
+                saved.resize(got);
+                hadVal = true;
+            }
+            SetEnvironmentVariableW(name, v);
+        }
+        ~ScopedEnvVar() {
+            SetEnvironmentVariableW(name, hadVal ? saved.c_str() : nullptr);
+        }
+    };
+    ScopedEnvVar unsetPath(L"PATH", nullptr);
+    // Grant a writable TMP/TEMP (matching Bazel's per-action temp dir) so
+    // PowerShell's AppLocker/WDAC __PSScriptPolicyTest_*.ps1 probe can run in
+    // FullLanguage mode on managed Windows hosts.
+    ScopedEnvVar tmpEnv(L"TMP", actionTmp.c_str());
+    ScopedEnvVar tempEnv(L"TEMP", actionTmp.c_str());
+
+    EXPECT_EQ(0, RunSandbox({L"-W", ws, L"-w", actionTmp, L"-w", outMarker, L"--",
+                             L"powershell.exe", L"-NoProfile", L"-NonInteractive",
+                             L"-Command",
+                             L"[IO.File]::WriteAllText('" + outMarker +
+                                 L"', 'PATH=' + [string]$env:PATH)"}));
+    ASSERT_TRUE(Exists(outMarker));
+    EXPECT_EQ("PATH=", ReadText(outMarker));
+
+    // Empty PATH="" must behave identically to unset PATH.
+    auto outMarkerEmpty = Join(ws, L"path_empty_check.txt");
+    SetEnvironmentVariableW(L"PATH", L"");
+    EXPECT_EQ(0, RunSandbox({L"-W", ws, L"-w", actionTmp, L"-w", outMarkerEmpty, L"--",
+                             L"powershell.exe", L"-NoProfile", L"-NonInteractive",
+                             L"-Command",
+                             L"[IO.File]::WriteAllText('" + outMarkerEmpty +
+                                 L"', 'PATH=' + [string]$env:PATH)"}));
+    ASSERT_TRUE(Exists(outMarkerEmpty));
+    EXPECT_EQ("PATH=", ReadText(outMarkerEmpty));
+
+    // When PATH IS explicitly set to a non-empty directory that omits PowerShell,
+    // ResolveToolPath must honor that explicit PATH rather than overriding it.
+    SetEnvironmentVariableW(L"PATH", actionTmp.c_str());
+    EXPECT_NE(0, RunSandbox({L"-W", ws, L"-w", actionTmp, L"--",
+                             L"powershell.exe", L"-NoProfile", L"-Command", L"exit 0"}));
+}
+
 }  // namespace
 }  // namespace bsx
