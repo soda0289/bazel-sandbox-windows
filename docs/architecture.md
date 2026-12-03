@@ -38,7 +38,7 @@ The repository compiles into two co-located x64 native binaries (`BazelSandbox.e
 │     BazelSandbox.exe      │       │          DetoursServices.dll           │
 │                           │       │                                        │
 │  ┌─────────────────────┐  │       │  ┌──────────────────────────────────┐  │
-│  │ main + launcher_core│  │       │  │ vendor/detours-services/         │  │
+│  │ main + launcher_core│  │       │  │ src/enforcement/                 │  │
 │  │  CLI, Job Object,   │  │       │  │  • DetoursServices.cpp (attach)  │  │
 │  │  output parent dirs,│  │       │  │  • Hooks*.cpp (Win32 / NT hooks) │  │
 │  │  stats & -D summary │  │       │  │  • PolicySearch / CanonicalPath  │  │
@@ -56,7 +56,7 @@ The repository compiles into two co-located x64 native binaries (`BazelSandbox.e
 
 1. **Launcher (`src/main.cpp` + `//:launcher_core` + `src/child_launcher.{h,cpp}`):** Pure Win32/C++17 executable (links zero BuildXL code). Modularized into Detours-free testable units (`cli_options`, `launcher_paths`, `tool_resolver`, `overlay_store`, `launcher_manifest`, `stats_writer`, `denial_summary`) plus `child_launcher` (`DetourCreateProcessWithDllExW`, `DetourCopyPayloadToProcess`, kill-on-close Job Object, and `-T`/`-t` timeouts).
 2. **Manifest Compiler (`src/manifest_builder.{h,cpp}`):** Clean-room native serializer for the binary `FileAccessManifest` (FAM) blob consumed by `DetoursServices.dll`. Compiles hierarchical `-r`/`-w`/`-b` scopes into an open-addressing hash-indexed path trie using invariant UTF-16 uppercase folding and FNV-1 hashing, preceded by 4-byte-aligned header blocks for flags, report path, DLL paths, and overlay backing/source roots.
-3. **Interception & Policy Core (`vendor/detours-services/`):** Hard-forked C++ engine originating from `microsoft/BuildXL` (MIT), built directly against stock upstream `microsoft/Detours`. Centralizes `DetourAttach` registration in `DetoursServices.cpp` and splits the intercepted API surface across focused `Hooks*.cpp` modules alongside canonical path normalization, O(depth) trie lookups (`FindFileAccessPolicyInTree`), NT root-alias translation, and `CreateProcessW/A` child-process re-injection.
+3. **Interception & Policy Core (`src/enforcement/`):** Hard-forked C++ engine originating from `microsoft/BuildXL` (MIT), built directly against stock upstream `microsoft/Detours`. Centralizes `DetourAttach` registration in `DetoursServices.cpp` and splits the intercepted API surface across focused `Hooks*.cpp` modules alongside canonical path normalization, O(depth) trie lookups (`FindFileAccessPolicyInTree`), NT root-alias translation, and `CreateProcessW/A` child-process re-injection.
 4. **Write Overlay & Enumeration Engine (`src/overlay_engine.{h,cpp}`, `src/overlay_enumeration.{h,cpp}`, `src/overlay_paths.{h,cpp}`, `src/dir_enum_records.{h,cpp}`):** Project-owned virtual filesystem and directory-filtering layer implementing `--write-overlay` (backing-store-as-truth redirection, copy-up, handle overlay tracking, working-directory reverse mapping) and `--filter-inputs` (`NtQueryDirectoryFile[Ex]`, `GetFileInformationByHandleEx`, and `FindFirstFile`/`FindNextFile` buffer filtering and overlay entry splicing), with pure path-mapping and `FILE_*_DIR_INFORMATION` record codecs isolated into standalone unit-tested libraries.
 5. **Network Sandbox (`src/network_detours.{h,cpp}`):** Separate translation unit (so `<winsock2.h>` precedes `<windows.h>`) detouring 15 `ws2_32.dll` entry points for `-N` (loopback destinations/DNS only) and `-n` (total network block), paired with raw `\Device\Afd` kernel socket blocking in `NtCreateFile`/`ZwCreateFile` under `-n`.
 
@@ -228,7 +228,7 @@ Build actions frequently spawn deep process trees (`cmd.exe` -> `bash.exe` -> `p
 
 ## 8. Critical Build & Runtime Invariants
 
- Maintainers modifying `src/` or `vendor/detours-services/` must preserve four non-negotiable invariants:
+ Maintainers modifying `src/` or `src/enforcement/` must preserve four non-negotiable invariants:
 
 1. **Static CRT Linkage (`/MT`, No `_DLL`):**
    * `DetoursServices.dll` is injected into arbitrary binaries (which may load incompatible `vcruntime` / `msvcp` DLL versions or run before CRT initialization stabilizes). Linking `/MT` (`--features=static_link_msvcrt` in `.bazelrc`, enforced by `#ifdef _DLL` `#error` in `DetoursServices.cpp`) embeds a self-contained static CRT in the DLL.

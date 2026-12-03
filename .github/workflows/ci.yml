@@ -46,7 +46,7 @@ jobs:
           path: |
             C:/bazel-repo-cache
             C:/bazel-disk-cache
-          key: bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-${{ hashFiles('BUILD.bazel', 'vendor/BUILD.bazel', 'tests/BUILD.bazel') }}
+          key: bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-${{ hashFiles('BUILD.bazel', 'src/enforcement/BUILD.bazel', 'tests/BUILD.bazel') }}
           restore-keys: |
             bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-
             bazel-win-

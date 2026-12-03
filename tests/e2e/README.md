@@ -347,7 +347,7 @@ undeclared input byte-for-byte unchanged:
   a `NOT_FOUND` no-op; the real undeclared input is never touched.
 
 The last-three guards regression-test a real hermeticity leak (fixed in
-`vendor/detours-services/PolicyResult.cpp`, `HasOverlayBackingShadow`): deleting or
+`src/enforcement/PolicyResult.cpp`, `HasOverlayBackingShadow`): deleting or
 renaming away an overlay copy created over a hidden input used to clear the backing
 store but leave a stale created-set mark, which re-revealed the masked real
 input's existence *and* bytes. The fix (and the later removal of the created-set

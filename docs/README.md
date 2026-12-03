@@ -13,7 +13,7 @@ Welcome to the `bazel-sandbox-windows` technical documentation. This directory c
 ### 2. Architecture & Internals
 * **[`architecture.md`](architecture.md)** — **Software Architect reference.** Covers the subtractive in-place isolation model, module decomposition, 6-stage action lifecycle, binary `FileAccessManifest` FNV-1 path trie, `--filter-inputs` (`NOT_FOUND` masking, `DeclaredInput` `0x2000` junction rescue, `NtQueryDirectoryFile` compaction), `--write-overlay` CoW VFS, cross-process file-append reporting, and `/MT` CRT invariants.
 * **[`hooked-functions.md`](hooked-functions.md)** — Complete module-by-module reference of all **82 intercepted Windows APIs** (`ntdll.dll`, `kernel32.dll` / `kernelbase.dll`, and `ws2_32.dll`).
-* **[`vendor/PROVENANCE.md`](../vendor/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit lineage, vendored file map, and post-fork dead-code pruning record.
+* **[`src/enforcement/PROVENANCE.md`](../src/enforcement/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit lineage and hard-fork divergence summary.
 
 ### 3. Project History & Ecosystem Comparisons
 * **[`history-and-design-evolution.md`](history-and-design-evolution.md)** — Where this project came from (GSoC 2018 `rongjiecomputer/BuildXL`), why we re-grounded on C++17 and stock upstream Detours, and what happened with every major experiment along the way (NTFS symlink farms, Windows `ProjFS` / `PrjFlt` hydration benchmarks, `ACCESS_DENIED` vs `NOT_FOUND`, the `goyacc` concurrent write race, and the evolution of `--write-overlay`).

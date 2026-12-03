@@ -3,14 +3,14 @@
 This is the authoritative list of every Windows API the sandbox intercepts
 (detours) at runtime, grouped by owning module. The single source of truth is the
 `ATTACH(...)` table in
-[`vendor/detours-services/DetoursServices.cpp`](../vendor/detours-services/DetoursServices.cpp)
+[`src/enforcement/DetoursServices.cpp`](../src/enforcement/DetoursServices.cpp)
 (`AttachDetours()`); this document mirrors it. If you add or remove a hook, update
 both.
 
 Each entry is attached with Microsoft Detours: `Real_<Name> = ::<Name>` captures
 the original trampoline, and `DetourAttach()` redirects the function body to
-`Detoured_<Name>` (implemented across `vendor/detours-services/Hooks*.cpp` and
-declared in [`vendor/detours-services/DetouredFunctions.h`](../vendor/detours-services/DetouredFunctions.h)).
+`Detoured_<Name>` (implemented across `src/enforcement/Hooks*.cpp` and
+declared in [`src/enforcement/DetouredFunctions.h`](../src/enforcement/DetouredFunctions.h)).
 
 ## Totals
 
@@ -177,7 +177,7 @@ Attached by `src/network_detours.cpp` only when the manifest sets `NetworkLoopba
 To regenerate the raw hook list from source:
 
 ```powershell
-Select-String -Path vendor\detours-services\DetoursServices.cpp `
+Select-String -Path src\enforcement\DetoursServices.cpp `
   -Pattern '^\s*ATTACH\((\w+)\);' |
   ForEach-Object { $_.Matches[0].Groups[1].Value }
 ```

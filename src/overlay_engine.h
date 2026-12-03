@@ -1,11 +1,8 @@
 // overlay_engine.h - Bazel write-overlay (Model W) redirect + input-filter helpers.
 //
-// Project-owned code. This is NOT part of the vendored Microsoft BuildXL
-// DetoursServices engine under vendor/; it implements the write-overlay
-// backing-store redirection and the input-filter visibility predicates used by the
-// file-system hooks in vendor/detours-services/DetouredFunctions.cpp. Extracted
-// from that translation unit to keep project-authored logic out of the vendored
-// code and shrink the vendor patch. See docs/architecture.md.
+// Project-owned code. Implements the write-overlay backing-store redirection
+// and the input-filter visibility predicates used by the file-system hooks in
+// src/enforcement/Hooks*.cpp. See docs/architecture.md.
 //
 // Licensed under the MIT License (see LICENSE).
 

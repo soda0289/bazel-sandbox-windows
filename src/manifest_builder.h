@@ -68,7 +68,7 @@ enum FileAccessManifestFlag : uint32_t {
 // FileAccessManifestExtraFlag bits (the manifest's second flag word; parsed into
 // g_fileAccessManifestExtraFlags by the DLL). The values below marked "Bazel"
 // are fork-specific extensions not present in BuildXL's C# enum. CODESYNC:
-// FOR_ALL_FAM_EXTRA_FLAGS in vendor/detours-services/DataTypes.h.
+// FOR_ALL_FAM_EXTRA_FLAGS in src/enforcement/DataTypes.h.
 enum FileAccessManifestExtraFlag : uint32_t {
     ExtraFlag_None = 0x0,
     // Report a denied READ of an existing-but-undeclared path as NOT_FOUND
@@ -82,7 +82,7 @@ enum FileAccessManifestExtraFlag : uint32_t {
     ExtraFlag_WriteOverlay = 0x1000,
     // Network sandboxing policy carried immutably in the Detours manifest
     // payload (instead of a mutable environment variable). CODESYNC:
-    // FOR_ALL_FAM_EXTRA_FLAGS in vendor/detours-services/DataTypes.h.
+    // FOR_ALL_FAM_EXTRA_FLAGS in src/enforcement/DataTypes.h.
     ExtraFlag_NetworkLoopbackOnly = 0x2000,
     ExtraFlag_NetworkBlockAll = 0x4000,
 };

@@ -3,12 +3,12 @@ load("//:defs.bzl", "WIN10_DEFINES")
 
 package(default_visibility = ["//visibility:public"])
 
-# Project-owned write-overlay engine sources, compiled INTO the vendored
-# //vendor:detours_services library (they need stdafx.h + vendored types, so they
-# cannot be a standalone stdafx-free library like //:network_detours). Exported so
-# //vendor can reference them across the package boundary; the -I src include path
-# reaches that compile transitively via the //:network_detours / //:detours_compat
-# deps. See src/overlay_engine.h.
+# Project-owned write-overlay engine sources, compiled INTO the
+# //src/enforcement:detours_services library (they need stdafx.h + enforcement
+# types, so they cannot be a standalone stdafx-free library like
+# //:network_detours). Exported so //src/enforcement can reference them across
+# the package boundary; the -I src include path reaches that compile transitively
+# via the //:network_detours / //:detours_compat deps. See src/overlay_engine.h.
 exports_files([
     "src/overlay_engine.cpp",
     "src/overlay_engine.h",
@@ -18,8 +18,8 @@ exports_files([
 
 # ---------------------------------------------------------------------------
 # Pure lexical write-overlay path mapping & NT directory-record buffer cores.
-# No BuildXL/Detours dependency: linked by //vendor:detours_services and tested
-# directly in-process by //tests:overlay_paths_unit and //tests:dir_enum_unit.
+# No BuildXL/Detours dependency: linked by //src/enforcement:detours_services and
+# tested directly in-process by //tests:overlay_paths_unit and //tests:dir_enum_unit.
 # ---------------------------------------------------------------------------
 cc_library(
     name = "overlay_paths",
@@ -114,9 +114,9 @@ cc_library(
 )
 
 # ---------------------------------------------------------------------------
-# Header-only compatibility shim (a no-op DetourInit()) that lets the vendored
-# engine link against stock upstream Detours. Exposed as a library so the
-# vendored engine in //vendor can force-include it across the package boundary
+# Header-only compatibility shim (a no-op DetourInit()) that lets the enforcement
+# engine link against stock upstream Detours. Exposed as a library so
+# //src/enforcement can force-include it across the package boundary
 # (carrying both the header and its -I src path).
 # ---------------------------------------------------------------------------
 cc_library(
@@ -130,14 +130,14 @@ cc_library(
 # DetoursServices.dll - the hook DLL injected into every sandboxed child.
 #
 # linkshared=True + a `.dll` target name produces the shared library directly.
-# All the real code comes from //vendor:detours_services; this target only adds
-# the anchor export and links it into a shared library.
+# All the real code comes from //src/enforcement:detours_services; this target
+# only adds the anchor export and links it into a shared library.
 # ---------------------------------------------------------------------------
 cc_binary(
     name = "DetoursServices.dll",
     srcs = ["src/dll_export_anchor.cpp"],
     linkshared = True,
-    deps = ["//vendor:detours_services"],
+    deps = ["//src/enforcement:detours_services"],
 )
 
 # ---------------------------------------------------------------------------

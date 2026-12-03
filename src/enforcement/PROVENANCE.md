@@ -1,19 +1,19 @@
-# Vendored source provenance
+# Enforcement engine provenance
 
-`vendor/detours-services/` contains a permanently forked, Windows-only derivative of the native `DetoursServices` enforcement engine from [microsoft/BuildXL](https://github.com/microsoft/BuildXL), licensed under the MIT License (see [`LICENSE`](../LICENSE)).
+`src/enforcement/` contains a permanently forked, Windows-only derivative of the native `DetoursServices` enforcement engine from [microsoft/BuildXL](https://github.com/microsoft/BuildXL), licensed under the MIT License (see [`LICENSE`](../../LICENSE)).
 
 ## Upstream Attribution
 
 | Component | Upstream Repository | Pinned Commit | License |
 | --- | --- | --- | --- |
-| `vendor/detours-services/` | [`microsoft/BuildXL`](https://github.com/microsoft/BuildXL) (`Public/Src/Sandbox/Windows/DetoursServices/`) | `13c5c9d4a2c80da70038cb4cf81e4833a3422f68` | MIT |
+| `src/enforcement/` | [`microsoft/BuildXL`](https://github.com/microsoft/BuildXL) (`Public/Src/Sandbox/Windows/DetoursServices/`) | `13c5c9d4a2c80da70038cb4cf81e4833a3422f68` | MIT |
 | `@detours` (fetched via `MODULE.bazel`) | [`microsoft/Detours`](https://github.com/microsoft/Detours) | `d644ce94e8c7f7f5a31591577c78134ea3ac1fae` | MIT |
 
 ## Hard-Fork Status
 
 This enforcement engine is an **independently maintained hard fork** and does not track upstream `microsoft/BuildXL` or maintain wire-format compatibility with BuildXL's `FileAccessManifest`:
 
-- The manifest serializer is implemented clean-room in [`src/manifest_builder.cpp`](../src/manifest_builder.cpp) (`Public/Src/Sandbox/Common/` is not vendored).
+- The manifest serializer is implemented clean-room in [`src/manifest_builder.cpp`](../manifest_builder.cpp) (`Public/Src/Sandbox/Common/` is not included).
 - The last close-to-upstream snapshot (prior to post-fork subsystem removals and modularization) is preserved in git history at tag **`vendored-buildxl-baseline-13c5c9d`**.
 
 ## Architectural Divergence Summary

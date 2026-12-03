@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) Microsoft Corporation (vendored DetoursServices and Detours components; see vendor/PROVENANCE.md)
+Copyright (c) Microsoft Corporation (DetoursServices and Detours components; see src/enforcement/PROVENANCE.md)
 Copyright (c) bazel-sandbox-windows contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

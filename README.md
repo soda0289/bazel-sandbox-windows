@@ -236,11 +236,11 @@ Start at [`docs/README.md`](docs/README.md) for the complete architecture and hi
 * **[`docs/hooked-functions.md`](docs/hooked-functions.md)** — Complete catalog of intercepted Win32, NT native, process, directory, and Winsock APIs.
 * **[`docs/comparisons.md`](docs/comparisons.md)** — Architectural comparison against `linux-sandbox`, Microsoft Execution Containers (`windows-sandbox-mxc`) / filter drivers (`ProjFS` / `WinFsp`), and the original GSoC 2018 prototype.
 * **[`docs/testing-and-benchmarks.md`](docs/testing-and-benchmarks.md)** — GoogleTest enforcement suite, 8-ecosystem E2E matrix, real-world differential smoke tests, and `rules_js` Windows runfiles notes.
-* **[`vendor/PROVENANCE.md`](vendor/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit, file map, and post-fork pruning log.
+* **[`src/enforcement/PROVENANCE.md`](src/enforcement/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit lineage and hard-fork divergence summary.
 
 ---
 
 ## License
 
-MIT License — see [`LICENSE`](LICENSE) and [`vendor/PROVENANCE.md`](vendor/PROVENANCE.md).
+MIT License — see [`LICENSE`](LICENSE) and [`src/enforcement/PROVENANCE.md`](src/enforcement/PROVENANCE.md).
 

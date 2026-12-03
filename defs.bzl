@@ -6,7 +6,7 @@
 # uses (FileDispositionInfoEx / FileRenameInfoEx, NTDDI_WIN10_RS1+) are visible.
 # These appear after the toolchain's define on the command line, so they win.
 #
-# Used by both //:... targets and //vendor:detours_services; keep it here so the
+# Used by both //:... targets and //src/enforcement:detours_services; keep it here so the
 # Windows target version cannot drift between the two packages.
 WIN10_DEFINES = [
     "_WIN32_WINNT=0x0A00",
