@@ -606,28 +606,6 @@ NTSTATUS NTAPI Detoured_NtClose(
     __in HANDLE Handle
     );
 
-BOOLEAN NTAPI Detoured_RtlFreeHeap(
-    _In_     PVOID HeapHandle,
-    _In_opt_ ULONG Flags,
-    _In_     PVOID HeapBase);
-
-PVOID NTAPI Detoured_RtlAllocateHeap(
-    _In_ PVOID HeapHandle,
-    _In_opt_ ULONG Flags,
-    _In_ SIZE_T Size);
-
-PVOID NTAPI Detoured_RtlReAllocateHeap(
-    _In_ PVOID HeapHandle,
-    _In_ ULONG Flags,
-    _In_opt_ PVOID BaseAddress,
-    _In_ SIZE_T Size);
-
-LPVOID WINAPI Detoured_VirtualAlloc(
-    _In_opt_ LPVOID lpAddress,
-    _In_ SIZE_T dwSize,
-    _In_ DWORD flAllocationType,
-    _In_ DWORD flProtect);
-
 BOOL WINAPI Detoured_CreatePipe(
     _Out_          PHANDLE               hReadPipe,
     _Out_          PHANDLE               hWritePipe,

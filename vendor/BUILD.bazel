@@ -3,7 +3,7 @@ load("//:defs.bzl", "WIN10_DEFINES")
 
 package(default_visibility = ["//visibility:public"])
 
-# The 17 vendored BuildXL DetoursServices translation units.
+# BuildXL-derived DetoursServices enforcement translation units.
 _DETOURS_SERVICES_SRCS = [
     "detours-services/Assertions.cpp",
     "detours-services/CanonicalizedPath.cpp",
@@ -11,13 +11,19 @@ _DETOURS_SERVICES_SRCS = [
     "detours-services/PolicyResult_common.cpp",
     "detours-services/DebuggingHelpers.cpp",
     "detours-services/DetoursServices.cpp",
-    "detours-services/DetouredFunctions.cpp",
+    "detours-services/HooksSupport.cpp",
+    "detours-services/HooksHandleFileInfo.cpp",
+    "detours-services/HooksProcessAndHandle.cpp",
+    "detours-services/HooksFileOpenAndAttrs.cpp",
+    "detours-services/HooksFileCopyMove.cpp",
+    "detours-services/HooksFileDeleteLinkDir.cpp",
+    "detours-services/HooksDirectoryEnum.cpp",
+    "detours-services/HooksNtNative.cpp",
     "detours-services/DetoursHelpers.cpp",
     "detours-services/FileAccessHelpers.cpp",
     "detours-services/DetouredScope.cpp",
     "detours-services/StringOperations.cpp",
     "detours-services/SendReport.cpp",
-    "detours-services/stdafx.cpp",
     "detours-services/HandleOverlay.cpp",
     "detours-services/PolicySearch.cpp",
     "detours-services/DetouredProcessInjector.cpp",
@@ -29,6 +35,8 @@ _DETOURS_SERVICES_SRCS = [
 _PROJECT_OVERLAY_SRCS = [
     "//:src/overlay_engine.cpp",
     "//:src/overlay_engine.h",
+    "//:src/overlay_enumeration.cpp",
+    "//:src/overlay_enumeration.h",
 ]
 
 # ---------------------------------------------------------------------------
@@ -86,7 +94,9 @@ cc_library(
     alwayslink = True,
     deps = [
         "//:detours_compat",
+        "//:dir_enum_records",
         "//:network_detours",
+        "//:overlay_paths",
         "@detours//:detours",
     ],
 )

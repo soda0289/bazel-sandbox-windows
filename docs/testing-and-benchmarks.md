@@ -15,11 +15,14 @@ Run the entire Tier 1 suite from the repository root:
 bazel test //...
 ```
 
-All 10 test targets compile cleanly under MSVC `/W4 /WX` and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
+All 13 test targets compile cleanly under MSVC `/W4 /WX` (with the 4 Detours-free unit suites also runnable under MSVC AddressSanitizer via `--config=asan_units`), and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
 
 | Target | Coverage Focus |
 |--------|----------------|
 | `//tests:manifest_unit` | Byte-for-byte `FileAccessManifest` header layout, golden FNV-1 UTF-16 path hashes, invariant Unicode case folding, and `-b` over `-r`/`-w` same-path precedence. |
+| `//tests:overlay_paths_unit` | Pure path-algebra unit tests for overlay forward/reverse mapping, source-root boundary checks, NT `\??\`/`\\?\` prefix handling, and drive-fallback layout. |
+| `//tests:dir_enum_unit` | Pure buffer-codec unit tests across all 8 `FILE_*_DIR_INFORMATION` layouts: in-place compaction, 8-byte alignment, entry-0 removal, overlay entry packing, and wildcard matching. |
+| `//tests:launcher_unit` | Detours-free launcher unit tests covering `@response` files, CLI flags, 8.3 short-path expansion, PE bitness checks, protobuf varint stats encoding, denial log deduplication, and output-parent derivation. |
 | `//tests:enforce_scopes_cc` | Read-only outside-`-W` baseline, blocked `-W`, nested `-r`/`-w`/`-b` overrides, single-file vs directory cones, case-insensitivity, and 3-level child/grandchild propagation. |
 | `//tests:enforce_filesystem_cc` | Win32 + NT native (`NtCreateFile`, `NtOpenFile`, `NtSetInformationFile` with `RootDirectory` handles), ANSI `*A` wrappers, pre-op compound checks (`CopyFileEx`, `CopyFile2`, `ReplaceFile`, `MoveFileWithProgress`, `CreateHardLink`), `FILE_DISPOSITION_INFO`, and `DELETE_ON_CLOSE`. |
 | `//tests:enforce_modes_cc` | Default `--filter-inputs` + `--write-overlay` matrix, `NOT_FOUND` masking, directory enumeration compaction (including entry-0 removal & multi-batch refill), CoW copy-up, whiteouts, CWD virtualization, `-S` protobuf stats, and `-D` human-readable denial summaries. |

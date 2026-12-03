@@ -38,26 +38,26 @@ The repository compiles into two co-located x64 native binaries (`BazelSandbox.e
 │     BazelSandbox.exe      │       │          DetoursServices.dll           │
 │                           │       │                                        │
 │  ┌─────────────────────┐  │       │  ┌──────────────────────────────────┐  │
-│  │    src/main.cpp     │  │       │  │ vendor/detours-services/         │  │
-│  │  CLI, Job Object,   │  │       │  │  • Detours.cpp (DLL bootstrap)   │  │
-│  │  output parent dirs,│  │       │  │  • DetouredFunctions.cpp (hooks) │  │
+│  │ main + launcher_core│  │       │  │ vendor/detours-services/         │  │
+│  │  CLI, Job Object,   │  │       │  │  • DetoursServices.cpp (attach)  │  │
+│  │  output parent dirs,│  │       │  │  • Hooks*.cpp (Win32 / NT hooks) │  │
 │  │  stats & -D summary │  │       │  │  • PolicySearch / CanonicalPath  │  │
 │  └──────────┬──────────┘  │       │  │  • DetouredProcessInjector       │  │
 │             │             │       │  └────────┬───────────────┬─────────┘  │
 │             ▼             │       │           │               │            │
 │  ┌─────────────────────┐  │       │           ▼               ▼            │
 │  │ manifest_builder.cpp│  │       │  ┌─────────────────┐ ┌──────────────┐  │
-│  │  Binary FAM blob &  │──┼───────┼─►│overlay_engine   │ │network_      │  │
-│  │  FNV-1 path trie    │  │payload│  │(CoW + enum      │ │detours.cpp   │  │
-│  └─────────────────────┘  │       │  │ filter, src/)   │ │(Winsock/AFD) │  │
+│  │  Binary FAM blob &  │──┼───────┼─►│overlay_engine + │ │network_      │  │
+│  │  FNV-1 path trie    │  │payload│  │overlay_enum     │ │detours.cpp   │  │
+│  └─────────────────────┘  │       │  │(CoW/filter,src/)│ │(Winsock/AFD) │  │
 └───────────────────────────┘       │  └─────────────────┘ └──────────────┘  │
                                     └────────────────────────────────────────┘
 ```
 
-1. **Launcher (`src/main.cpp`):** Pure Win32/C++17 executable (links zero BuildXL code). Parses CLI flags and `@response` files, validates x64 PE target architecture, pre-creates output parent directories, allocates the per-invocation write-overlay backing root and optional denial report file, builds the binary manifest, creates a kill-on-close Job Object, spawns the suspended child via `DetourCreateProcessWithDllExW`, copies the manifest payload via `DetourCopyPayloadToProcess`, enforces `-T`/`-t` timeouts, writes `-S` protobuf stats, and formats the `-D` human-readable denial summary.
+1. **Launcher (`src/main.cpp` + `//:launcher_core` + `src/child_launcher.{h,cpp}`):** Pure Win32/C++17 executable (links zero BuildXL code). Modularized into Detours-free testable units (`cli_options`, `launcher_paths`, `tool_resolver`, `overlay_store`, `launcher_manifest`, `stats_writer`, `denial_summary`) plus `child_launcher` (`DetourCreateProcessWithDllExW`, `DetourCopyPayloadToProcess`, kill-on-close Job Object, and `-T`/`-t` timeouts).
 2. **Manifest Compiler (`src/manifest_builder.{h,cpp}`):** Clean-room native serializer for the binary `FileAccessManifest` (FAM) blob consumed by `DetoursServices.dll`. Compiles hierarchical `-r`/`-w`/`-b` scopes into an open-addressing hash-indexed path trie using invariant UTF-16 uppercase folding and FNV-1 hashing, preceded by 4-byte-aligned header blocks for flags, report path, DLL paths, and overlay backing/source roots.
-3. **Interception & Policy Core (`vendor/detours-services/`):** Pruned C++ engine originating from `microsoft/BuildXL` (MIT), adapted to build against stock upstream `microsoft/Detours`. Performs canonical path normalization, O(depth) trie lookups (`FindFileAccessPolicyInTree`), NT root-alias translation, and `CreateProcessW/A` child-process re-injection.
-4. **Write Overlay & Enumeration Engine (`src/overlay_engine.{h,cpp}`):** Project-owned virtual filesystem and directory-filtering layer implementing `--write-overlay` (backing-store-as-truth redirection, copy-up, handle overlay tracking, working-directory reverse mapping) and `--filter-inputs` (`NtQueryDirectoryFile[Ex]`, `GetFileInformationByHandleEx`, and `FindFirstFile`/`FindNextFile` buffer filtering and overlay entry splicing).
+3. **Interception & Policy Core (`vendor/detours-services/`):** Hard-forked C++ engine originating from `microsoft/BuildXL` (MIT), built directly against stock upstream `microsoft/Detours`. Centralizes `DetourAttach` registration in `DetoursServices.cpp` and splits the intercepted API surface across focused `Hooks*.cpp` modules alongside canonical path normalization, O(depth) trie lookups (`FindFileAccessPolicyInTree`), NT root-alias translation, and `CreateProcessW/A` child-process re-injection.
+4. **Write Overlay & Enumeration Engine (`src/overlay_engine.{h,cpp}`, `src/overlay_enumeration.{h,cpp}`, `src/overlay_paths.{h,cpp}`, `src/dir_enum_records.{h,cpp}`):** Project-owned virtual filesystem and directory-filtering layer implementing `--write-overlay` (backing-store-as-truth redirection, copy-up, handle overlay tracking, working-directory reverse mapping) and `--filter-inputs` (`NtQueryDirectoryFile[Ex]`, `GetFileInformationByHandleEx`, and `FindFirstFile`/`FindNextFile` buffer filtering and overlay entry splicing), with pure path-mapping and `FILE_*_DIR_INFORMATION` record codecs isolated into standalone unit-tested libraries.
 5. **Network Sandbox (`src/network_detours.{h,cpp}`):** Separate translation unit (so `<winsock2.h>` precedes `<windows.h>`) detouring 15 `ws2_32.dll` entry points for `-N` (loopback destinations/DNS only) and `-n` (total network block), paired with raw `\Device\Afd` kernel socket blocking in `NtCreateFile`/`ZwCreateFile` under `-n`.
 
 ---
@@ -177,7 +177,7 @@ When a **read-only open or probe on a denied literal path** inside `-W` traverse
 
 ### 5.3 In-Place Directory Enumeration Compaction
 
-`src/overlay_engine.cpp` intercepts `NtQueryDirectoryFile`, `NtQueryDirectoryFileEx`, `GetFileInformationByHandleEx`, and `FindFirstFile`/`FindNextFile` across all 8 Windows directory `FILE_INFORMATION_CLASS` layouts (`FileDirectoryInformation`, `FileFullDirectoryInformation`, `FileBothDirectoryInformation`, `FileNamesInformation`, `FileIdBothDirectoryInformation`, `FileIdFullDirectoryInformation`, `FileIdExtdDirectoryInformation`, and `FileIdExtdBothDirectoryInformation`; unrecognized classes pass through unchanged).
+`HooksDirectoryEnum.cpp` + `src/overlay_enumeration.cpp` + `src/dir_enum_records.cpp` intercept `NtQueryDirectoryFile`, `NtQueryDirectoryFileEx`, `GetFileInformationByHandleEx`, and `FindFirstFile`/`FindNextFile` across all 8 Windows directory `FILE_INFORMATION_CLASS` layouts (`FileDirectoryInformation`, `FileFullDirectoryInformation`, `FileBothDirectoryInformation`, `FileNamesInformation`, `FileIdBothDirectoryInformation`, `FileIdFullDirectoryInformation`, `FileIdExtdDirectoryInformation`, and `FileIdExtdBothDirectoryInformation`; unrecognized classes pass through unchanged).
 
 After the kernel fills the caller's buffer:
 1. Entries inside filtered directories whose child path does not pass `IsEnumChildVisible` (`AllowRead()`, presence of manifest child records beneath that directory, or a live overlay backing shadow) are unlinked from the `NextEntryOffset` chain and compacted in place from byte offset 0.

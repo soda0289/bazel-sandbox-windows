@@ -77,7 +77,7 @@ void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, 
 
     // Get an extra reference to the handle. This way the shared_ptr is not deleted when removed from the map.
     // (See CloseHandleOverlay for the full deadlock-avoidance rationale.)
-    HandleOverlayRef overlay = TryLookupHandleOverlay(handle, false);
+    HandleOverlayRef overlay = TryLookupHandleOverlay(handle);
 
     {
         HandleOverlayLockGuard lock;
@@ -86,16 +86,13 @@ void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, 
     }
 }
 
-HandleOverlayRef TryLookupHandleOverlay(HANDLE handle, bool drain) {
-    UNREFERENCED_PARAMETER(drain);
+HandleOverlayRef TryLookupHandleOverlay(HANDLE handle) {
     HandleOverlayLockGuard lock;
     HandleOverlayMap* map = lock.GetGlobalOverlayMap();
     return map->TryLookupHandleOverlay(handle);
 }
 
-void CloseHandleOverlay(HANDLE handle, bool inRecursion) {
-    UNREFERENCED_PARAMETER(inRecursion);
-
+void CloseHandleOverlay(HANDLE handle) {
     // Get an extra reference to the handle. This way the shared_ptr is not deleted when removed from the
     // map. The removal from the map happens while holding the HandleOverlayLockGuard lock (see below).
     // If the map holds the last ref to the shared_ptr, when removing it, the destructor of the object will be called,
@@ -103,7 +100,7 @@ void CloseHandleOverlay(HANDLE handle, bool inRecursion) {
     // while a heap lock is held - so if destruction happens, the order of lock aquisition is HandleMapLock--> HeapLock.
     // RtlAllocateHeap also calls NtClose, while holding the heap lock, so it is possible to try to get the locks in
     // order HeapLock-->HandleMapLock. These two clearly point to a deadlock due to inverted lock aquisition.
-    HandleOverlayRef overlay = TryLookupHandleOverlay(handle, false);
+    HandleOverlayRef overlay = TryLookupHandleOverlay(handle);
 
     {
         // Extra scope here to make sure the lock is destroyed before the overlay above goes out of scope

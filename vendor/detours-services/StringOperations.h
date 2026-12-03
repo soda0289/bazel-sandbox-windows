@@ -181,28 +181,8 @@ BOOL WINAPI ArePathsEqual(
 bool HasPrefix(PCPathChar text, PCPathChar prefix) noexcept;
 bool HasSuffix(PCPathChar str, size_t str_length, PCPathChar suffix) noexcept;
 
-// Returns true if 'path' is exactly equal to 'tree' (ignoring case),
-// or if 'path' identifies a path within (under) 'tree'.  For example,
-// if tree is 'C:\', and path='C:\Windows', then the return value would
-// be true.  But if tree is 'C:\Foo', and path is 'C:\Bar', then the
-// return value is false.
-//
-// Both values are required to be absolute paths, except 'tree' may be an empty string
-// (in which case any path is considered to be under it).
-bool IsPathWithinTree(PCPathChar tree, PCPathChar path) noexcept;
-
 // Find the index of the final directory separator (possibly zero), or zero if none are found.
 size_t FindFinalPathSeparator(PCPathChar const original) noexcept;
-
-// Determines if the given path is to a named stream other than the default data stream. Expects an already-canonicalized path.
-//   C:\foo::$DATA (false)
-//   C:\foo:name:$DATA (true)
-//   C:\foo:name (true)
-//   C:\dir:dir\foo (false)
-// We split on colons calling each part a 'segment'. We require that the first segment (filename) and second segment (stream name)
-// are non-empty in order to specify a named stream (the default stream can be addressed with a double-colon / zero-length segment).
-// See https://msdn.microsoft.com/en-us/library/windows/desktop/aa364404%28v=vs.85%29.aspx
-bool IsPathToNamedStream(PCPathChar const path, size_t pathLength) noexcept;
 
 // Gets root length of a path.
 size_t GetRootLength(PCPathChar path) noexcept;

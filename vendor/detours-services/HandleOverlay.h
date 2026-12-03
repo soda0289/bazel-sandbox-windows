@@ -91,8 +91,8 @@ typedef std::shared_ptr<HandleOverlay> HandleOverlayRef;
 void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type);
 
 // Tries to look up an existing overlay for the given handle. The returned ref may wrap nullptr in the event that there was no overlay found.
-HandleOverlayRef TryLookupHandleOverlay(HANDLE handle, bool drain = true);
+HandleOverlayRef TryLookupHandleOverlay(HANDLE handle);
 
 // If an overlay exists for the given handle, disassociates it from the handle. Future calls to TryLookupHandleOverlay for the handle will no
 // longer succeed. Concurrent users that already have a ref to the overlay may continue to use it safely.
-void CloseHandleOverlay(HANDLE handle, bool inRecursion = false);
+void CloseHandleOverlay(HANDLE handle);

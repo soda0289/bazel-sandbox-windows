@@ -211,8 +211,11 @@ denied accesses (2 unique, 3 total):
 ## Testing
 
 ```powershell
-# Run fast unit + GoogleTest enforcement suites (10 test targets, /W4 /WX clean):
+# Run fast unit + GoogleTest enforcement suites (13 test targets, /W4 /WX clean):
 bazel test //...
+
+# Run pure Detours-free unit suites under MSVC AddressSanitizer:
+bazel test --config=asan_units //tests:manifest_unit //tests:overlay_paths_unit //tests:dir_enum_unit //tests:launcher_unit
 
 # Run hermetic multi-language E2E suites (native C++, coreutils, MSYS2, Python, Go, Java, .NET, Node.js):
 $env:USE_BAZEL_VERSION = (Get-Content .bazelversion -Raw).Trim()

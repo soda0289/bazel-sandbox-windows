@@ -12,7 +12,48 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "src/overlay_engine.cpp",
     "src/overlay_engine.h",
+    "src/overlay_enumeration.cpp",
+    "src/overlay_enumeration.h",
 ])
+
+# ---------------------------------------------------------------------------
+# Pure lexical write-overlay path mapping & NT directory-record buffer cores.
+# No BuildXL/Detours dependency: linked by //vendor:detours_services and tested
+# directly in-process by //tests:overlay_paths_unit and //tests:dir_enum_unit.
+# ---------------------------------------------------------------------------
+cc_library(
+    name = "overlay_paths",
+    srcs = ["src/overlay_paths.cpp"],
+    hdrs = ["src/overlay_paths.h"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
+    includes = ["src"],
+    local_defines = [
+        "UNICODE",
+        "_UNICODE",
+        "WIN32_LEAN_AND_MEAN",
+        "NOMINMAX",
+    ] + WIN10_DEFINES,
+)
+
+cc_library(
+    name = "dir_enum_records",
+    srcs = ["src/dir_enum_records.cpp"],
+    hdrs = ["src/dir_enum_records.h"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
+    includes = ["src"],
+    local_defines = [
+        "UNICODE",
+        "_UNICODE",
+        "WIN32_LEAN_AND_MEAN",
+        "NOMINMAX",
+    ] + WIN10_DEFINES,
+)
 
 # ---------------------------------------------------------------------------
 # File-access manifest serializer. Reimplements BuildXL's FileAccessManifest
@@ -100,17 +141,60 @@ cc_binary(
 )
 
 # ---------------------------------------------------------------------------
+# Pure launcher modules (CLI options, path helpers, stats protobuf, denial log
+# summarizer, overlay store, tool resolver, manifest assembly). No Detours code;
+# exercised directly in-process by //tests:launcher_unit.
+# ---------------------------------------------------------------------------
+cc_library(
+    name = "launcher_core",
+    srcs = [
+        "src/cli_options.cpp",
+        "src/denial_summary.cpp",
+        "src/launcher_manifest.cpp",
+        "src/launcher_paths.cpp",
+        "src/overlay_store.cpp",
+        "src/stats_writer.cpp",
+        "src/tool_resolver.cpp",
+    ],
+    hdrs = [
+        "src/cli_options.h",
+        "src/denial_summary.h",
+        "src/launcher_manifest.h",
+        "src/launcher_paths.h",
+        "src/overlay_store.h",
+        "src/stats_writer.h",
+        "src/tool_resolver.h",
+    ],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
+    includes = ["src"],
+    linkopts = ["advapi32.lib"],
+    local_defines = [
+        "UNICODE",
+        "_UNICODE",
+        "WIN32_LEAN_AND_MEAN",
+        "NOMINMAX",
+    ] + WIN10_DEFINES,
+    deps = [
+        ":manifest_builder",
+        ":short_path",
+    ],
+)
+
+# ---------------------------------------------------------------------------
 # BazelSandbox.exe - the launcher.
 #
-# Builds the file-access manifest itself (src/manifest_builder.cpp) and injects
-# DetoursServices.dll into a suspended child using upstream Detours directly. It
-# links ONLY against Detours - no BuildXL code is compiled into the launcher.
-# The DLL is carried in `data` so it sits next to the exe at runtime (the
-# launcher loads it from its own directory, see src/main.cpp:349).
+# Assembles the file-access manifest via //:launcher_core and injects
+# DetoursServices.dll into a suspended child using upstream Detours directly.
+# The DLL is carried in `data` so it sits next to the exe at runtime.
 # ---------------------------------------------------------------------------
 cc_binary(
     name = "BazelSandbox",
     srcs = [
+        "src/child_launcher.cpp",
+        "src/child_launcher.h",
         "src/main.cpp",
     ],
     additional_linker_inputs = ["src/BazelSandbox.manifest"],
@@ -138,6 +222,7 @@ cc_binary(
         "NOMINMAX",
     ] + WIN10_DEFINES,
     deps = [
+        ":launcher_core",
         ":manifest_builder",
         "@detours//:detours",
     ],

@@ -25,13 +25,38 @@ _STRICT_COPTS = [
 # C++ test helpers (plain, un-sandboxed tools invoked by the enforcement tests).
 # ---------------------------------------------------------------------------
 
+cc_library(
+    name = "probe_lib",
+    testonly = True,
+    srcs = [
+        "probe/probe_cwd.cpp",
+        "probe/probe_enumeration.cpp",
+        "probe/probe_filesystem.cpp",
+        "probe/probe_native.cpp",
+        "probe/probe_network.cpp",
+        "probe/probe_overlay.cpp",
+        "probe/probe_process.cpp",
+        "probe/probe_registry.cpp",
+        "probe/probe_support.cpp",
+    ],
+    hdrs = [
+        "probe/probe_registry.h",
+        "probe/probe_support.h",
+    ],
+    copts = _STRICT_COPTS,
+    linkopts = ["ws2_32.lib"],
+    local_defines = _HELPER_DEFINES,
+)
+
 # Performs a single filesystem/network op and exits with a stable code
 # (0=allowed, 10=denied, 20=other, 30=usage, 40=bad std handle, 50=harness).
 cc_binary(
     name = "probe",
-    srcs = ["probe.cpp"],
+    testonly = True,
+    srcs = ["probe/probe_main.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+    deps = [":probe_lib"],
 )
 
 # Same probe source, but long-path-aware (its manifest sets longPathAware=true).
@@ -41,7 +66,8 @@ cc_binary(
 # runfiles because both live in this package's runfiles subdir.
 cc_binary(
     name = "probe_lpa",
-    srcs = ["probe.cpp"],
+    testonly = True,
+    srcs = ["probe/probe_main.cpp"],
     additional_linker_inputs = ["probe_lpa.manifest"],
     copts = _STRICT_COPTS,
     linkopts = [
@@ -49,6 +75,7 @@ cc_binary(
         "/MANIFESTINPUT:tests/probe_lpa.manifest",
     ],
     local_defines = _HELPER_DEFINES,
+    deps = [":probe_lib"],
 )
 
 # Reproduces Bazel's std-handle launch (STARTF_USESTDHANDLES with inheritable
@@ -70,6 +97,42 @@ cc_test(
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
     deps = ["//:manifest_builder"],
+)
+
+cc_test(
+    name = "overlay_paths_unit",
+    size = "small",
+    srcs = ["overlay_paths_test.cpp"],
+    copts = _STRICT_COPTS,
+    local_defines = _HELPER_DEFINES,
+    deps = [
+        "//:overlay_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "dir_enum_unit",
+    size = "small",
+    srcs = ["dir_enum_records_test.cpp"],
+    copts = _STRICT_COPTS,
+    local_defines = _HELPER_DEFINES,
+    deps = [
+        "//:dir_enum_records",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "launcher_unit",
+    size = "small",
+    srcs = ["launcher_unit_test.cpp"],
+    copts = _STRICT_COPTS,
+    local_defines = _HELPER_DEFINES,
+    deps = [
+        "//:launcher_core",
+        "@googletest//:gtest_main",
+    ],
 )
 
 # ---------------------------------------------------------------------------

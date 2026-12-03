@@ -9,8 +9,8 @@ both.
 
 Each entry is attached with Microsoft Detours: `Real_<Name> = ::<Name>` captures
 the original trampoline, and `DetourAttach()` redirects the function body to
-`Detoured_<Name>` (implemented in
-[`vendor/detours-services/DetouredFunctions.cpp`](../vendor/detours-services/DetouredFunctions.cpp)).
+`Detoured_<Name>` (implemented across `vendor/detours-services/Hooks*.cpp` and
+declared in [`vendor/detours-services/DetouredFunctions.h`](../vendor/detours-services/DetouredFunctions.h)).
 
 ## Totals
 
