@@ -497,6 +497,20 @@ TEST_F(EnforceTest, BareInboxPowerShellResolvesWhenPathEnvIsUnset) {
     std::wstring psExe = std::wstring(sysDir, sysLen) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
     if (!Exists(psExe)) GTEST_SKIP() << "WindowsPowerShell absent on host";
 
+    wchar_t winDirBuf[MAX_PATH]{};
+    DWORD winLen = GetSystemWindowsDirectoryW(winDirBuf, MAX_PATH);
+    ASSERT_GT(winLen, 0u);
+    std::wstring winDirPrefix(winDirBuf, winLen);
+    if (!winDirPrefix.empty() && winDirPrefix.back() != L'\\') winDirPrefix += L'\\';
+
+    // Check before unsetting PATH whether a non-%SystemRoot% host tool (git.exe)
+    // is on the machine PATH so we can verify unset-PATH lookup does NOT leak it.
+    wchar_t gitBuf[MAX_PATH]{};
+    DWORD gitLen = SearchPathW(nullptr, L"git.exe", nullptr, MAX_PATH, gitBuf, nullptr);
+    const bool hasExternalGitOnHostPath =
+        gitLen > 0 && gitLen < MAX_PATH &&
+        _wcsnicmp(gitBuf, winDirPrefix.c_str(), winDirPrefix.size()) != 0;
+
     auto ws = NewWorkspace();
     auto actionTmp = NewWorkspace();
     auto outMarker = Join(ws, L"path_check.txt");
@@ -533,6 +547,13 @@ TEST_F(EnforceTest, BareInboxPowerShellResolvesWhenPathEnvIsUnset) {
                                  L"', 'PATH=' + [string]$env:PATH)"}));
     ASSERT_TRUE(Exists(outMarker));
     EXPECT_EQ("PATH=", ReadText(outMarker));
+
+    // Hermeticity check: non-%SystemRoot% entries in the machine PATH (e.g.
+    // C:\Program Files\Git\cmd\git.exe) must NOT resolve when PATH is unset.
+    if (hasExternalGitOnHostPath) {
+        EXPECT_NE(0, RunSandbox({L"-W", ws, L"-w", actionTmp, L"--",
+                                 L"git.exe", L"--version"}));
+    }
 
     // Empty PATH="" must behave identically to unset PATH.
     auto outMarkerEmpty = Join(ws, L"path_empty_check.txt");

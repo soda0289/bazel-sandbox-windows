@@ -127,6 +127,7 @@ cc_binary(
     # (e.g. the tests/e2e/<tool>/ scenario modules), where the source lives under
     # external/bazel_sandbox_windows+/src/ instead of src/.
     linkopts = [
+        "advapi32.lib",
         "/MANIFEST:EMBED",
         "/MANIFESTINPUT:$(execpath src/BazelSandbox.manifest)",
     ],

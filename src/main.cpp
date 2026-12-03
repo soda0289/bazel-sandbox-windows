@@ -822,6 +822,100 @@ static bool SearchToolInPath(const wchar_t* searchDir,
     return true;
 }
 
+static std::wstring ReplaceCaseInsensitive(std::wstring input,
+                                           const wchar_t* token,
+                                           const std::wstring& replacement) {
+    const size_t tokenLen = wcslen(token);
+    if (tokenLen == 0) return input;
+    size_t pos = 0;
+    while (pos + tokenLen <= input.size()) {
+        if (_wcsnicmp(input.c_str() + pos, token, tokenLen) == 0) {
+            input.replace(pos, tokenLen, replacement);
+            pos += replacement.size();
+        } else {
+            ++pos;
+        }
+    }
+    return input;
+}
+
+static bool IsEqualOrUnderWindowsDir(const std::wstring& candidate,
+                                     const std::wstring& winDir) {
+    if (candidate.size() < winDir.size()) return false;
+    if (_wcsnicmp(candidate.c_str(), winDir.c_str(), winDir.size()) != 0) return false;
+    return candidate.size() == winDir.size() || candidate[winDir.size()] == L'\\';
+}
+
+static bool SearchSystemRootOsPath(const wchar_t* fileName,
+                                   const wchar_t* defaultExt,
+                                   std::wstring& resolvedOut) {
+    wchar_t winDirBuf[MAX_PATH]{};
+    DWORD winLen = GetSystemWindowsDirectoryW(winDirBuf, MAX_PATH);
+    if (winLen == 0 || winLen >= MAX_PATH) return false;
+    std::wstring winDir = ToAbsolute(std::wstring(winDirBuf, winLen));
+    while (winDir.size() > 3 && winDir.back() == L'\\') winDir.pop_back();
+
+    static constexpr const wchar_t* kEnvSubKey =
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    DWORD cbData = 0;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kEnvSubKey, L"Path",
+                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                     nullptr, nullptr, &cbData) != ERROR_SUCCESS ||
+        cbData < sizeof(wchar_t)) {
+        return false;
+    }
+    std::wstring rawPath(cbData / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kEnvSubKey, L"Path",
+                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                     nullptr, &rawPath[0], &cbData) != ERROR_SUCCESS) {
+        return false;
+    }
+    size_t nulPos = rawPath.find(L'\0');
+    if (nulPos != std::wstring::npos) rawPath.resize(nulPos);
+
+    // Substitute %SystemRoot% / %windir% from GetSystemWindowsDirectoryW() first so
+    // expansion succeeds even if the action's environment omitted SystemRoot.
+    rawPath = ReplaceCaseInsensitive(std::move(rawPath), L"%SystemRoot%", winDir);
+    rawPath = ReplaceCaseInsensitive(std::move(rawPath), L"%windir%", winDir);
+    DWORD expandedLen = ExpandEnvironmentStringsW(rawPath.c_str(), nullptr, 0);
+    if (expandedLen > 0) {
+        std::wstring expanded(expandedLen, L'\0');
+        DWORD written = ExpandEnvironmentStringsW(rawPath.c_str(), &expanded[0], expandedLen);
+        if (written > 0 && written <= expandedLen) {
+            expanded.resize(written - 1);
+            rawPath = std::move(expanded);
+        }
+    }
+
+    std::set<std::wstring> seenLower;
+    size_t start = 0;
+    while (start <= rawPath.size()) {
+        size_t semi = rawPath.find(L';', start);
+        std::wstring entry = (semi == std::wstring::npos)
+                                 ? rawPath.substr(start)
+                                 : rawPath.substr(start, semi - start);
+        start = (semi == std::wstring::npos) ? (rawPath.size() + 1) : (semi + 1);
+
+        if (entry.size() >= 2 && entry.front() == L'"' && entry.back() == L'"') {
+            entry = entry.substr(1, entry.size() - 2);
+        }
+        if (entry.empty() || entry.find(L'%') != std::wstring::npos) continue;
+        std::wstring absEntry = ToAbsolute(entry);
+        while (absEntry.size() > 3 && absEntry.back() == L'\\') absEntry.pop_back();
+        if (!IsEqualOrUnderWindowsDir(absEntry, winDir)) continue;
+
+        std::wstring lowerKey = absEntry;
+        std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(),
+                       [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        if (!seenLower.insert(std::move(lowerKey)).second) continue;
+
+        if (SearchToolInPath(absEntry.c_str(), fileName, defaultExt, resolvedOut)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool HasExtensionInBasename(const std::wstring& tool) {
     size_t sep = tool.find_last_of(L"\\/:");
     size_t dot = tool.find_last_of(L'.');
@@ -869,30 +963,31 @@ static std::wstring ResolveToolPath(const std::wstring& normalizedArg0,
         SearchToolInPath(nullptr, normalizedArg0.c_str(), defaultExt, resolved)) {
         return ToAbsolute(resolved);
     }
-    // When PATH is unset or empty (e.g. Bazel actions with use_default_shell_env=False
-    // such as rules_python's PyWriteBuildData invoking bare "powershell.exe"),
-    // Win32 SearchPathW(nullptr, ...) searches System32 and Windows but omits the
-    // standard inbox System32 subdirectories on Windows's default system PATH.
-    // Mirror POSIX execvp()'s unset-PATH fallback by checking those inbox System32
-    // subdirectories without mutating the child's environment.
+    // Workaround for a Windows CreateProcessW vs. sandboxed-wrapper mismatch exposed
+    // by rulesets that invoke bare OS inbox commands without setting PATH (notably
+    // rules_python's PyWriteBuildData calling ctx.actions.run(executable="powershell.exe")
+    // with the default use_default_shell_env=False, and Bazel's own
+    // WindowsPowershellCommandConstructor emitting bare "powershell.exe"):
+    //
+    //   * Win32 CreateProcessW(nullptr, cmdLine, ..., lpEnvironment, ...) resolves
+    //     argv[0] against the CALLING PARENT's PATH, NOT lpEnvironment.
+    //   * Under Bazel's `local` strategy, the parent is the Bazel server JVM (which
+    //     carries the host's PATH), silently masking missing-PATH rule bugs.
+    //   * Under `windows-sandbox`, Bazel launches BazelSandbox.exe itself with the
+    //     action's PATH-less lpEnvironment, stripping that parent PATH. Unlike POSIX
+    //     execvp() (which falls back to _CS_PATH / "/bin:/usr/bin" when PATH is unset),
+    //     Win32 SearchPathW(nullptr, ...) checks only %SystemRoot%\System32 and
+    //     %SystemRoot% root, missing OS inbox subdirectories on Windows's default PATH.
+    //
+    // When PATH is unset or empty, consult Windows's machine-level Environment\Path
+    // restricted strictly to directories under %SystemRoot% (already mounted read-only
+    // in every sandbox). This avoids hardcoding directory/tool names while keeping
+    // third-party host installs (Program Files, Python, etc.) invisible for hermeticity,
+    // and leaves the child's environment untouched.
     wchar_t pathProbe[2]{};
-    if (GetEnvironmentVariableW(L"PATH", pathProbe, 2) == 0) {
-        wchar_t sysDirBuf[MAX_PATH]{};
-        DWORD sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
-        if (sysLen > 0 && sysLen < MAX_PATH) {
-            std::wstring sysDir(sysDirBuf, sysLen);
-            static constexpr const wchar_t* kInboxSubdirs[] = {
-                L"\\WindowsPowerShell\\v1.0",
-                L"\\Wbem",
-                L"\\OpenSSH",
-            };
-            for (const wchar_t* sub : kInboxSubdirs) {
-                std::wstring dir = sysDir + sub;
-                if (SearchToolInPath(dir.c_str(), normalizedArg0.c_str(), defaultExt, resolved)) {
-                    return ToAbsolute(resolved);
-                }
-            }
-        }
+    if (GetEnvironmentVariableW(L"PATH", pathProbe, 2) == 0 &&
+        SearchSystemRootOsPath(normalizedArg0.c_str(), defaultExt, resolved)) {
+        return ToAbsolute(resolved);
     }
     return ToAbsolute(workingDir + L"\\" + normalizedArg0);
 }
