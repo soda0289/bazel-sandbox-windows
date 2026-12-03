@@ -179,6 +179,14 @@ private:
     Node root_;
 };
 
+// Best-effort expansion of ~-bearing Windows 8.3 short path components on a
+// drive-rooted path (X:\..., \\?\X:\..., \??\X:\..., or \\.\X:\...). Fast no-op
+// when `path` contains no '~'. When the target leaf or intermediate directories
+// do not exist yet, expands the deepest existing ancestor prefix that still
+// contains '~' and preserves the non-existent suffix (plus any trailing slash or
+// NTFS stream suffix) verbatim. Preserves GetLastError().
+void ExpandShortDrivePathBestEffort(std::wstring& path);
+
 }  // namespace bazelsandbox
 
 namespace bazelsandbox {

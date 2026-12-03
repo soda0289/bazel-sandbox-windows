@@ -61,6 +61,12 @@ struct CanonicalizedPath {
     // Attempts to canonicalize the given path. On failure, returns a path with IsNull() == true.
     static CanonicalizedPath Canonicalize(wchar_t const* noncanonicalPath);
 
+    // Best-effort expansion of ~-bearing Windows 8.3 short path components on a
+    // drive-rooted path (X:\..., \\?\X:\..., \??\X:\..., or \\.\X:\...). Fast no-op
+    // when `path` contains no '~'. Suppresses nested Detours interception and
+    // preserves GetLastError().
+    static void ExpandShortDrivePathBestEffort(std::wstring& path);
+
     PathType Type;
 
 private:

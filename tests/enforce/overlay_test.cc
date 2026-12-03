@@ -941,5 +941,88 @@ TEST_F(EnforceTest, OverlayReadOnlyLowerFileCopiedUpStripsReadOnlyAttribute) {
     SetFileAttributesW(ro.c_str(), FILE_ATTRIBUTE_NORMAL);
 }
 
+// Regression (GitHub Actions CI RUNNER~1): When TEMP / --overlay-dir or -W uses a
+// Windows 8.3 short path (e.g. C:\Users\RUNNER~1\AppData\Local\Temp), handle-based
+// hooks resolve handles via Real_GetFinalPathNameByHandleW (which returns the long
+// path). Launcher scope setup and DLL canonicalization must both expand 8.3 short
+// names so handle-based delete, rename, and ANSI final-path reverse-mapping match.
+TEST_F(EnforceTest, OverlayShortPath83BackingAndWorkspaceHandles) {
+    SetOverlayNames(L"");
+
+    struct ScopedDir {
+        std::filesystem::path path;
+        ~ScopedDir() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+    } cleanup;
+
+    auto tryMake83Root = [&](const std::filesystem::path& parent,
+                             std::wstring& outLongRoot,
+                             std::wstring& outShortRoot) -> bool {
+        if (parent.empty()) return false;
+        std::filesystem::path cand =
+            parent / (L"runneradmin_83test_" + std::to_wstring(GetCurrentProcessId()) +
+                      L"_" + std::to_wstring(GetTickCount64()));
+        std::error_code ec;
+        if (!std::filesystem::create_directories(cand, ec) || ec) return false;
+        wchar_t sbuf[MAX_PATH]{};
+        DWORD sn = GetShortPathNameW(cand.c_str(), sbuf, MAX_PATH);
+        std::wstring shortCand = (sn > 0 && sn < MAX_PATH) ? std::wstring(sbuf, sn) : L"";
+        if (shortCand.empty() || shortCand.find(L'~') == std::wstring::npos) {
+            std::filesystem::remove_all(cand, ec);
+            return false;
+        }
+        wchar_t lbuf[MAX_PATH]{};
+        DWORD ln = GetLongPathNameW(cand.c_str(), lbuf, MAX_PATH);
+        outLongRoot = (ln > 0 && ln < MAX_PATH) ? std::wstring(lbuf, ln) : cand.wstring();
+        outShortRoot = std::move(shortCand);
+        cleanup.path = cand;
+        return true;
+    };
+
+    std::wstring longRoot;
+    std::wstring shortRoot;
+    if (!tryMake83Root(TempRoot(), longRoot, shortRoot)) {
+        wchar_t localAppData[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH ||
+            !tryMake83Root(std::filesystem::path(localAppData) / L"Temp", longRoot, shortRoot)) {
+            GTEST_SKIP() << "no 8.3 short-name generation available on test or system volume";
+        }
+    }
+
+    std::wstring longWs = Join(longRoot, L"workspace");
+    std::wstring shortWs = Join(shortRoot, L"workspace");
+    std::wstring shortOv = Join(shortRoot, L"overlay_backing");
+    MakeDirs(longWs);
+    WriteText(Join(longWs, L"a.txt"), "x");
+
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", shortWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writeovdeleteh", longWs}));
+    EXPECT_FALSE(Exists(Join(longWs, L"ovdelh.txt")));
+
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", shortWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writeovrenameh", longWs}));
+    EXPECT_FALSE(Exists(Join(longWs, L"ovrh_src.txt")));
+    EXPECT_FALSE(Exists(Join(longWs, L"ovrh_dst.txt")));
+
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", shortWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writefinalpatha", longWs, L"finala.txt"}));
+    EXPECT_FALSE(Exists(Join(longWs, L"finala.txt")));
+
+    // Child accesses via 8.3 short workspace paths against a long -W scope must
+    // also redirect into the overlay and succeed on handle-based delete/rename.
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writeovdeleteh", shortWs}));
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writeovrenameh", shortWs}));
+    EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", shortOv},
+                               {L"writeread", Join(shortWs, L"short_rw.txt")}));
+    EXPECT_FALSE(Exists(Join(longWs, L"short_rw.txt")));
+}
+
 }  // namespace
 }  // namespace bsx

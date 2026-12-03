@@ -206,6 +206,91 @@ TEST_F(EnforceTest, DosDeviceGlobalAndPartitionAliasesEnforced) {
     }
 }
 
+// Regression: ~-bearing 8.3 short paths must expand to full long names on both
+// CLI policy scopes (-W, -r, -w, -b, including non-existent output leaves) and
+// sandboxed child file accesses.
+TEST_F(EnforceTest, ShortPath83ExpandedInScopesAndAccesses) {
+    struct ScopedDir {
+        std::filesystem::path path;
+        ~ScopedDir() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+    } cleanup;
+
+    auto tryMake83Ws = [&](const std::filesystem::path& parent,
+                           std::wstring& outLongWs,
+                           std::wstring& outShortWs) -> bool {
+        if (parent.empty()) return false;
+        std::filesystem::path cand =
+            parent / (L"runneradmin_pf83_" + std::to_wstring(GetCurrentProcessId()) +
+                      L"_" + std::to_wstring(GetTickCount64()));
+        std::error_code ec;
+        if (!std::filesystem::create_directories(cand, ec) || ec) return false;
+        wchar_t sbuf[MAX_PATH]{};
+        DWORD sn = GetShortPathNameW(cand.c_str(), sbuf, MAX_PATH);
+        std::wstring shortCand = (sn > 0 && sn < MAX_PATH) ? std::wstring(sbuf, sn) : L"";
+        if (shortCand.empty() || shortCand.find(L'~') == std::wstring::npos) {
+            std::filesystem::remove_all(cand, ec);
+            return false;
+        }
+        wchar_t lbuf[MAX_PATH]{};
+        DWORD ln = GetLongPathNameW(cand.c_str(), lbuf, MAX_PATH);
+        outLongWs = (ln > 0 && ln < MAX_PATH) ? std::wstring(lbuf, ln) : cand.wstring();
+        outShortWs = std::move(shortCand);
+        cleanup.path = cand;
+        return true;
+    };
+
+    std::wstring longWs;
+    std::wstring shortWs;
+    if (!tryMake83Ws(TempRoot(), longWs, shortWs)) {
+        wchar_t localAppData[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH ||
+            !tryMake83Ws(std::filesystem::path(localAppData) / L"Temp", longWs, shortWs)) {
+            GTEST_SKIP() << "no 8.3 short-name generation available on test or system volume";
+        }
+    }
+
+    auto longSecret = Join(longWs, L"longsecretname.txt");
+    WriteText(longSecret, "secret");
+    wchar_t fileShortBuf[MAX_PATH]{};
+    DWORD fsn = GetShortPathNameW(longSecret.c_str(), fileShortBuf, MAX_PATH);
+    std::wstring shortSecret =
+        (fsn > 0 && fsn < MAX_PATH) ? std::wstring(fileShortBuf, fsn) : Join(shortWs, L"longsecretname.txt");
+
+    // 1. Long -b blocks short-path read; short -b blocks long-path read.
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", longWs, L"-r", longWs, L"-b", longSecret},
+                       {L"read", shortSecret}));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", longWs, L"-r", longWs, L"-b", shortSecret},
+                       {L"read", longSecret}));
+
+    // 2. Non-existent directory and output leaf under an 8.3 parent directory
+    // expand on both launcher CLI scopes and child accesses.
+    std::wstring shortMissingDir = Join(shortWs, L"missing_sub");
+    std::wstring longMissingDir = Join(longWs, L"missing_sub");
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", longWs, L"-w", shortMissingDir},
+                       {L"mkdir", longMissingDir}));
+    EXPECT_TRUE(Exists(longMissingDir));
+
+    MakeDirs(Join(longWs, L"out_parent"));
+    std::wstring shortOutLeaf = Join(shortWs, L"out_parent\\novel_out.txt");
+    std::wstring longOutLeaf = Join(longWs, L"out_parent\\novel_out.txt");
+    EXPECT_EQ(kOk,
+              RunProbe({L"-W", longWs, L"-w", shortOutLeaf},
+                       {L"write", longOutLeaf}));
+    EXPECT_TRUE(Exists(longOutLeaf));
+    EXPECT_EQ(kDenied,
+              RunProbe({L"-W", longWs, L"-w", shortOutLeaf},
+                       {L"write", Join(longWs, L"out_parent\\other.txt")}));
+}
+
 
 }  // namespace
 }  // namespace bsx

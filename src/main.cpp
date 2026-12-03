@@ -89,12 +89,19 @@ std::wstring ToAbsolute(const std::wstring& path) {
     if (n == 0) {
         Die(L"cannot resolve path: " + path);
     }
+    std::wstring abs;
     if (n < MAX_PATH) {
-        return std::wstring(buf, n);
+        abs.assign(buf, n);
+    } else {
+        std::vector<wchar_t> big(n);
+        DWORD n2 = GetFullPathNameW(path.c_str(), n, big.data(), nullptr);
+        if (n2 == 0 || n2 >= n) {
+            Die(L"cannot resolve path: " + path);
+        }
+        abs.assign(big.data(), n2);
     }
-    std::vector<wchar_t> big(n);
-    DWORD n2 = GetFullPathNameW(path.c_str(), n, big.data(), nullptr);
-    return std::wstring(big.data(), n2);
+    bazelsandbox::ExpandShortDrivePathBestEffort(abs);
+    return abs;
 }
 
 // Ordinal case-insensitive prefix helpers matching Windows/NTFS path comparison
@@ -519,6 +526,47 @@ std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
         RemoveDirectoryW(wrapper.c_str());
         return std::wstring();
     }
+
+    // Normalize `root` via GetFinalPathNameByHandleW so g_bazelWriteOverlayRoot
+    // and its FAM AllowAll scope match Real_GetFinalPathNameByHandleW inside
+    // handle-based hooks even if TEMP/--overlay-dir traverses a junction/symlink
+    // or custom short name.
+    std::wstring extRoot = (root.compare(0, 4, L"\\\\?\\") == 0)
+                               ? root
+                               : (L"\\\\?\\" + root);
+    HANDLE hRoot = CreateFileW(
+        extRoot.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hRoot != INVALID_HANDLE_VALUE) {
+        wchar_t finalBuf[MAX_PATH + 8];
+        DWORD fn = GetFinalPathNameByHandleW(
+            hRoot, finalBuf, static_cast<DWORD>(std::size(finalBuf)),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        std::wstring resolved;
+        if (fn > 0 && fn < std::size(finalBuf)) {
+            resolved.assign(finalBuf, fn);
+        } else if (fn >= std::size(finalBuf)) {
+            std::vector<wchar_t> big(fn);
+            DWORD fn2 = GetFinalPathNameByHandleW(
+                hRoot, big.data(), fn, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (fn2 > 0 && fn2 < fn) {
+                resolved.assign(big.data(), fn2);
+            }
+        }
+        CloseHandle(hRoot);
+        if (resolved.size() >= 7 &&
+            resolved.compare(0, 4, L"\\\\?\\") == 0 &&
+            ((resolved[4] >= L'A' && resolved[4] <= L'Z') ||
+             (resolved[4] >= L'a' && resolved[4] <= L'z')) &&
+            resolved[5] == L':' && resolved[6] == L'\\') {
+            resolved.erase(0, 4);
+            while (resolved.size() > 3 && resolved.back() == L'\\') {
+                resolved.pop_back();
+            }
+            root = std::move(resolved);
+        }
+    }
     return root;
 }
 
@@ -743,7 +791,7 @@ static std::wstring ResolveToolPath(const std::wstring& normalizedArg0,
         if (!hasExt) {
             std::wstring withExe = candidate + L".exe";
             if (GetFileAttributesW(withExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                return withExe;
+                return ToAbsolute(withExe);
             }
         }
         return candidate;

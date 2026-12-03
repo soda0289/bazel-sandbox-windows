@@ -247,6 +247,55 @@ void TestNetworkExtraFlags() {
     CHECK(bNone != bBlock);
 }
 
+// ~-bearing 8.3 short paths (including non-existent leaf segments, \??\ prefixes,
+// and NTFS :stream suffixes) must expand to match their long-path manifest bytes.
+void TestShortPath83Expansion() {
+    // No-tilde fast path leaves non-existent paths untouched.
+    std::wstring plain = L"C:\\nonexistent_root_xyz\\sub\\file.txt";
+    bazelsandbox::ExpandShortDrivePathBestEffort(plain);
+    CHECK(plain == L"C:\\nonexistent_root_xyz\\sub\\file.txt");
+
+    // Probe a standard system directory (e.g. C:\Program Files -> C:\PROGRA~1)
+    // when 8.3 short names exist on the host volume.
+    const wchar_t* kProbeDir = L"C:\\Program Files";
+    if (GetFileAttributesW(kProbeDir) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    wchar_t shortBuf[MAX_PATH]{};
+    DWORD sn = GetShortPathNameW(kProbeDir, shortBuf, MAX_PATH);
+    if (sn == 0 || sn >= MAX_PATH) {
+        return;
+    }
+    std::wstring shortDir(shortBuf, sn);
+    if (shortDir.find(L'~') == std::wstring::npos) {
+        return;
+    }
+    wchar_t longBuf[MAX_PATH]{};
+    DWORD ln = GetLongPathNameW(shortDir.c_str(), longBuf, MAX_PATH);
+    CHECK(ln > 0 && ln < MAX_PATH);
+    std::wstring longDir(longBuf, ln);
+
+    // Existing dir + non-existent nested suffix + ADS stream + \??\ prefix.
+    std::wstring ntShortLeaf = L"\\??\\" + shortDir + L"\\missing_sub\\new_out.txt:ads";
+    bazelsandbox::ExpandShortDrivePathBestEffort(ntShortLeaf);
+    CHECK(ntShortLeaf == L"\\??\\" + longDir + L"\\missing_sub\\new_out.txt:ads");
+
+    // Trailing backslash preservation (GetTempPathW shape).
+    std::wstring trailingShort = shortDir + L"\\";
+    bazelsandbox::ExpandShortDrivePathBestEffort(trailingShort);
+    CHECK(trailingShort == longDir + L"\\");
+
+    // ManifestBuilder::AddScope produces byte-identical trees for short vs long.
+    ManifestBuilder mbShort = MakeBuilder();
+    mbShort.AddRootScope(Policy_MaskAll, Policy_Deny);
+    CHECK(mbShort.AddScope(shortDir + L"\\missing_sub\\out.txt", Policy_MaskAll, Policy_AllowAll));
+
+    ManifestBuilder mbLong = MakeBuilder();
+    mbLong.AddRootScope(Policy_MaskAll, Policy_Deny);
+    CHECK(mbLong.AddScope(longDir + L"\\missing_sub\\out.txt", Policy_MaskAll, Policy_AllowAll));
+    CHECK(mbShort.Build() == mbLong.Build());
+}
+
 }  // namespace
 
 int main() {
@@ -258,6 +307,7 @@ int main() {
     TestBlockOverridesSamePathGrant();
     TestNonAsciiCaseFoldingIdentical();
     TestNetworkExtraFlags();
+    TestShortPath83Expansion();
     TestFlagsAffectBlob();
     TestReportPath();
 

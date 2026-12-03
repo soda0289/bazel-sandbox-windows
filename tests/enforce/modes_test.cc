@@ -248,9 +248,14 @@ TEST_F(EnforceTest, DefaultCliEnablesFilterInputsAndWriteOverlay) {
                           L"--", ProbePath(), L"writeread", scratchOut}));
     EXPECT_FALSE(Exists(scratchOut));
     // Overlay root was co-located under statsDir (parent of -S outside -W).
+    // SetupWriteOverlayRoot normalizes the overlay root via GetFinalPathNameByHandleW,
+    // so normalize statsDir the same way (expanding 8.3 names and on-disk casing).
     std::string dbg = ReadText(dbgFile);
-    std::string statsDirNarrow = std::filesystem::path(statsDir).string();
-    EXPECT_NE(dbg.find("scope ov: " + statsDirNarrow), std::string::npos);
+    std::error_code ec;
+    auto canonicalStatsDir = std::filesystem::canonical(statsDir, ec);
+    std::string statsDirNarrow =
+        (ec ? std::filesystem::path(statsDir) : canonicalStatsDir).string();
+    EXPECT_NE(dbg.find("scope ov: " + statsDirNarrow), std::string::npos) << dbg;
     // Declared -w output writes in place to the real filesystem.
     EXPECT_EQ(kOk,
               RunSandbox({L"-W", ws, L"-r", declaredIn, L"-w", declaredOut,

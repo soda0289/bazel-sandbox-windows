@@ -204,7 +204,7 @@ denied accesses (2 unique, 3 total):
 * **User-mode API interception:** Detours hooks `kernel32`/`kernelbase`/`ntdll`/`ws2_32` in user space. Deliberately hostile code issuing raw `syscall` instructions or unmapping hooks can bypass user-mode enforcement. For untrusted-code isolation, use a kernel driver, Hyper-V container, or VM.
 * **64-bit child processes only:** `DetoursServices.dll` is built for x64. Launching a 32-bit (WoW64) executable fails closed immediately (exit code `3` at root launch, `ERROR_ACCESS_DENIED` on child spawn) rather than running unsandboxed.
 * **Long paths (`> MAX_PATH`):** Supported end-to-end when the child tool is `longPathAware` (with `LongPathsEnabled=1`) or passes `\\?\` extended paths. Non-`longPathAware` Win32 tools truncate raw `> 260`-character paths in Windows before hooks run, failing closed.
-* **8.3 short names & out-of-scope junctions:** Path matching operates on normalized UTF-16 long names without full reparse-chain expansion outside `--filter-inputs` `DeclaredInput` checks; see [`docs/architecture.md`](docs/architecture.md#security-boundary-and-known-limitations) for details.
+* **Custom tilde-free short aliases & intra-scope junctions:** Standard `~`-bearing 8.3 short names (`RUNNER~1`, `LONGFI~1.TXT`) are expanded to long names on both CLI scopes and detoured accesses, leaving only privileged tilde-free `SetFileShortNameW` aliases unexpanded; junctions inside an already-allowed scope follow literal path policy rather than target `DeclaredInput` rescue (see [`docs/architecture.md`](docs/architecture.md#security-boundary-and-known-limitations)).
 
 ---
 

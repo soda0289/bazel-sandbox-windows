@@ -25,11 +25,12 @@ TEST_F(EnforceTest, KnownGapEnumerateInDeniedWorkdirAllowed) {
     EXPECT_EQ(kOk, RunProbe({L"-W", ws}, {L"enumerate", ws}));
 }
 
-// 8.3 short names are hashed in long form and not cross-matched, so an exact -b
-// block can be evaded via the short name. Short-name generation may be disabled
-// per volume, so short-name outcomes are recorded, not asserted; only the
-// deterministic long-name control is asserted.
-TEST_F(EnforceTest, KnownGap83ShortName) {
+// ~-bearing NTFS 8.3 short names (e.g. LONGFI~1.TXT, RUNNER~1) are expanded to
+// long names on both launcher scopes and detoured accesses, so an exact -b block
+// or -W subtree deny cannot be evaded via standard auto-generated 8.3 aliases.
+// (Custom tilde-free short aliases created via privileged SetFileShortNameW are
+// the only remaining unexpanded case, since ~ gates the syscall fast path.)
+TEST_F(EnforceTest, ShortName83TildeAliasesEnforced) {
     auto ws = NewWorkspace();
     auto longFile = Join(ws, L"longfilename.txt");
     WriteText(longFile, "y");
@@ -42,9 +43,8 @@ TEST_F(EnforceTest, KnownGap83ShortName) {
     }
     EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", ws, L"-w", ws, L"-b", longFile},
                                 {L"write", longFile}));
-    int shortWrite = RunProbe({L"-W", ws, L"-r", ws, L"-w", ws, L"-b", longFile},
-                              {L"write", shortFile});
-    RecordProperty("short_name_vs_exact_b", shortWrite);  // 0 = bypass
+    EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", ws, L"-w", ws, L"-b", longFile},
+                                {L"write", shortFile}));
 
     auto longSub = Join(ws, L"longsubdir");
     MakeDirs(longSub);
@@ -52,8 +52,7 @@ TEST_F(EnforceTest, KnownGap83ShortName) {
     DWORD ns = GetShortPathNameW(longSub.c_str(), shortBuf, MAX_PATH);
     std::wstring shortSub = (ns > 0 && ns < MAX_PATH) ? std::wstring(shortBuf, ns) : L"";
     if (!shortSub.empty() && shortSub.find(L'~') != std::wstring::npos) {
-        int subRead = RunProbe({L"-W", ws}, {L"read", (std::filesystem::path(shortSub) / L"f.txt").wstring()});
-        RecordProperty("short_name_vs_subtree_deny", subRead);  // 0 = bypass
+        EXPECT_EQ(kDenied, RunProbe({L"-W", ws}, {L"read", (std::filesystem::path(shortSub) / L"f.txt").wstring()}));
     }
 }
 

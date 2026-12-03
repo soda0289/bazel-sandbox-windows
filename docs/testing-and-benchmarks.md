@@ -28,7 +28,7 @@ All 10 test targets compile cleanly under MSVC `/W4 /WX` and execute serially (`
 | `//tests:enforce_launcher_cc` | `-l`/`-L` stdio redirection, null-stdin repair (`stdio_launcher`), `-T` timeout + `-t` kill-delay grace period, orphan grandchild Job termination, `@response` files, and x86 WoW64 fail-closed exit code `3`. |
 | `//tests:enforce_pathforms_cc` | Forward slashes, `.`/`..` segments, `\\?\` extended prefixes, `\??\` NT prefixes, UNC/volume GUID fail-closed paths, NTFS alternate data streams (`::$DATA`), `NUL` device passthrough, and non-ASCII UTF-16 paths. |
 | `//tests:enforce_reparse_cc` | NTFS directory junctions, file symlinks, directory symlinks (`mklink /D`), and `DeclaredInput` target rescue under `--filter-inputs`. |
-| `//tests:enforce_limitations_cc` | Pins known architectural boundaries: `> MAX_PATH` with `longPathAware` (`probe_lpa`), 8.3 short names, and intra-scope reparse targets. |
+| `//tests:enforce_limitations_cc` | Pins architectural boundaries and 8.3 tilde-alias enforcement: `> MAX_PATH` with `longPathAware` (`probe_lpa`), 8.3 short names, and intra-scope reparse targets. |
 
 ---
 

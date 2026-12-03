@@ -326,6 +326,7 @@ bool ReverseMapWin32Path(const wchar_t* lpFileName, std::wstring& out)
     DWORD got = GetFullPathNameW(lpFileName, need, &abs[0], nullptr);
     if (got == 0 || got >= need) return false;
     abs.resize(got);
+    CanonicalizedPath::ExpandShortDrivePathBestEffort(abs);
     // If the resolved absolute path is a genuine, existing path under the overlay backing
     // root, pass it through unmapped (the backing root is granted AllowAll): reverse-mapping
     // an EXISTING backing file to the virtual namespace would mask its stat to NOT_FOUND
