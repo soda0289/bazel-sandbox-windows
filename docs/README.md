@@ -17,7 +17,7 @@ Welcome to the `bazel-sandbox-windows` technical documentation. This directory c
 
 ### 3. Project History & Ecosystem Comparisons
 * **[`history-and-design-evolution.md`](history-and-design-evolution.md)** — Where this project came from (GSoC 2018 `rongjiecomputer/BuildXL`), why we re-grounded on C++17 and stock upstream Detours, and what happened with every major experiment along the way (NTFS symlink farms, Windows `ProjFS` / `PrjFlt` hydration benchmarks, `ACCESS_DENIED` vs `NOT_FOUND`, the `goyacc` concurrent write race, and the evolution of `--write-overlay`).
-* **[`comparisons.md`](comparisons.md)** — Side-by-side comparison against **Bazel's `linux-sandbox`**, **kernel minifilter sandboxes (`windows-sandbox-mxc`)**, and the **GSoC 2018 prototype**.
+* **[`comparisons.md`](comparisons.md)** — Side-by-side comparison against **Bazel's `linux-sandbox`**, **Microsoft Execution Containers (`windows-sandbox-mxc`) & filter drivers (`ProjFS` / `WinFsp`)**, and the **GSoC 2018 prototype**.
 
 ### 4. Testing & Benchmarks
 * **[`testing-and-benchmarks.md`](testing-and-benchmarks.md)** — The 3-tier verification strategy (GoogleTest enforcement suite, 8-language hermetic E2E matrix, and `smoke.ps1` differential OSS benchmarks across `rules_js`, `rules_ts`, `rules_dotnet`, `abseil-cpp`, `jgit`, and Bazel self-builds) plus `rules_js` Windows runfiles notes.

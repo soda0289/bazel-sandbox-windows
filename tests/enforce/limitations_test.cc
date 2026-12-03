@@ -31,15 +31,45 @@ TEST_F(EnforceTest, KnownGapEnumerateInDeniedWorkdirAllowed) {
 // (Custom tilde-free short aliases created via privileged SetFileShortNameW are
 // the only remaining unexpanded case, since ~ gates the syscall fast path.)
 TEST_F(EnforceTest, ShortName83TildeAliasesEnforced) {
-    auto ws = NewWorkspace();
+    struct ScopedDir {
+        std::filesystem::path path;
+        ~ScopedDir() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+    } cleanup;
+
+    std::wstring ws = NewWorkspace();
     auto longFile = Join(ws, L"longfilename.txt");
     WriteText(longFile, "y");
-    wchar_t shortBuf[MAX_PATH];
+    wchar_t shortBuf[MAX_PATH]{};
     DWORD n = GetShortPathNameW(longFile.c_str(), shortBuf, MAX_PATH);
     std::wstring shortFile = (n > 0 && n < MAX_PATH) ? std::wstring(shortBuf, n) : L"";
     if (shortFile.empty() || shortFile.find(L'~') == std::wstring::npos ||
         !Exists(shortFile)) {
-        GTEST_SKIP() << "no 8.3 name on volume";
+        wchar_t localAppData[MAX_PATH]{};
+        DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (ln > 0 && ln < MAX_PATH) {
+            std::filesystem::path alt =
+                std::filesystem::path(localAppData) / L"Temp" /
+                (L"bsx_lim83_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                 std::to_wstring(GetTickCount64()));
+            std::error_code ec;
+            if (std::filesystem::create_directories(alt, ec) && !ec) {
+                cleanup.path = alt;
+                ws = alt.wstring();
+                longFile = Join(ws, L"longfilename.txt");
+                WriteText(longFile, "y");
+                n = GetShortPathNameW(longFile.c_str(), shortBuf, MAX_PATH);
+                shortFile = (n > 0 && n < MAX_PATH) ? std::wstring(shortBuf, n) : L"";
+            }
+        }
+    }
+    if (shortFile.empty() || shortFile.find(L'~') == std::wstring::npos ||
+        !Exists(shortFile)) {
+        GTEST_SKIP() << "no 8.3 name on test or system volume";
     }
     EXPECT_EQ(kDenied, RunProbe({L"-W", ws, L"-r", ws, L"-w", ws, L"-b", longFile},
                                 {L"write", longFile}));

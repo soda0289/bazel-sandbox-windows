@@ -338,7 +338,7 @@ Options ParseOptions(std::vector<std::wstring> args) {
         std::vector<wchar_t> cwd(needed);
         DWORD n = GetCurrentDirectoryW(needed, cwd.data());
         if (n == 0 || n >= needed) Die(L"cannot query current directory");
-        o.workingDir.assign(cwd.data(), n);
+        o.workingDir = ToAbsolute(std::wstring(cwd.data(), n));
     }
     if (o.tracePath.empty()) {
         DWORD needed = GetEnvironmentVariableW(L"BAZEL_SANDBOX_TRACE", nullptr, 0);
@@ -447,18 +447,109 @@ std::wstring BuildChildCommandLine(const std::vector<std::wstring>& args) {
 }
 
 // Model W write-overlay: create a fresh per-invocation backing-store root and
-// return its absolute path, or "" on failure. Resolution order:
+// Prefix a canonical Win32 path with \\?\ (or \\?\UNC\) so FindFirstFileW,
+// DeleteFileW, and RemoveDirectoryW succeed even when mirrored overlay paths
+// exceed MAX_PATH.
+std::wstring ToExtendedPath(const std::wstring& path) {
+    if (path.size() >= 4 && path[0] == L'\\' &&
+        (path[1] == L'\\' || path[1] == L'?') &&
+        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\') {
+        return path;
+    }
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    }
+    return L"\\\\?\\" + path;
+}
+
+bool TryResolveFinalDriveDir(const std::wstring& dir, std::wstring& out) {
+    std::wstring ext = ToExtendedPath(dir);
+    HANDLE h = CreateFileW(
+        ext.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    wchar_t finalBuf[MAX_PATH + 8];
+    const DWORD cap = static_cast<DWORD>(std::size(finalBuf));
+    DWORD fn = GetFinalPathNameByHandleW(
+        h, finalBuf, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    std::wstring resolved;
+    if (fn > 0 && fn < cap) {
+        resolved.assign(finalBuf, fn);
+    } else if (fn >= cap) {
+        std::vector<wchar_t> big(fn);
+        DWORD fn2 = GetFinalPathNameByHandleW(
+            h, big.data(), fn, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (fn2 > 0 && fn2 < fn) {
+            resolved.assign(big.data(), fn2);
+        }
+    }
+    CloseHandle(h);
+    if (resolved.size() < 7 ||
+        resolved.compare(0, 4, L"\\\\?\\") != 0 ||
+        !((resolved[4] >= L'A' && resolved[4] <= L'Z') ||
+          (resolved[4] >= L'a' && resolved[4] <= L'z')) ||
+        resolved[5] != L':' || resolved[6] != L'\\') {
+        return false;
+    }
+    resolved.erase(0, 4);
+    while (resolved.size() > 3 && resolved.back() == L'\\') {
+        resolved.pop_back();
+    }
+    out = std::move(resolved);
+    return true;
+}
+
+bool IsNonReparseDirectory(const std::wstring& dir) {
+    std::wstring ext = ToExtendedPath(dir);
+    HANDLE h = CreateFileW(
+        ext.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    return ok &&
+           (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+struct WriteOverlayStore {
+    std::wstring overlayRoot;
+    std::wstring cleanupWrapper;
+};
+
+// return its absolute path + private wrapper, or empty strings on failure.
+// Resolution order:
 //   1. Explicit `--overlay-dir <dir>`
 //   2. `BAZEL_SANDBOX_OVERLAY_DIR` environment variable
 //   3. Parent directory of `-S <statsPath>` when outside `workingDir` (under
 //      Bazel this is `<output_base>/sandbox/windows-sandbox/<id>`, guaranteeing
 //      the overlay is on the same NTFS volume as execroot for atomic renames)
 //   4. `%TMP%` via GetTempPathW
-// The final layout is <base>\bzlsbx-<pid>-<tick>\overlay in all cases, so
-// cleanup logic is uniform.
-std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
-                                   const std::wstring& statsPath,
-                                   const std::wstring& workingDir) {
+// The final layout is <base>\bzlsbx-<pid>-<tick>\overlay in all cases, and
+// `cleanupWrapper` always tracks the exact `bzlsbx-*` wrapper created here.
+WriteOverlayStore SetupWriteOverlayRoot(const std::wstring& explicitDir,
+                                        const std::wstring& statsPath,
+                                        const std::wstring& workingDir) {
+    std::wstring resolvedWorkingDir;
+    TryResolveFinalDriveDir(workingDir, resolvedWorkingDir);
+
+    auto isInsideWorkingDir = [&](const std::wstring& candidate) -> bool {
+        if (IsSameOrUnder(candidate, workingDir)) return true;
+        if (!resolvedWorkingDir.empty() &&
+            IsSameOrUnder(candidate, resolvedWorkingDir)) {
+            return true;
+        }
+        return false;
+    };
+
     std::wstring chosenDir = explicitDir;
     if (chosenDir.empty()) {
         DWORD needed = GetEnvironmentVariableW(L"BAZEL_SANDBOX_OVERLAY_DIR", nullptr, 0);
@@ -473,116 +564,95 @@ std::wstring SetupWriteOverlayRoot(const std::wstring& explicitDir,
     if (chosenDir.empty() && !statsPath.empty()) {
         std::wstring statsDir = ParentDir(statsPath);
         if (!statsDir.empty() &&
-            !IsSameOrUnder(statsDir, workingDir) &&
-            GetFileAttributesW(statsDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            chosenDir = statsDir;
+            !isInsideWorkingDir(statsDir) &&
+            GetFileAttributesW(ToExtendedPath(statsDir).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring resolvedStatsDir;
+            if (!TryResolveFinalDriveDir(statsDir, resolvedStatsDir) ||
+                !isInsideWorkingDir(resolvedStatsDir)) {
+                chosenDir = statsDir;
+            }
         }
     }
 
     std::wstring base;
     if (chosenDir.empty()) {
         DWORD needed = GetTempPathW(0, nullptr);
-        if (needed == 0) return std::wstring();
+        if (needed == 0) return {};
         std::vector<wchar_t> tmp(needed + 1);
         DWORD n = GetTempPathW(static_cast<DWORD>(tmp.size()), tmp.data());
-        if (n == 0 || n >= tmp.size()) return std::wstring();
+        if (n == 0 || n >= tmp.size()) return {};
         // Canonicalize via ToAbsolute: Bazel's test wrapper sets TMP with '/'
         // separators, which NT \??\ paths (e.g. FileRenameInformation) reject.
         base = ToAbsolute(std::wstring(tmp.data(), n));
     } else {
         base = chosenDir;
         // Create the caller-provided dir if it does not exist yet.
-        if (!CreateDirectoryW(base.c_str(), nullptr) &&
+        std::wstring extBase = ToExtendedPath(base);
+        if (!CreateDirectoryW(extBase.c_str(), nullptr) &&
             GetLastError() != ERROR_ALREADY_EXISTS) {
-            return std::wstring();
+            return {};
         }
     }
     if (!base.empty() && base.back() != L'\\') base.push_back(L'\\');
     const DWORD pid = GetCurrentProcessId();
     const ULONGLONG tick = GetTickCount64();
     std::wstring wrapper;
+    std::wstring wrapperLeaf;
     for (uint32_t attempt = 0; attempt < 256; ++attempt) {
-        std::wstring candidate = base + L"bzlsbx-" + std::to_wstring(pid) + L"-" +
-                                 std::to_wstring(tick);
+        std::wstring leaf = L"bzlsbx-" + std::to_wstring(pid) + L"-" +
+                            std::to_wstring(tick);
         if (attempt > 0) {
-            candidate += L"-" + std::to_wstring(attempt);
+            leaf += L"-" + std::to_wstring(attempt);
         }
-        if (CreateDirectoryW(candidate.c_str(), nullptr)) {
+        std::wstring candidate = base + leaf;
+        if (CreateDirectoryW(ToExtendedPath(candidate).c_str(), nullptr)) {
             wrapper = std::move(candidate);
+            wrapperLeaf = std::move(leaf);
             break;
         }
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
-            return std::wstring();
+            return {};
         }
     }
     if (wrapper.empty()) {
-        return std::wstring();
+        return {};
     }
     std::wstring root = wrapper + L"\\overlay";
     std::wstring stage = wrapper + L"\\stage";
-    if (!CreateDirectoryW(root.c_str(), nullptr) ||
-        !CreateDirectoryW(stage.c_str(), nullptr)) {
-        SetFileAttributesW(wrapper.c_str(), FILE_ATTRIBUTE_NORMAL);
-        RemoveDirectoryW(wrapper.c_str());
-        return std::wstring();
+    if (!CreateDirectoryW(ToExtendedPath(root).c_str(), nullptr) ||
+        !CreateDirectoryW(ToExtendedPath(stage).c_str(), nullptr) ||
+        !IsNonReparseDirectory(wrapper) ||
+        !IsNonReparseDirectory(root)) {
+        SetFileAttributesW(ToExtendedPath(stage).c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(ToExtendedPath(stage).c_str());
+        SetFileAttributesW(ToExtendedPath(root).c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(ToExtendedPath(root).c_str());
+        SetFileAttributesW(ToExtendedPath(wrapper).c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(ToExtendedPath(wrapper).c_str());
+        return {};
     }
 
-    // Normalize `root` via GetFinalPathNameByHandleW so g_bazelWriteOverlayRoot
-    // and its FAM AllowAll scope match Real_GetFinalPathNameByHandleW inside
-    // handle-based hooks even if TEMP/--overlay-dir traverses a junction/symlink
-    // or custom short name.
-    std::wstring extRoot = (root.compare(0, 4, L"\\\\?\\") == 0)
-                               ? root
-                               : (L"\\\\?\\" + root);
-    HANDLE hRoot = CreateFileW(
-        extRoot.c_str(), 0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (hRoot != INVALID_HANDLE_VALUE) {
-        wchar_t finalBuf[MAX_PATH + 8];
-        DWORD fn = GetFinalPathNameByHandleW(
-            hRoot, finalBuf, static_cast<DWORD>(std::size(finalBuf)),
-            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        std::wstring resolved;
-        if (fn > 0 && fn < std::size(finalBuf)) {
-            resolved.assign(finalBuf, fn);
-        } else if (fn >= std::size(finalBuf)) {
-            std::vector<wchar_t> big(fn);
-            DWORD fn2 = GetFinalPathNameByHandleW(
-                hRoot, big.data(), fn, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-            if (fn2 > 0 && fn2 < fn) {
-                resolved.assign(big.data(), fn2);
-            }
-        }
-        CloseHandle(hRoot);
-        if (resolved.size() >= 7 &&
-            resolved.compare(0, 4, L"\\\\?\\") == 0 &&
-            ((resolved[4] >= L'A' && resolved[4] <= L'Z') ||
-             (resolved[4] >= L'a' && resolved[4] <= L'z')) &&
-            resolved[5] == L':' && resolved[6] == L'\\') {
-            resolved.erase(0, 4);
-            while (resolved.size() > 3 && resolved.back() == L'\\') {
-                resolved.pop_back();
-            }
-            root = std::move(resolved);
-        }
+    // Normalize `wrapper` via GetFinalPathNameByHandleW when it stays on the
+    // same drive letter (preserving SUBST drive letters that keep paths under
+    // MAX_PATH), still ends with our private `bzlsbx-*` leaf, and does not
+    // resolve inside `workingDir`. This aligns g_bazelWriteOverlayRoot (and
+    // OverlayStageDir's `<wrapper>\stage` sibling) with Real_GetFinalPathNameByHandleW
+    // even when TEMP / --overlay-dir traverses a directory junction or custom
+    // tilde-free short name.
+    std::wstring resolvedWrapper;
+    if (wrapper.size() >= 3 && wrapper[1] == L':' &&
+        TryResolveFinalDriveDir(wrapper, resolvedWrapper) &&
+        resolvedWrapper.size() > wrapperLeaf.size() + 1 &&
+        towupper(resolvedWrapper[0]) == towupper(wrapper[0]) &&
+        resolvedWrapper[resolvedWrapper.size() - wrapperLeaf.size() - 1] == L'\\' &&
+        PathEqualsOrdinalIgnoreCase(
+            resolvedWrapper.substr(resolvedWrapper.size() - wrapperLeaf.size()),
+            wrapperLeaf) &&
+        !isInsideWorkingDir(resolvedWrapper)) {
+        root = resolvedWrapper + L"\\overlay";
     }
-    return root;
-}
 
-// Prefix a canonical Win32 path with \\?\ (or \\?\UNC\) so FindFirstFileW,
-// DeleteFileW, and RemoveDirectoryW succeed even when mirrored overlay paths
-// exceed MAX_PATH.
-std::wstring ToExtendedPath(const std::wstring& path) {
-    if (path.size() >= 4 && path[0] == L'\\' &&
-        (path[1] == L'\\' || path[1] == L'?') &&
-        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\') {
-        return path;
-    }
-    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
-        return L"\\\\?\\UNC\\" + path.substr(2);
-    }
-    return L"\\\\?\\" + path;
+    return WriteOverlayStore{std::move(root), std::move(wrapper)};
 }
 
 // Recursively delete the overlay backing store on tree exit (linux-sandbox throws
@@ -635,16 +705,9 @@ void RemoveTreeRecursive(const std::wstring& dir) {
     RemoveDirectoryW(extDir.c_str());
 }
 
-void CleanupWriteOverlay(const std::wstring& root) {
-    if (root.empty()) return;
-    size_t sep = root.find_last_of(L'\\');
-    if (sep != std::wstring::npos) {
-        // Delete the entire private wrapper (`...\bzlsbx-<pid>-<tick>`), covering
-        // both `\overlay` and the sibling `\stage` copy-up directory.
-        RemoveTreeRecursive(root.substr(0, sep));
-    } else {
-        RemoveTreeRecursive(root);
-    }
+void CleanupWriteOverlay(const std::wstring& wrapperDir) {
+    if (wrapperDir.empty()) return;
+    RemoveTreeRecursive(wrapperDir);
 }
 
 // Encode a uint64 as a protobuf base-128 varint.
@@ -1355,9 +1418,14 @@ int wmain(int argc, wchar_t** argv) {
     // DetouredScope via Real_* calls and stays ungranted to child processes),
     // and embed its root in the manifest payload.
     std::wstring writeOverlayRoot;
+    std::wstring writeOverlayCleanupWrapper;
     if (o.writeOverlay) {
-        writeOverlayRoot = SetupWriteOverlayRoot(o.overlayDir, o.statsPath, o.workingDir);
-        if (writeOverlayRoot.empty()) Die(L"cannot create write-overlay backing store");
+        WriteOverlayStore store =
+            SetupWriteOverlayRoot(o.overlayDir, o.statsPath, o.workingDir);
+        writeOverlayRoot = std::move(store.overlayRoot);
+        writeOverlayCleanupWrapper = std::move(store.cleanupWrapper);
+        if (writeOverlayRoot.empty() || writeOverlayCleanupWrapper.empty())
+            Die(L"cannot create write-overlay backing store");
         if (!mb.AddScope(writeOverlayRoot, Policy_MaskAll, Policy_AllowAll))
             Die(L"bad write-overlay root: " + writeOverlayRoot);
         mb.SetWriteOverlayRoot(writeOverlayRoot);
@@ -1397,7 +1465,8 @@ int wmain(int argc, wchar_t** argv) {
     // below through lpCurrentDirectory / SetCurrentDirectoryW - no environment
     // manipulation is needed.
     if (!SetCurrentDirectoryW(o.workingDir.c_str())) {
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         Die(L"cannot enter working directory: " + o.workingDir);
     }
 
@@ -1437,7 +1506,8 @@ int wmain(int argc, wchar_t** argv) {
     if (hJob == nullptr) {
         DWORD err = GetLastError();
         closeChildSetupHandles();
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         Die(L"CreateJobObjectW failed (gle=" + std::to_wstring(err) + L")");
     }
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
@@ -1447,7 +1517,8 @@ int wmain(int argc, wchar_t** argv) {
         DWORD err = GetLastError();
         CloseHandle(hJob);
         closeChildSetupHandles();
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         Die(L"SetInformationJobObject failed (gle=" + std::to_wstring(err) + L")");
     }
     HANDLE hJobIocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
@@ -1547,7 +1618,8 @@ int wmain(int argc, wchar_t** argv) {
                  createErr);
         if (hJobIocp) CloseHandle(hJobIocp);
         CloseHandle(hJob);
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         return 2;
     }
 
@@ -1568,7 +1640,8 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(hProcess);
         if (hJobIocp) CloseHandle(hJobIocp);
         CloseHandle(hJob);
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         return 2;
     }
 
@@ -1585,7 +1658,8 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(hProcess);
         if (hJobIocp) CloseHandle(hJobIocp);
         CloseHandle(hJob);
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         return 2;
     }
 
@@ -1597,7 +1671,8 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(hProcess);
         if (hJobIocp) CloseHandle(hJobIocp);
         CloseHandle(hJob);
-        if (o.writeOverlay && o.debugPath.empty()) CleanupWriteOverlay(writeOverlayRoot);
+        if (o.writeOverlay && o.debugPath.empty())
+            CleanupWriteOverlay(writeOverlayCleanupWrapper);
         return 2;
     }
 
@@ -1673,7 +1748,7 @@ int wmain(int argc, wchar_t** argv) {
     // Model W: discard the overlay backing store on tree exit (linux-sandbox
     // parity). Kept under -D for inspection; its path was printed via dbg("ov").
     if (o.writeOverlay && o.debugPath.empty()) {
-        CleanupWriteOverlay(writeOverlayRoot);
+        CleanupWriteOverlay(writeOverlayCleanupWrapper);
     }
 
     if (hStdOutFile) CloseHandle(hStdOutFile);

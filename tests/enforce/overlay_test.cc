@@ -1022,6 +1022,71 @@ TEST_F(EnforceTest, OverlayShortPath83BackingAndWorkspaceHandles) {
     EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", shortOv},
                                {L"writeread", Join(shortWs, L"short_rw.txt")}));
     EXPECT_FALSE(Exists(Join(longWs, L"short_rw.txt")));
+
+    // Direct GetTempPathW() path (exact GitHub Actions CI setup): TMP and TEMP
+    // point to an 8.3 short directory with NO --overlay-dir flag.
+    std::wstring shortTmpEnv = Join(shortRoot, L"tmp_env");
+    MakeDirs(Join(longRoot, L"tmp_env"));
+    {
+        struct ScopedEnvVar {
+            const wchar_t* name;
+            std::wstring prev;
+            bool hadPrev = false;
+            ScopedEnvVar(const wchar_t* n, const std::wstring& val) : name(n) {
+                DWORD need = GetEnvironmentVariableW(n, nullptr, 0);
+                if (need > 0) {
+                    prev.resize(need);
+                    DWORD got = GetEnvironmentVariableW(n, &prev[0], need);
+                    prev.resize(got);
+                    hadPrev = true;
+                }
+                SetEnvironmentVariableW(n, val.c_str());
+            }
+            ~ScopedEnvVar() {
+                SetEnvironmentVariableW(name, hadPrev ? prev.c_str() : nullptr);
+            }
+        };
+        ScopedEnvVar guardTmp(L"TMP", shortTmpEnv);
+        ScopedEnvVar guardTemp(L"TEMP", shortTmpEnv);
+
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay"},
+                                   {L"writeovdeleteh", longWs}));
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay"},
+                                   {L"writeovrenameh", longWs}));
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay"},
+                                   {L"writefinalpatha", longWs, L"finala_env.txt"}));
+        EXPECT_FALSE(Exists(Join(longWs, L"finala_env.txt")));
+    }
+
+    // Junction --overlay-dir: handle-based hooks resolve to the physical target,
+    // so SetupWriteOverlayRoot must align g_bazelWriteOverlayRoot while cleaning
+    // up only the private bzlsbx-* wrapper and leaving the real backing parent intact.
+    std::wstring realOv = Join(longRoot, L"real_ov_parent");
+    std::wstring juncOv = Join(longRoot, L"junc_ov_parent");
+    MakeDirs(realOv);
+    if (RunExe(CmdExe(), {L"/c", L"mklink", L"/J", juncOv, realOv}) == 0) {
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", juncOv},
+                                   {L"writeovdeleteh", longWs}));
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", juncOv},
+                                   {L"writeovrenameh", longWs}));
+        EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay", L"--overlay-dir", juncOv},
+                                   {L"writefinalpatha", longWs, L"finala_junc.txt"}));
+        EXPECT_TRUE(Exists(realOv));
+
+        // -S stats path traversing a junction INTO workingDir must NOT co-locate
+        // the write-overlay inside workingDir; it must fall back to %TMP%.
+        std::wstring inWsStatsTarget = Join(longWs, L"stats_inside_ws");
+        std::wstring extStatsJunc = Join(longRoot, L"junc_stats_to_ws");
+        MakeDirs(inWsStatsTarget);
+        if (RunExe(CmdExe(), {L"/c", L"mklink", L"/J", extStatsJunc, inWsStatsTarget}) == 0) {
+            EXPECT_EQ(kOk, RunProbeRaw({L"-W", longWs, L"--write-overlay",
+                                        L"-S", Join(extStatsJunc, L"stats.pb")},
+                                       {L"writeread", Join(longWs, L"no_coloc.txt")}));
+            EXPECT_FALSE(ContainsFileNamed(inWsStatsTarget, L"no_coloc.txt"));
+            RemoveDirectoryW(extStatsJunc.c_str());
+        }
+        RemoveDirectoryW(juncOv.c_str());
+    }
 }
 
 }  // namespace

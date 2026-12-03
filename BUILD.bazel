@@ -20,6 +20,12 @@ exports_files([
 # and exercised directly by //tests:manifest_unit. No BuildXL/Detours code.
 # ---------------------------------------------------------------------------
 cc_library(
+    name = "short_path",
+    hdrs = ["src/short_path.h"],
+    includes = ["src"],
+)
+
+cc_library(
     name = "manifest_builder",
     srcs = ["src/manifest_builder.cpp"],
     hdrs = ["src/manifest_builder.h"],
@@ -34,6 +40,7 @@ cc_library(
         "WIN32_LEAN_AND_MEAN",
         "NOMINMAX",
     ] + WIN10_DEFINES,
+    deps = [":short_path"],
 )
 
 # ---------------------------------------------------------------------------
@@ -75,6 +82,7 @@ cc_library(
     name = "detours_compat",
     hdrs = ["src/detours_compat.h"],
     includes = ["src"],
+    deps = [":short_path"],
 )
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,8 @@
 #include <cassert>
 #include <cwctype>
 
+#include "short_path.h"
+
 namespace bazelsandbox {
 namespace {
 
@@ -74,108 +76,10 @@ void PutPaddedAnsi(std::vector<uint8_t>& out, const std::string& s) {
     }
 }
 
-bool IsAsciiAlpha(wchar_t c) {
-    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
-}
-
-bool IsPathSep(wchar_t c) { return c == L'\\' || c == L'/'; }
-
-bool TryGetLongDriveBody(const std::wstring& driveBody, std::wstring& out) {
-    std::wstring ext = L"\\\\?\\";
-    ext += driveBody;
-
-    wchar_t stackBuf[MAX_PATH + 8];
-    DWORD n = GetLongPathNameW(ext.c_str(), stackBuf,
-                               static_cast<DWORD>(std::size(stackBuf)));
-    if (n == 0) {
-        return false;
-    }
-    std::wstring raw;
-    if (n < std::size(stackBuf)) {
-        raw.assign(stackBuf, n);
-    } else {
-        std::vector<wchar_t> big(n);
-        DWORD n2 = GetLongPathNameW(ext.c_str(), big.data(), n);
-        if (n2 == 0 || n2 >= n) {
-            return false;
-        }
-        raw.assign(big.data(), n2);
-    }
-    if (raw.compare(0, 4, L"\\\\?\\") == 0) {
-        raw.erase(0, 4);
-    }
-    out = std::move(raw);
-    return !out.empty();
-}
-
 }  // namespace
 
 void ExpandShortDrivePathBestEffort(std::wstring& path) {
-    if (path.find(L'~') == std::wstring::npos) {
-        return;
-    }
-
-    size_t prefixLen = 0;
-    if (path.size() >= 7 && path[0] == L'\\' &&
-        (path[1] == L'\\' || path[1] == L'?') &&
-        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\' &&
-        IsAsciiAlpha(path[4]) && path[5] == L':' && IsPathSep(path[6])) {
-        prefixLen = 4;
-    } else if (!(path.size() >= 3 && IsAsciiAlpha(path[0]) &&
-                 path[1] == L':' && IsPathSep(path[2]))) {
-        return;
-    }
-
-    const DWORD savedLastError = GetLastError();
-    std::wstring prefix = path.substr(0, prefixLen);
-    std::wstring body = path.substr(prefixLen);
-    for (wchar_t& ch : body) {
-        if (ch == L'/') ch = L'\\';
-    }
-
-    // Split off any NTFS alternate data stream suffix (":stream") in the final
-    // component before querying GetLongPathNameW, then re-append it unchanged.
-    std::wstring streamSuffix;
-    const size_t lastSlash = body.rfind(L'\\');
-    const size_t searchFrom = (lastSlash == std::wstring::npos) ? 2 : (lastSlash + 1);
-    const size_t colonPos = body.find(L':', searchFrom);
-    if (colonPos != std::wstring::npos) {
-        streamSuffix = body.substr(colonPos);
-        body.erase(colonPos);
-    }
-
-    bool hadTrailingSlash = false;
-    while (body.size() > 3 && body.back() == L'\\') {
-        hadTrailingSlash = true;
-        body.pop_back();
-    }
-
-    const size_t firstTilde = body.find(L'~');
-    if (firstTilde != std::wstring::npos) {
-        std::wstring expanded;
-        if (TryGetLongDriveBody(body, expanded)) {
-            body = std::move(expanded);
-        } else {
-            size_t cut = body.rfind(L'\\');
-            while (cut != std::wstring::npos && cut > 2 && firstTilde < cut) {
-                std::wstring anc = body.substr(0, cut);
-                std::wstring expandedAnc;
-                if (TryGetLongDriveBody(anc, expandedAnc)) {
-                    body = expandedAnc + body.substr(cut);
-                    break;
-                }
-                cut = body.rfind(L'\\', cut - 1);
-            }
-        }
-    }
-
-    if (hadTrailingSlash && !body.empty() && body.back() != L'\\') {
-        body.push_back(L'\\');
-    }
-    path = std::move(prefix);
-    path += body;
-    path += streamSuffix;
-    SetLastError(savedLastError);
+    ExpandShortDrivePathCore(path);
 }
 
 namespace {

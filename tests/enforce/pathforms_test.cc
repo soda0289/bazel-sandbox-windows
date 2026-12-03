@@ -289,6 +289,15 @@ TEST_F(EnforceTest, ShortPath83ExpandedInScopesAndAccesses) {
     EXPECT_EQ(kDenied,
               RunProbe({L"-W", longWs, L"-w", shortOutLeaf},
                        {L"write", Join(longWs, L"out_parent\\other.txt")}));
+
+    // 3. Omitting -W while launching from an 8.3 short CWD must still expand the
+    // implicit working directory so declared -w output parent dirs are auto-created.
+    SetLaunchDir(shortWs);
+    EXPECT_EQ(kOk,
+              RunProbe({L"-w", L"implicit_parent\\implicit_out.txt"},
+                       {L"write", L"implicit_parent\\implicit_out.txt"}));
+    SetLaunchDir(L"");
+    EXPECT_TRUE(Exists(Join(longWs, L"implicit_parent\\implicit_out.txt")));
 }
 
 

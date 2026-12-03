@@ -248,14 +248,26 @@ TEST_F(EnforceTest, DefaultCliEnablesFilterInputsAndWriteOverlay) {
                           L"--", ProbePath(), L"writeread", scratchOut}));
     EXPECT_FALSE(Exists(scratchOut));
     // Overlay root was co-located under statsDir (parent of -S outside -W).
-    // SetupWriteOverlayRoot normalizes the overlay root via GetFinalPathNameByHandleW,
-    // so normalize statsDir the same way (expanding 8.3 names and on-disk casing).
+    // SetupWriteOverlayRoot normalizes the overlay root via GetFinalPathNameByHandleW
+    // and writes the debug log in UTF-8, so convert the canonicalized wide path
+    // explicitly to UTF-8 (independent of the host's active ANSI code page).
     std::string dbg = ReadText(dbgFile);
     std::error_code ec;
     auto canonicalStatsDir = std::filesystem::canonical(statsDir, ec);
-    std::string statsDirNarrow =
-        (ec ? std::filesystem::path(statsDir) : canonicalStatsDir).string();
-    EXPECT_NE(dbg.find("scope ov: " + statsDirNarrow), std::string::npos) << dbg;
+    std::wstring expectedWide = ec ? std::wstring(statsDir) : canonicalStatsDir.wstring();
+    std::string statsDirUtf8;
+    if (!expectedWide.empty()) {
+        int u8Len = WideCharToMultiByte(CP_UTF8, 0, expectedWide.data(),
+                                        static_cast<int>(expectedWide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+        if (u8Len > 0) {
+            statsDirUtf8.resize(static_cast<size_t>(u8Len));
+            WideCharToMultiByte(CP_UTF8, 0, expectedWide.data(),
+                                static_cast<int>(expectedWide.size()),
+                                &statsDirUtf8[0], u8Len, nullptr, nullptr);
+        }
+    }
+    EXPECT_NE(dbg.find("scope ov: " + statsDirUtf8), std::string::npos) << dbg;
     // Declared -w output writes in place to the real filesystem.
     EXPECT_EQ(kOk,
               RunSandbox({L"-W", ws, L"-r", declaredIn, L"-w", declaredOut,

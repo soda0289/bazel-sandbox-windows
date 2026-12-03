@@ -204,7 +204,7 @@ denied accesses (2 unique, 3 total):
 * **User-mode API interception:** Detours hooks `kernel32`/`kernelbase`/`ntdll`/`ws2_32` in user space. Deliberately hostile code issuing raw `syscall` instructions or unmapping hooks can bypass user-mode enforcement. For untrusted-code isolation, use a kernel driver, Hyper-V container, or VM.
 * **64-bit child processes only:** `DetoursServices.dll` is built for x64. Launching a 32-bit (WoW64) executable fails closed immediately (exit code `3` at root launch, `ERROR_ACCESS_DENIED` on child spawn) rather than running unsandboxed.
 * **Long paths (`> MAX_PATH`):** Supported end-to-end when the child tool is `longPathAware` (with `LongPathsEnabled=1`) or passes `\\?\` extended paths. Non-`longPathAware` Win32 tools truncate raw `> 260`-character paths in Windows before hooks run, failing closed.
-* **Custom tilde-free short aliases & intra-scope junctions:** Standard `~`-bearing 8.3 short names (`RUNNER~1`, `LONGFI~1.TXT`) are expanded to long names on both CLI scopes and detoured accesses, leaving only privileged tilde-free `SetFileShortNameW` aliases unexpanded; junctions inside an already-allowed scope follow literal path policy rather than target `DeclaredInput` rescue (see [`docs/architecture.md`](docs/architecture.md#security-boundary-and-known-limitations)).
+* **Custom tilde-free / UNC short aliases & intra-scope junctions:** Standard `~`-bearing 8.3 short names (`RUNNER~1`, `LONGFI~1.TXT`) on drive-rooted paths are expanded to long names on both CLI scopes and detoured accesses, leaving UNC paths, per-directory case-sensitive folders, and privileged tilde-free `SetFileShortNameW` aliases unexpanded; junctions inside an already-allowed scope follow literal path policy rather than target `DeclaredInput` rescue (see [`docs/architecture.md`](docs/architecture.md#security-boundary-and-known-limitations)).
 
 ---
 
@@ -231,7 +231,7 @@ Start at [`docs/README.md`](docs/README.md) for the complete architecture and hi
 * **[`docs/architecture.md`](docs/architecture.md)** — Software Architect reference: spawn lifecycle, FNV-1 manifest trie, `--filter-inputs` masking, `--write-overlay` CoW VFS, cross-process state, and CRT invariants.
 * **[`docs/history-and-design-evolution.md`](docs/history-and-design-evolution.md)** — Origin in GSoC 2018 (`rongjiecomputer/BuildXL`), why physical symlink trees and Windows ProjFS failed at scale, and the design iterations that led to the current engine.
 * **[`docs/hooked-functions.md`](docs/hooked-functions.md)** — Complete catalog of intercepted Win32, NT native, process, directory, and Winsock APIs.
-* **[`docs/comparisons.md`](docs/comparisons.md)** — Architectural comparison against `linux-sandbox`, kernel minifilter sandboxes (`windows-sandbox-mxc`), and the original GSoC 2018 prototype.
+* **[`docs/comparisons.md`](docs/comparisons.md)** — Architectural comparison against `linux-sandbox`, Microsoft Execution Containers (`windows-sandbox-mxc`) / filter drivers (`ProjFS` / `WinFsp`), and the original GSoC 2018 prototype.
 * **[`docs/testing-and-benchmarks.md`](docs/testing-and-benchmarks.md)** — GoogleTest enforcement suite, 8-ecosystem E2E matrix, real-world differential smoke tests, and `rules_js` Windows runfiles notes.
 * **[`vendor/PROVENANCE.md`](vendor/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit, file map, and post-fork pruning log.
 

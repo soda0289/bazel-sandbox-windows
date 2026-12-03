@@ -275,10 +275,11 @@ void TestShortPath83Expansion() {
     CHECK(ln > 0 && ln < MAX_PATH);
     std::wstring longDir(longBuf, ln);
 
-    // Existing dir + non-existent nested suffix + ADS stream + \??\ prefix.
-    std::wstring ntShortLeaf = L"\\??\\" + shortDir + L"\\missing_sub\\new_out.txt:ads";
+    // Existing dir + non-existent nested suffix + ADS stream + \??\ prefix:
+    // expands the '~' prefix while preserving trailing MixedCase_Sub\New_Out.CPP verbatim.
+    std::wstring ntShortLeaf = L"\\??\\" + shortDir + L"\\MixedCase_Sub\\New_Out.CPP:ads";
     bazelsandbox::ExpandShortDrivePathBestEffort(ntShortLeaf);
-    CHECK(ntShortLeaf == L"\\??\\" + longDir + L"\\missing_sub\\new_out.txt:ads");
+    CHECK(ntShortLeaf == L"\\??\\" + longDir + L"\\MixedCase_Sub\\New_Out.CPP:ads");
 
     // Trailing backslash preservation (GetTempPathW shape).
     std::wstring trailingShort = shortDir + L"\\";

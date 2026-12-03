@@ -2,31 +2,33 @@
 
 This document compares `bazel-sandbox-windows` against three key reference points:
 1. **Bazel's `linux-sandbox`** (the behavioral north star for flag and hermeticity semantics)
-2. **Kernel minifilter Windows sandboxes** (specifically [`bluecmd`'s `windows-sandbox-mxc`](https://github.com/bluecmd/bazel/tree/windows-sandbox-mxc/src/main/tools/windows-sandbox-mxc))
+2. **Alternative Windows sandboxing mechanisms** ([`bluecmd`'s `windows-sandbox-mxc`](https://github.com/bluecmd/bazel/tree/windows-sandbox-mxc/src/main/tools/windows-sandbox-mxc) on Microsoft Execution Containers / PSEC, and filesystem filter drivers such as `ProjFS` / `WinFsp`)
 3. **The GSoC 2018 `rongjiecomputer/BuildXL` prototype** (the historical predecessor of this project)
 
 ---
 
-## 1. User-Mode Detours (`bazel-sandbox-windows`) vs. Kernel Minifilter (`windows-sandbox-mxc`)
+## 1. User-Mode Detours (`bazel-sandbox-windows`) vs. `windows-sandbox-mxc` (MXC / PSEC) & Filter Drivers
 
-Two distinct Windows sandboxing architectures have been built for Bazel's `windows-sandbox` protocol:
-* **`bazel-sandbox-windows` (this repository):** User-mode API interception via Microsoft Detours (`BazelSandbox.exe` + `DetoursServices.dll`) running in place inside `execroot` with subtractive `--filter-inputs` and `--write-overlay`.
-* **`windows-sandbox-mxc` (`bluecmd`):** Kernel filesystem minifilter / container driver (`mxc`) presenting per-action virtualized mount/bind projections enforced in ring 0.
+Three distinct Windows sandboxing architectures have been explored for Bazel's `windows-sandbox` protocol:
+* **`bazel-sandbox-windows` (this repository):** User-mode API interception via Microsoft Detours (`BazelSandbox.exe` + `DetoursServices.dll`) running in place inside `execroot` with subtractive `--filter-inputs` (`NOT_FOUND` masking + enumeration filtering) and `--write-overlay` scratch virtualization.
+* **`windows-sandbox-mxc` (`bluecmd` / Microsoft Execution Containers):** Adapter over Windows 11 25H2's built-in process security environment (`CreateProcessSecurityEnvironment` / **PSEC** via `mxc-sdk`), enforcing a kernel path ACL + network policy across the process tree without DLL injection, but returning `ACCESS_DENIED` on undeclared files rather than hiding them.
+* **Filesystem filter drivers (`ProjFS` / `PrjFlt.sys`, `WinFsp`, custom `FltMgr` minifilters):** Kernel VFS filter drivers capable of projecting constructive per-action directory views, but either incurring steep per-open kernel-to-user hydration upcalls (`~8–11 ms/open` measured in our `ProjFS` spike; see [`history-and-design-evolution.md`](history-and-design-evolution.md)) or requiring Administrator privileges and EV-signed kernel drivers.
 
-| Dimension | `bazel-sandbox-windows` (User-Mode Detours) | `windows-sandbox-mxc` (Kernel Minifilter) |
-|-----------|---------------------------------------------|-------------------------------------------|
-| **Installation & privileges** | **Zero privileges.** Plain `.exe` + `.dll` copy; works on locked-down developer laptops, non-admin CI runners, and GitHub-hosted `windows-latest` VMs. | **Requires Administrator + kernel driver installation** (EV code signing / Secure Boot / HVCI policy approval in enterprise fleets). |
-| **Security boundary** | **Cooperative build hermeticity.** Catches accidental undeclared reads, workspace writes, network calls, and orphan processes; bypassable by deliberate raw `syscall` stubs. | **Kernel-enforced filesystem boundary.** Enforced in the Windows I/O Manager (`IRP_MJ_CREATE` / `FltMgr`); cannot be bypassed from user mode. |
-| **32-bit (WoW64) & static syscalls** | x64-only today (fails closed with exit `3` on 32-bit binaries; extensible via an x86 `DetoursServices32.dll` build). | Transparently covers 64-bit, 32-bit WoW64, and direct NT syscalls alike. |
-| **Path virtualization / bind mounts (`-M` / `-m`)** | Runs in place (`canExec` declines path-mapped spawns); virtualizes undeclared scratch writes via `--write-overlay`. | Can project arbitrary kernel namespace mappings in ring 0. |
-| **Network isolation (`-N` / `-n`)** | Built-in (`ws2_32.dll` Winsock hooks + `\Device\Afd` block under `-n`). | Requires separate WFP / AppContainer / firewall integration if network isolation is desired. |
-| **Runtime overhead** | **~0–6% wall-clock** on real multi-hundred-action builds (`rules_js`, `rules_ts`, `rules_dotnet`, Bazel self-build); zero per-action symlink tree setup. | Very low per-I/O overhead inside kernel `FltMgr` once driver mappings are registered. |
-| **Crash blast radius** | A bug crashes only the single build action process. | A bug in ring-0 driver logic risks an OS bugcheck (BSOD). |
+| Dimension | `bazel-sandbox-windows` (User-Mode Detours) | `windows-sandbox-mxc` (Win11 25H2 MXC / PSEC) |
+|-----------|---------------------------------------------|-----------------------------------------------|
+| **OS & session requirements** | **Windows 10 / 11 / Server 2022+**, interactive or headless SSH / service CI runners, zero admin privileges. | **Windows 11 25H2 build `26200.9550+` only** (PSEC 1.1 preview CU) **and an interactive logon session** (`USER32.dll` tools fail with `STATUS_DLL_INIT_FAILED` over SSH / Session 0 services). |
+| **Security boundary** | **Cooperative build hermeticity.** Catches accidental undeclared reads, workspace writes, network calls, and orphan processes; bypassable by deliberate raw `syscall` stubs. | **Kernel-enforced PSEC boundary.** Enforced by the OS on the process container token; cannot be bypassed by user-mode `syscall` stubs. |
+| **Undeclared sibling input behavior** | **Hidden (`NOT_FOUND` + stripped from `FindFirstFile` / `NtQueryDirectoryFile`).** Upward `package.json` / `tsconfig.json` / header probes behave like a clean `linux-sandbox` tree. | **Visible in listings, fails with `ACCESS_DENIED` on open** (like our `-H` mode without `--filter-inputs`; `cwd` and grant ancestors are added to `enumerate_paths`). |
+| **Outputs & scratch writes in `execroot`** | Exact per-file `-w` grants + copy-on-write `--write-overlay` isolates undeclared scratch writes (`_javac`, temp dirs) per action. | PSEC cannot grant non-existent files, so `-w <file>` widens to the **parent directory**; undeclared `execroot` scratch writes fail with `ACCESS_DENIED`. |
+| **Tool & shell compatibility** | Native MSVC, Clang, JDK, Node, Python (`--build_python_zip`), MSYS2 `git-bash` (`genrule`, `sh_*`), and in-sandbox symlink/junction creation all work; x64-only today. | Native 64-bit & 32-bit tools work, **except** MSYS2 `git-bash` (`microsoft/mxc#1061`), symlink/junction creation inside the container (`microsoft/mxc#462`), and owner-only DACL temp dirs (`--build_python_zip`). |
+| **Toolchain discovery** | Host OS/toolchain paths outside `-W` are readable by default without manual flags. | External toolchains (MSVC, Windows Kits, JDK, Node) must be listed via `--action_env=BAZEL_MXC_EXTRA_RO=...`. |
+| **Network isolation (`-N` / `-n`)** | Built-in (`-N` loopback-only + `-n` full Winsock & `\Device\Afd` block). | Built-in PSEC ingress/egress network policy. |
+| **Build-scale overhead** | **~0–6% wall-clock** across multi-hundred-action `rules_js`, `rules_ts`, `rules_dotnet`, and Bazel builds (~18 ms spawn cost, O(1) per path lookup). | **+59% wall-clock** on Bazel self-build with per-file grants (`~0.2 s + 6.5 ms` per read grant at 16 jobs; **+38%** with coarse directory grants). |
 | **Bazel Java host patch** | **Identical.** Our Bazel 9 & 10 patches emit pure backend-agnostic `windows-sandbox` flags (`-W`, `-r`, `-w`, `-b`, `-N`/`-n`, `-T`, `-t`, `-D`, `-S`, `@argfile`) usable by either backend. | Compatible with the exact same Java `WindowsSandboxedSpawnRunner` CLI protocol. |
 
 **When to choose which:**
-* Choose **`bazel-sandbox-windows`** when you need immediate rollout across developer workstations and CI agents without deploying signed kernel drivers, or when you want integrated `-N`/`-n` network sandboxing and `-D` denial diagnostics in user space.
-* Choose **a kernel minifilter (`mxc`)** when running untrusted third-party binaries, 32-bit legacy toolchains without x86 Detours builds, or Bazel `--experimental_output_paths=strip` path-mapped spawns on fleet-managed build machines where custom kernel drivers are permitted.
+* Choose **`bazel-sandbox-windows`** when you need broad Windows 10/11/Server and headless CI support today, `linux-sandbox`-style file hiding (`NOT_FOUND`) + `--write-overlay` scratch isolation, MSYS2 `bash` / `rules_js` compatibility, and single-digit percentage build overhead.
+* Choose **`windows-sandbox-mxc` (PSEC)** as Windows 11 25H2+ matures when you need a kernel-enforced boundary against untrusted/32-bit binaries on interactive Win11 25H2 workstations and your build actions do not rely on MSYS2 `bash`, symlink creation, or sibling file hiding.
 
 ---
 
