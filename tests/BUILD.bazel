@@ -16,6 +16,11 @@ _HELPER_DEFINES = [
     "NOMINMAX",
 ] + _WIN10_DEFINES
 
+_STRICT_COPTS = [
+    "/W4",
+    "/WX",
+]
+
 # ---------------------------------------------------------------------------
 # C++ test helpers (plain, un-sandboxed tools invoked by the enforcement tests).
 # ---------------------------------------------------------------------------
@@ -25,6 +30,7 @@ _HELPER_DEFINES = [
 cc_binary(
     name = "probe",
     srcs = ["probe.cpp"],
+    copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
 )
 
@@ -37,6 +43,7 @@ cc_binary(
     name = "probe_lpa",
     srcs = ["probe.cpp"],
     additional_linker_inputs = ["probe_lpa.manifest"],
+    copts = _STRICT_COPTS,
     linkopts = [
         "/MANIFEST:EMBED",
         "/MANIFESTINPUT:tests/probe_lpa.manifest",
@@ -49,6 +56,7 @@ cc_binary(
 cc_binary(
     name = "stdio_launcher",
     srcs = ["stdio_launcher.cpp"],
+    copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
 )
 
@@ -59,6 +67,7 @@ cc_test(
     name = "manifest_unit",
     size = "small",
     srcs = ["manifest_builder_test.cpp"],
+    copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
     deps = ["//:manifest_builder"],
 )
@@ -76,6 +85,7 @@ cc_library(
     testonly = True,
     srcs = ["enforce/enforce_harness.cc"],
     hdrs = ["enforce/enforce_harness.h"],
+    copts = _STRICT_COPTS,
     linkopts = ["advapi32.lib"],
     local_defines = _HELPER_DEFINES,
     deps = [
@@ -130,6 +140,7 @@ cc_test(
     name = "enforce_filesystem_cc",
     size = "small",
     srcs = ["enforce/filesystem_test.cc"],
+    copts = _STRICT_COPTS,
     data = _ENFORCE_DATA,
     env = _ENFORCE_ENV,
     env_inherit = _ENFORCE_ENV_INHERIT,
@@ -164,6 +175,7 @@ _ENFORCE_CATEGORIES = [
         name = "enforce_{}_cc".format(category),
         size = "small",
         srcs = ["enforce/{}_test.cc".format(category)],
+        copts = _STRICT_COPTS,
         data = _ENFORCE_DATA,
         env = _ENFORCE_ENV,
         env_inherit = _ENFORCE_ENV_INHERIT,

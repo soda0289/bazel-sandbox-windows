@@ -23,6 +23,10 @@ cc_library(
     name = "manifest_builder",
     srcs = ["src/manifest_builder.cpp"],
     hdrs = ["src/manifest_builder.h"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
     includes = ["src"],
     local_defines = [
         "UNICODE",
@@ -45,7 +49,10 @@ cc_library(
     name = "network_detours",
     srcs = ["src/network_detours.cpp"],
     hdrs = ["src/network_detours.h"],
-    copts = ["/W0"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
     includes = ["src"],
     linkopts = ["ws2_32.lib"],
     local_defines = [
@@ -99,6 +106,10 @@ cc_binary(
         "src/main.cpp",
     ],
     additional_linker_inputs = ["src/BazelSandbox.manifest"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
     data = [":DetoursServices.dll"],
     includes = ["src"],
     # Embed the application manifest (asInvoker + longPathAware). MSVC's linker

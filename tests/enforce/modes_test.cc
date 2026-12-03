@@ -124,8 +124,8 @@ TEST_F(EnforceTest, FilterInputsReadProbeConsistencyMatrix) {
                             L"findfile", L"findfilea"};
     for (const wchar_t* op : ops) {
         for (const auto& st : states) {
-            SCOPED_TRACE(std::string("op=") + std::string(op, op + wcslen(op)));
-            SCOPED_TRACE(std::string("state=") + std::string(st.name, st.name + wcslen(st.name)));
+            SCOPED_TRACE("op=" + std::filesystem::path(op).string());
+            SCOPED_TRACE("state=" + std::filesystem::path(st.name).string());
             EXPECT_EQ(st.want, RunProbeRaw({L"--filter-inputs", L"-W", fi, L"-r", vis},
                                            {op, st.path}));
         }
@@ -179,7 +179,7 @@ TEST_F(EnforceTest, FilterInputsEnumerationHidesUndeclared) {
     const wchar_t* ops[] = {L"enumfind", L"enumfinda", L"enumfindnt", L"enumfindntdirect"};
     for (const std::wstring dir : {en, L"\\\\?\\" + en}) {
         for (const wchar_t* op : ops) {
-            SCOPED_TRACE(std::string(op, op + wcslen(op)));
+            SCOPED_TRACE(std::filesystem::path(op).string());
             EXPECT_EQ(kOk, RunProbeRaw(grants, {op, dir, L"a.txt"}));
             EXPECT_EQ(kNotFound, RunProbeRaw(grants, {op, dir, L"secret.txt"}));
             EXPECT_EQ(kOk, RunProbeRaw(grants, {op, dir, L"sub"}));
@@ -249,7 +249,7 @@ TEST_F(EnforceTest, DefaultCliEnablesFilterInputsAndWriteOverlay) {
     EXPECT_FALSE(Exists(scratchOut));
     // Overlay root was co-located under statsDir (parent of -S outside -W).
     std::string dbg = ReadText(dbgFile);
-    std::string statsDirNarrow(statsDir.begin(), statsDir.end());
+    std::string statsDirNarrow = std::filesystem::path(statsDir).string();
     EXPECT_NE(dbg.find("scope ov: " + statsDirNarrow), std::string::npos);
     // Declared -w output writes in place to the real filesystem.
     EXPECT_EQ(kOk,

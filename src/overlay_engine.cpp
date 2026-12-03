@@ -4,10 +4,9 @@
 // DetoursServices engine under vendor/; it was extracted from the file-system hooks
 // in vendor/detours-services/DetouredFunctions.cpp to keep project-authored logic
 // out of the vendored translation unit and shrink the vendor patch. See
-// docs/design/detours-write-overlay-vfs.md.
+// docs/architecture.md.
 //
-// Licensed under this repository's own terms (see README "License"). No Microsoft
-// MIT grant applies to this file.
+// Licensed under the MIT License (see LICENSE).
 
 #include "stdafx.h"
 
@@ -754,7 +753,7 @@ std::wstring ResolveOverlayWorkingDirectory(const wchar_t* workingDirectory)
 
 // Model W (write-overlay) delete/rename-source resolution. Decides how removing
 // policyResult's path must be handled so the real execroot is NEVER mutated. See
-// docs/design/detours-write-overlay-vfs.md §6.3.1 (backing-store-as-truth, no
+// docs/architecture.md §6.1 (backing-store-as-truth, no
 // whiteout markers). On RedirectToBacking, backingOut receives the backing-store
 // path the unlink/move must operate on instead of the real path.
 // (OverlayDeleteAction is declared in overlay_engine.h.)
@@ -857,7 +856,7 @@ std::wstring ResolveOverlayProbePath(PolicyResult& policyResult)
 
 
 // ---------------------------------------------------------------------------
-// Bazel directory-enumeration input filtering (see docs/design/detours-input-filtering.md).
+// Bazel directory-enumeration input filtering (see docs/architecture.md §5.3).
 //
 // When ShouldFilterDirectoryEnumeration() is set, directory listings hide
 // entries that are not declared inputs so that undeclared files are invisible to

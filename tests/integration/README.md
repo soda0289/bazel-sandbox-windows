@@ -20,15 +20,14 @@ Bazel + network/cert environment. They are **not** part of `bazel test //tests:a
   under both `local` and `windows-sandbox` and diffs per-target results.
 ## Prerequisites (Bazel-driven tests below)
 
-1. **A patched Bazel binary.** Apply `integration/bazel-windows-sandbox.patch` to a Bazel
-   checkout and build a runnable binary:
+1. **A patched Bazel binary.** Apply `integration/bazel-9-windows-sandbox.patch` (for Bazel 9.x) or `integration/bazel-10-windows-sandbox.patch` (for Bazel 10 / `master`) to a Bazel checkout and build a runnable binary (see [`integration/README.md`](../../integration/README.md)):
    ```powershell
    cd <bazel-checkout>
-   git apply <this-repo>/integration/bazel-windows-sandbox.patch   # or keep it applied
-   bazel build //src:bazel-dev
-   Copy-Item bazel-bin/src/bazel-dev bazel-bin/src/bazel-dev.exe
+   git apply <this-repo>/integration/bazel-9-windows-sandbox.patch   # or bazel-10-windows-sandbox.patch
+   bazel build //src:bazel --embed_label=9.2.0-windows-sandbox
+   Copy-Item bazel-bin\src\bazel.exe C:\tmp\bazel-dev.exe
    ```
-   (The stock Bazel does not pass the windows-sandbox flags these tests rely on.)
+   (Stock Bazel does not wire the `windows-sandbox` flags these tests rely on.)
 
 2. **The sandbox binary.** From this repo:
    ```powershell

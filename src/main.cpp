@@ -1140,13 +1140,13 @@ int wmain(int argc, wchar_t** argv) {
 
     // --filter-inputs turns on the subtractive behaviors in the DLL: denied reads
     // report NOT_FOUND (not ACCESS_DENIED) and directory enumerations hide
-    // undeclared children. See docs/design/detours-input-filtering.md.
+    // undeclared children. See docs/architecture.md.
     uint32_t extraFlags = ExtraFlag_None;
     if (o.filterInputs) {
         extraFlags |= ExtraFlag_DeniedReadsAsNotFound |
                       ExtraFlag_FilterDirectoryEnumeration;
     }
-    // --write-overlay: enable the experimental Model W enumeration-insertion path.
+    // --write-overlay: redirect undeclared writes in -W to a private backing store.
     if (o.writeOverlay) {
         extraFlags |= ExtraFlag_WriteOverlay;
     }

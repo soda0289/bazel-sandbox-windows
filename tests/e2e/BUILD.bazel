@@ -22,6 +22,10 @@ cc_library(
     testonly = True,
     srcs = ["e2e_harness.cc"],
     hdrs = ["e2e_harness.h"],
+    copts = [
+        "/W4",
+        "/WX",
+    ],
     local_defines = _HELPER_DEFINES,
     deps = [
         "@googletest//:gtest",

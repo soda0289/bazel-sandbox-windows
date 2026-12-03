@@ -76,9 +76,9 @@ enum FileAccessManifestExtraFlag : uint32_t {
     ExtraFlag_DeniedReadsAsNotFound = 0x400,
     // Remove undeclared (non-read-allowed) children from directory enumerations.
     ExtraFlag_FilterDirectoryEnumeration = 0x800,
-    // Model W write-overlay (experimental kill-switch). Enables enumeration
-    // INSERTION of process-private overlay files. Off by default; the shipped
-    // subtractive path is unchanged. See docs/design/detours-write-overlay-vfs.md.
+    // Model W write-overlay (enabled by default). Redirects undeclared writes in
+    // -W to g_bazelWriteOverlayRoot and splices overlay entries into enumerations.
+    // See docs/architecture.md.
     ExtraFlag_WriteOverlay = 0x1000,
     // Network sandboxing policy carried immutably in the Detours manifest
     // payload (instead of a mutable environment variable). CODESYNC:

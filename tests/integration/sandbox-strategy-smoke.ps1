@@ -15,8 +15,8 @@
 
     It requires:
       * a PATCHED Bazel binary - built from a Bazel checkout with
-        files/bazel-windows-sandbox.patch applied (e.g. `bazel build //src:bazel-dev`,
-        then use bazel-bin/src/bazel-dev, copied to a .exe). The stock Bazel does not
+        integration/bazel-9-windows-sandbox.patch or integration/bazel-10-windows-sandbox.patch
+        applied (see integration/README.md). The stock Bazel does not
         wire the windows-sandbox flags this test relies on.
       * network + corporate certificate trust for Bazel module resolution. The
         default -HostJvmArgs trusts the Windows root store (Zscaler etc.); override

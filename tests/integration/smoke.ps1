@@ -26,8 +26,8 @@
     module/repo fetches are not paid twice.
 
     Prerequisites are the same as tests/integration/sandbox-strategy-smoke.ps1:
-      * a PATCHED Bazel binary (integration/bazel-windows-sandbox.patch applied) that
-        wires the windows-sandbox flags (see integration/README.md);
+      * a PATCHED Bazel binary (integration/bazel-9-windows-sandbox.patch or
+        integration/bazel-10-windows-sandbox.patch applied; see integration/README.md);
       * network + corporate cert trust for module resolution (see -HostJvmArgs);
       * git on PATH (only when cloning; not needed with -RepoPath).
 

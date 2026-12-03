@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_e2e:
+        description: "Run heavy language-SDK hermetic E2E modules (python, go, java, dotnet)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BAZEL_REPO_CACHE: C:/bazel-repo-cache
+  BAZEL_DISK_CACHE: C:/bazel-disk-cache
+
+jobs:
+  build-and-test:
+    name: Build & Enforcement Suite (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Bazelisk is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command bazel -ErrorAction SilentlyContinue)) {
+            $dest = "$RUNNER_TEMP\bazelbin"
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Invoke-WebRequest -Uri "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-windows-amd64.exe" -OutFile "$dest\bazel.exe"
+            Add-Content -Path $env:GITHUB_PATH -Value $dest
+          }
+          bazel --version
+
+      - name: Cache Bazel repository and disk caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:/bazel-repo-cache
+            C:/bazel-disk-cache
+          key: bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-${{ hashFiles('BUILD.bazel', 'vendor/BUILD.bazel', 'tests/BUILD.bazel') }}
+          restore-keys: |
+            bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-
+            bazel-win-
+
+      - name: Build BazelSandbox and DetoursServices.dll
+        shell: pwsh
+        run: |
+          bazel --output_user_root=C:/b build `
+            --repository_cache=$env:BAZEL_REPO_CACHE `
+            --disk_cache=$env:BAZEL_DISK_CACHE `
+            //...
+
+      - name: Run unit and enforcement test suites
+        shell: pwsh
+        run: |
+          bazel --output_user_root=C:/b test `
+            --repository_cache=$env:BAZEL_REPO_CACHE `
+            --disk_cache=$env:BAZEL_DISK_CACHE `
+            --test_output=errors `
+            //...
+
+      - name: Stage release binaries
+        shell: pwsh
+        run: |
+          $binDir = (bazel --output_user_root=C:/b info bazel-bin).Trim()
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "$binDir\BazelSandbox.exe" dist\
+          Copy-Item "$binDir\DetoursServices.dll" dist\
+
+      - name: Upload BazelSandbox binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: BazelSandbox-windows-x64
+          path: |
+            dist/BazelSandbox.exe
+            dist/DetoursServices.dll
+          if-no-files-found: error
+
+      - name: Run fast hermetic E2E suites (native, coreutils)
+        shell: pwsh
+        run: |
+          $env:USE_BAZEL_VERSION = (Get-Content .bazelversion -Raw).Trim()
+          foreach ($mod in @('native', 'coreutils')) {
+            Write-Host "=== Running hermetic E2E module: $mod ==="
+            Push-Location "tests\e2e\$mod"
+            try {
+              bazel --output_user_root="C:/b_$mod" test `
+                --repository_cache=$env:BAZEL_REPO_CACHE `
+                --disk_cache=$env:BAZEL_DISK_CACHE `
+                --test_output=errors `
+                //...
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              bazel --output_user_root="C:/b_$mod" shutdown
+              Pop-Location
+            }
+          }
+
+      - name: Run extended language-SDK E2E suites (manual dispatch)
+        if: ${{ inputs.full_e2e == true }}
+        shell: pwsh
+        run: |
+          $env:USE_BAZEL_VERSION = (Get-Content .bazelversion -Raw).Trim()
+          foreach ($mod in @('msys2', 'python', 'go', 'java', 'dotnet')) {
+            Write-Host "=== Running extended E2E module: $mod ==="
+            Push-Location "tests\e2e\$mod"
+            try {
+              bazel --output_user_root="C:/b_$mod" test `
+                --repository_cache=$env:BAZEL_REPO_CACHE `
+                --disk_cache=$env:BAZEL_DISK_CACHE `
+                --test_output=errors `
+                //...
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              bazel --output_user_root="C:/b_$mod" shutdown
+              Pop-Location
+            }
+          }
+
+      - name: Shut down Bazel server before cache save
+        if: always()
+        shell: pwsh
+        run: bazel --output_user_root=C:/b shutdown

@@ -9,12 +9,8 @@ common --enable_bzlmod
 # bundled Java cacerts). Safe on any Windows host; this project is Windows-only.
 startup --host_jvm_args=-Djavax.net.ssl.trustStoreType=Windows-ROOT
 
-# rules_powershell's downloaded pwsh toolchain runs `chmod +x pwsh.exe` through
-# bash during fetch. MSYS2 (which Bazel already requires on Windows) provides
-# chmod, but Bazel's repository-rule bash does not get MSYS2's bin on PATH by
-# default. Inherit the client PATH for repository rules so chmod resolves;
-# ensure C:\msys64\usr\bin is on your PATH (see README). Override in a
-# user.bazelrc if MSYS2 lives elsewhere.
+# Inherit the client PATH for repository rules so host tools (such as MSYS2 /
+# Git utilities) resolve consistently across environments.
 common --repo_env=PATH
 
 # Materialize a real runfiles tree on Windows. This keeps BazelSandbox.exe and

@@ -41,9 +41,8 @@ The ANSI (`*A`) variants that take a path input generally widen their arguments 
 delegate to the corresponding wide (`*W`) hook, inheriting all policy / overlay /
 filter behavior; ANSI variants that *return* a path in an out-buffer delegate to
 the wide hook and convert the result back with `WideCharToMultiByte`. See
-[`design/detours-input-filtering.md`](design/detours-input-filtering.md) and
-[`design/detours-write-overlay-vfs.md`](design/detours-write-overlay-vfs.md) for
-the policy, `--filter-inputs`, and `--write-overlay` mechanics referenced below.
+[`architecture.md`](architecture.md) for the policy, `--filter-inputs`, and
+`--write-overlay` mechanics referenced below.
 
 ---
 

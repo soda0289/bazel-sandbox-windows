@@ -1,0 +1,1782 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java
+index 90a8c2cfd3..d5064e50f0 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java
+@@ -138,7 +138,14 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
+   private SpawnResult runSpawn(
+       Spawn originalSpawn, SandboxedSpawn sandbox, SpawnExecutionContext context)
+       throws ExecException, IOException, InterruptedException {
++    boolean lockBeforeExecution = sandbox.writesOutputsInPlace();
+     try {
++      if (lockBeforeExecution) {
++        // In-place sandboxes (e.g. windows-sandbox) write outputs directly into execRoot during
++        // execution rather than copying them out afterward, so under dynamic execution we must
++        // acquire the output lock before starting the subprocess, matching LocalSpawnRunner.
++        context.lockOutputFiles(0, "", context.getFileOutErr());
++      }
+       try (SilentCloseable c = Profiler.instance().profile("sandbox.createFileSystem")) {
+         sandbox.createFileSystem();
+       } catch (IOException e) {
+@@ -155,10 +162,12 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
+         verifyPostCondition(originalSpawn, sandbox, context);
+       }
+ 
+-      context.lockOutputFiles(
+-          result.exitCode(),
+-          result.failureDetail() != null ? result.failureDetail().getMessage() : "",
+-          context.getFileOutErr());
++      if (!lockBeforeExecution) {
++        context.lockOutputFiles(
++            result.exitCode(),
++            result.failureDetail() != null ? result.failureDetail().getMessage() : "",
++            context.getFileOutErr());
++      }
+       try (SilentCloseable c = Profiler.instance().profile("sandbox.copyOutputs")) {
+         // We copy the outputs even when the command failed.
+         sandbox.copyOutputs(execRoot);
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+index 850beb242f..77de5cb8c0 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+@@ -299,15 +299,21 @@ java_library(
+     deps = [
+         ":abstract_sandbox_spawn_runner",
+         ":sandbox_helpers",
++        ":sandbox_options",
+         ":sandboxed_spawns",
+         "//src/main/java/com/google/devtools/build/lib:runtime",
+         "//src/main/java/com/google/devtools/build/lib/actions",
+         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
++        "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
++        "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
+         "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
+         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
++        "//src/main/java/com/google/devtools/build/lib/exec:runfiles_tree_updater",
+         "//src/main/java/com/google/devtools/build/lib/exec:spawn_runner",
+-        "//src/main/java/com/google/devtools/build/lib/exec/local",
++        "//src/main/java/com/google/devtools/build/lib/exec:tree_deleter",
+         "//src/main/java/com/google/devtools/build/lib/shell",
++        "//src/main/java/com/google/devtools/build/lib/util:string_encoding",
+         "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//third_party:flogger",
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
+index 2fabe0630d..0ec77abba5 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
+@@ -338,7 +338,8 @@ public final class SandboxModule extends BlazeModule {
+ 
+     if (windowsSandboxSupported) {
+       SpawnRunner spawnRunner =
+-          new WindowsSandboxedSpawnRunner(cmdEnv, timeoutKillDelay, windowsSandboxPath);
++          new WindowsSandboxedSpawnRunner(
++              cmdEnv, sandboxBase, timeoutKillDelay, windowsSandboxPath, treeDeleter);
+       spawnRunners.add(spawnRunner);
+       builder.registerStrategy(
+           new WindowsSandboxedStrategy(spawnRunner, executionOptions),
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java
+index 1610444397..edc280e91e 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java
+@@ -36,6 +36,14 @@ interface SandboxedSpawn extends DescribableExecutionUnit {
+     return false;
+   }
+ 
++  /**
++   * Returns {@code true} if the subprocess writes declared outputs directly into the shared
++   * execroot rather than into an isolated per-spawn directory copied by {@link #copyOutputs}.
++   */
++  default boolean writesOutputsInPlace() {
++    return false;
++  }
++
+   /** Returns the path that sandbox debug output is written to, if any. */
+   @Nullable
+   Path getSandboxDebugPath();
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
+index 4c0d13559e..4337330e56 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
+@@ -31,14 +31,71 @@ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+ import java.util.List;
+-import java.util.Map;
+ import java.util.Set;
+-import java.util.TreeMap;
++import javax.annotation.Nullable;
+ 
+-/** Utility functions for the {@code windows-sandbox}. */
++/**
++ * Utility functions and CLI contract for the {@code windows-sandbox} helper binary.
++ *
++ * <p><b>Command-line contract:</b>
++ *
++ * <ul>
++ *   <li>{@code -h}: Probe availability; exit {@code 0} when supported.
++ *   <li>{@code -W <dir>}: Working directory for the child process.
++ *   <li>{@code -T <seconds>}: Wall-clock timeout in seconds before terminating the child.
++ *   <li>{@code -t <seconds>}: Grace delay in seconds between timeout and forced termination.
++ *   <li>{@code -l <file>} / {@code -L <file>}: Redirect child stdout / stderr to {@code <file>}.
++ *   <li>{@code -w <path>}: Grant read/write access to {@code <path>} (repeatable; {@code <path>}
++ *       may be an existing directory such as {@code <sandboxPath>\work} or a declared output file
++ *       or directory that does not yet exist when the child starts).
++ *   <li>{@code -r <path>}: Grant read-only access to {@code <path>} (repeatable; directory grants
++ *       include descendants).
++ *   <li>{@code -b <path>}: Block access to {@code <path>} (repeatable; overrides {@code -r}/{@code
++ *       -w} grants).
++ *   <li>{@code -N}: Restrict network access to loopback ({@code 127.0.0.1} / {@code ::1}).
++ *   <li>{@code -n}: Block all network access including loopback.
++ *   <li>{@code -D <file>}: Write sandbox debug diagnostics to {@code <file>} (replaces the legacy
++ *       bare {@code -D} flag).
++ *   <li>{@code -S <file>}: Write {@code ExecutionStatistics} protobuf to {@code <file>} (always
++ *       passed by {@link WindowsSandboxedSpawnRunner}; backends that do not collect execution
++ *       statistics may leave {@code <file>} unwritten).
++ *   <li>{@code -- <program> [args...]}: End of sandbox flags; remaining tokens are passed
++ *       unmodified from {@code Spawn.getArguments()} as the child command line (so {@code
++ *       <program>} may be relative to {@code -W <dir>} and use forward slashes).
++ * </ul>
++ *
++ * <p>All filesystem paths emitted by Bazel for sandbox flags (and for {@code @<path>}) are
++ * formatted with native Windows backslash ({@code '\'}) directory separators.
++ *
++ * <p><b>Response-file ({@code @file}) protocol:</b> When sandbox options exceed Windows' command-
++ * line length budget, {@link WindowsSandboxedSpawnRunner} passes {@code @<path>} before the {@code
++ * "--"} separator. {@code <path>} is encoded in UTF-8 (without BOM) with one literal, unquoted
++ * argument token per {@code '\n'}-terminated line (implementations should also tolerate {@code
++ * "\r\n"} line endings); {@code CommandLineToArgvW} quoting/escaping is <em>not</em> applied inside
++ * the response file. Arguments after {@code "--"} (the child command line) are always passed inline
++ * and must not be expanded as response files by the sandbox.
++ */
+ public final class WindowsSandboxUtil {
+   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+ 
++  static String toWindowsPath(Path path) {
++    return path.getPathString().replace('/', '\\');
++  }
++
++  static String toWindowsPath(PathFragment path) {
++    return path.getPathString().replace('/', '\\');
++  }
++
++  /** Network access policy for a {@code windows-sandbox} invocation. */
++  public enum NetworkPolicy {
++    /** Allow unrestricted network access (default). */
++    ALLOW,
++    /** Allow only loopback ({@code 127.0.0.1} / {@code ::1}) traffic ({@code -N}). */
++    LOOPBACK_ONLY,
++    /** Block all network traffic including loopback ({@code -n}). */
++    BLOCK_ALL,
++  }
++
+   /**
+    * Checks if the given Windows sandbox binary is available and is valid.
+    *
+@@ -50,7 +107,7 @@ public final class WindowsSandboxUtil {
+     try {
+       process =
+           new SubprocessBuilder(clientEnv)
+-              .setArgv(ImmutableList.of(binary.getPathString(), "-h"))
++              .setArgv(ImmutableList.of(toWindowsPath(binary), "-h"))
+               .setStdout(StreamAction.STREAM)
+               .redirectErrorStream(true)
+               .setWorkingDirectory(new File("."))
+@@ -76,9 +133,6 @@ public final class WindowsSandboxUtil {
+     process.waitForUninterruptibly();
+     int exitCode = process.exitValue();
+     if (exitCode == 0) {
+-      // TODO(rongjiecomputer): Validate the version number and ensure we support it. Would be nice
+-      // to reuse
+-      // the DottedVersion logic from the Apple rules.
+       return true;
+     } else {
+       logger.atWarning().log(
+@@ -106,9 +160,11 @@ public final class WindowsSandboxUtil {
+     private Path stdoutPath;
+     private Path stderrPath;
+     private Set<Path> writableFilesAndDirectories = ImmutableSet.of();
+-    private Map<PathFragment, Path> readableFilesAndDirectories = new TreeMap<>();
++    private Set<Path> readableFilesAndDirectories = ImmutableSet.of();
+     private Set<Path> inaccessiblePaths = ImmutableSet.of();
+-    private boolean useDebugMode = false;
++    private NetworkPolicy networkPolicy = NetworkPolicy.ALLOW;
++    @Nullable private Path sandboxDebugPath;
++    @Nullable private Path statisticsPath;
+     private List<String> commandArguments = ImmutableList.of();
+ 
+     private CommandLineBuilder(PathFragment windowsSandboxPath, List<String> commandArguments) {
+@@ -165,7 +221,7 @@ public final class WindowsSandboxUtil {
+     /** Sets the files or directories to make readable for the sandboxed process, if any. */
+     @CanIgnoreReturnValue
+     public CommandLineBuilder setReadableFilesAndDirectories(
+-        Map<PathFragment, Path> readableFilesAndDirectories) {
++        Set<Path> readableFilesAndDirectories) {
+       this.readableFilesAndDirectories = readableFilesAndDirectories;
+       return this;
+     }
+@@ -177,10 +233,24 @@ public final class WindowsSandboxUtil {
+       return this;
+     }
+ 
+-    /** Sets whether to enable debug mode (e.g. to print debugging messages). */
++    /** Sets the network isolation policy for the sandboxed process. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setNetworkPolicy(NetworkPolicy networkPolicy) {
++      this.networkPolicy = Preconditions.checkNotNull(networkPolicy);
++      return this;
++    }
++
++    /** Sets the file path where sandbox debug diagnostics should be written, if any. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setSandboxDebugPath(@Nullable Path sandboxDebugPath) {
++      this.sandboxDebugPath = sandboxDebugPath;
++      return this;
++    }
++
++    /** Sets the file path where execution statistics (protobuf) should be written, if any. */
+     @CanIgnoreReturnValue
+-    public CommandLineBuilder setUseDebugMode(boolean useDebugMode) {
+-      this.useDebugMode = useDebugMode;
++    public CommandLineBuilder setStatisticsPath(@Nullable Path statisticsPath) {
++      this.statisticsPath = statisticsPath;
+       return this;
+     }
+ 
+@@ -193,9 +263,9 @@ public final class WindowsSandboxUtil {
+ 
+       ImmutableList.Builder<String> commandLineBuilder = ImmutableList.builder();
+ 
+-      commandLineBuilder.add(windowsSandboxPath.getPathString());
++      commandLineBuilder.add(toWindowsPath(windowsSandboxPath));
+       if (workingDirectory != null) {
+-        commandLineBuilder.add("-W", workingDirectory.getPathString());
++        commandLineBuilder.add("-W", toWindowsPath(workingDirectory));
+       }
+       if (timeout != null) {
+         commandLineBuilder.add("-T", Long.toString(timeout.toSeconds()));
+@@ -204,22 +274,30 @@ public final class WindowsSandboxUtil {
+         commandLineBuilder.add("-t", Long.toString(killDelay.toSeconds()));
+       }
+       if (stdoutPath != null) {
+-        commandLineBuilder.add("-l", stdoutPath.getPathString());
++        commandLineBuilder.add("-l", toWindowsPath(stdoutPath));
+       }
+       if (stderrPath != null) {
+-        commandLineBuilder.add("-L", stderrPath.getPathString());
++        commandLineBuilder.add("-L", toWindowsPath(stderrPath));
+       }
+       for (Path writablePath : writableFilesAndDirectories) {
+-        commandLineBuilder.add("-w", writablePath.getPathString());
++        commandLineBuilder.add("-w", toWindowsPath(writablePath));
++      }
++      for (Path readablePath : readableFilesAndDirectories) {
++        commandLineBuilder.add("-r", toWindowsPath(readablePath));
++      }
++      for (Path inaccessiblePath : inaccessiblePaths) {
++        commandLineBuilder.add("-b", toWindowsPath(inaccessiblePath));
+       }
+-      for (Path readablePath : readableFilesAndDirectories.values()) {
+-        commandLineBuilder.add("-r", readablePath.getPathString());
++      switch (networkPolicy) {
++        case ALLOW -> {}
++        case LOOPBACK_ONLY -> commandLineBuilder.add("-N");
++        case BLOCK_ALL -> commandLineBuilder.add("-n");
+       }
+-      for (Path writablePath : inaccessiblePaths) {
+-        commandLineBuilder.add("-b", writablePath.getPathString());
++      if (sandboxDebugPath != null) {
++        commandLineBuilder.add("-D", toWindowsPath(sandboxDebugPath));
+       }
+-      if (useDebugMode) {
+-        commandLineBuilder.add("-D");
++      if (statisticsPath != null) {
++        commandLineBuilder.add("-S", toWindowsPath(statisticsPath));
+       }
+       commandLineBuilder.add("--");
+       commandLineBuilder.addAll(commandArguments);
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
+index cb67b70886..89d16b86d6 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
+@@ -16,26 +16,39 @@ package com.google.devtools.build.lib.sandbox;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
++import com.google.devtools.build.lib.exec.TreeDeleter;
+ import com.google.devtools.build.lib.vfs.Path;
+ import java.io.IOException;
+ import javax.annotation.Nullable;
+ 
+-/** Implements detour-based sandboxed spawn. */
++/** Implements an in-place sandboxed spawn on Windows. */
+ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+ 
++  private final Path sandboxPath;
+   private final Path execRoot;
+   private final ImmutableMap<String, String> environment;
+   private final ImmutableList<String> arguments;
++  private final TreeDeleter treeDeleter;
++  @Nullable private final Path sandboxDebugPath;
++  @Nullable private final Path statisticsPath;
+   private final String mnemonic;
+ 
+   public WindowsSandboxedSpawn(
++      Path sandboxPath,
+       Path execRoot,
+       ImmutableMap<String, String> environment,
+       ImmutableList<String> arguments,
++      TreeDeleter treeDeleter,
++      @Nullable Path sandboxDebugPath,
++      @Nullable Path statisticsPath,
+       String mnemonic) {
++    this.sandboxPath = sandboxPath;
+     this.execRoot = execRoot;
+     this.environment = environment;
+     this.arguments = arguments;
++    this.treeDeleter = treeDeleter;
++    this.sandboxDebugPath = sandboxDebugPath;
++    this.statisticsPath = statisticsPath;
+     this.mnemonic = mnemonic;
+   }
+ 
+@@ -44,6 +57,11 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+     return execRoot;
+   }
+ 
++  @Override
++  public boolean writesOutputsInPlace() {
++    return true;
++  }
++
+   @Override
+   public ImmutableList<String> getArguments() {
+     return arguments;
+@@ -57,15 +75,13 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+   @Override
+   @Nullable
+   public Path getSandboxDebugPath() {
+-    // On Windows, sandbox debugging output is written to stderr rather than a separate file.
+-    return null;
++    return sandboxDebugPath;
+   }
+ 
+   @Override
+   @Nullable
+   public Path getStatisticsPath() {
+-    // On Windows, Bazel currently does not support per-process statistics.
+-    return null;
++    return statisticsPath;
+   }
+ 
+   @Override
+@@ -80,5 +96,12 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+   public void copyOutputs(Path execRoot) throws IOException {}
+ 
+   @Override
+-  public void delete() {}
++  public void delete() {
++    try {
++      treeDeleter.deleteTree(sandboxPath);
++    } catch (IOException e) {
++      // Ignore deletion errors on per-spawn scratch directories, matching
++      // AbstractContainerizingSandboxedSpawn.delete().
++    }
++  }
+ }
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
+index 84559ed9ea..ec6d520cba 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
+@@ -14,92 +14,371 @@
+ 
+ package com.google.devtools.build.lib.sandbox;
+ 
+-import com.google.common.base.Joiner;
++import com.google.common.annotations.VisibleForTesting;
++import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableSet;
+ import com.google.devtools.build.lib.actions.ActionInput;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.ExecException;
++import com.google.devtools.build.lib.actions.RunfilesTree;
+ import com.google.devtools.build.lib.actions.Spawn;
+-import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
+-import com.google.devtools.build.lib.exec.local.WindowsLocalEnvProvider;
++import com.google.devtools.build.lib.actions.Spawns;
++import com.google.devtools.build.lib.exec.RunfilesTreeUpdater;
++import com.google.devtools.build.lib.exec.TreeDeleter;
+ import com.google.devtools.build.lib.runtime.CommandEnvironment;
+ import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
++import com.google.devtools.build.lib.sandbox.WindowsSandboxUtil.NetworkPolicy;
++import com.google.devtools.build.lib.util.StringEncoding;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import java.io.IOException;
++import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.SortedMap;
++import java.util.TreeSet;
+ 
+-/** Spawn runner that uses BuildXL Sandbox APIs to execute a local subprocess. */
++/** Spawn runner that uses the {@code windows-sandbox} binary to execute a local subprocess. */
+ final class WindowsSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+ 
++  // Leave headroom below CreateProcessW's 32767-character command-line limit for quoting slack and
++  // the "<windows-sandbox> @<response-file>" prefix.
++  @VisibleForTesting static final int MAX_INLINE_COMMAND_LINE_LENGTH = 30000;
++
+   private final Path execRoot;
++  private final Path sandboxBase;
+   private final PathFragment windowsSandbox;
+-  private final LocalEnvProvider localEnvProvider;
+   private final Duration timeoutKillDelay;
++  private final TreeDeleter treeDeleter;
++  private final boolean allowNetwork;
++  private final RunfilesTreeUpdater runfilesTreeUpdater;
+ 
+   /**
+    * Creates a sandboxed spawn runner that uses the {@code windows-sandbox} tool.
+    *
+    * @param cmdEnv the command environment to use
++   * @param sandboxBase path to the sandbox base directory
+    * @param timeoutKillDelay an additional grace period before killing timing out commands
+    * @param windowsSandboxPath path to windows-sandbox binary
++   * @param treeDeleter scheduler for tree deletions
+    */
+   WindowsSandboxedSpawnRunner(
+-      CommandEnvironment cmdEnv, Duration timeoutKillDelay, PathFragment windowsSandboxPath) {
++      CommandEnvironment cmdEnv,
++      Path sandboxBase,
++      Duration timeoutKillDelay,
++      PathFragment windowsSandboxPath,
++      TreeDeleter treeDeleter) {
+     super(cmdEnv);
+     this.execRoot = cmdEnv.getExecRoot();
++    this.sandboxBase = sandboxBase;
+     this.windowsSandbox = windowsSandboxPath;
+     this.timeoutKillDelay = timeoutKillDelay;
+-    this.localEnvProvider = new WindowsLocalEnvProvider(cmdEnv.getClientEnv());
++    this.treeDeleter = treeDeleter;
++    this.allowNetwork = SandboxHelpers.shouldAllowNetwork(cmdEnv.getOptions());
++    this.runfilesTreeUpdater = RunfilesTreeUpdater.forCommandEnvironment(cmdEnv);
++  }
++
++  @Override
++  public boolean canExec(Spawn spawn) {
++    return canExecSpawn(spawn);
++  }
++
++  @VisibleForTesting
++  static boolean canExecSpawn(Spawn spawn) {
++    // In-place execution in execRoot cannot remap paths into a separate virtual input tree,
++    // matching LocalSpawnRunner.canExec.
++    return Spawns.mayBeSandboxed(spawn) && !Spawns.usesPathMapping(spawn);
++  }
++
++  /**
++   * Rewrites the spawn environment so {@code TMP}, {@code TEMP}, and {@code TMPDIR} (matched
++   * case-insensitively on Windows) are isolated to the per-spawn {@code commandTmpDir} ({@code
++   * <sandboxPath>\work}) with native backslash separators, instead of inheriting the host client's
++   * {@code %TMP%}/{@code %TEMP%}.
++   */
++  @VisibleForTesting
++  static ImmutableMap<String, String> rewriteSpawnEnvironment(
++      Map<String, String> spawnEnv, Path commandTmpDir) {
++    ImmutableMap.Builder<String, String> result = ImmutableMap.builder();
++    for (Map.Entry<String, String> entry : spawnEnv.entrySet()) {
++      String key = entry.getKey();
++      if (!isTempEnvVar(key)) {
++        result.put(key, entry.getValue());
++      }
++    }
++    String isolatedTmp = WindowsSandboxUtil.toWindowsPath(commandTmpDir);
++    result.put("TMP", isolatedTmp);
++    result.put("TEMP", isolatedTmp);
++    result.put("TMPDIR", isolatedTmp);
++    return result.buildOrThrow();
++  }
++
++  private static boolean isTempEnvVar(String key) {
++    return key.equalsIgnoreCase("TMP")
++        || key.equalsIgnoreCase("TEMP")
++        || key.equalsIgnoreCase("TMPDIR");
+   }
+ 
+   @Override
+   protected SandboxedSpawn prepareSpawn(Spawn spawn, SpawnExecutionContext context)
+-      throws IOException, InterruptedException {
+-    Path tmpDir = createActionTemp(execRoot);
+-    Path commandTmpDir = tmpDir.getRelative("work");
+-    commandTmpDir.createDirectory();
+-    ImmutableMap<String, String> environment =
+-        localEnvProvider.rewriteLocalEnv(
+-            spawn.getEnvironment(), binTools, commandTmpDir.getPathString());
++      throws IOException, ExecException, InterruptedException {
++    Path sandboxPath =
++        sandboxBase.getRelative(getName()).getRelative(Integer.toString(context.getId()));
++    boolean success = false;
++    try {
++      Path commandTmpDir = sandboxPath.getRelative("work");
++      commandTmpDir.createDirectoryAndParents();
++      ImmutableMap<String, String> environment =
++          rewriteSpawnEnvironment(spawn.getEnvironment(), commandTmpDir);
++
++      // Materialize input runfiles trees before computing sandbox grants, matching
++      // LocalSpawnRunner.
++      List<RunfilesTree> runfilesTrees = new ArrayList<>();
++      for (ActionInput input : spawn.getInputFiles().toList()) {
++        if (input instanceof Artifact artifact && artifact.isRunfilesTree()) {
++          runfilesTrees.add(
++              context.getInputMetadataProvider().getRunfilesMetadata(input).getRunfilesTree());
++        }
++      }
++      if (!runfilesTrees.isEmpty()) {
++        runfilesTreeUpdater.updateRunfiles(runfilesTrees);
++      }
++
++      SortedMap<PathFragment, ActionInput> inputMap =
++          context.getInputMapping(PathFragment.EMPTY_FRAGMENT, /* willAccessRepeatedly= */ true);
++      SandboxInputs readablePaths = SandboxHelpers.processInputFiles(inputMap, execRoot);
++
++      ImmutableSet.Builder<Path> writablePaths = ImmutableSet.builder();
++      writablePaths.addAll(getWritableDirs(execRoot, environment));
++      for (ActionInput output : spawn.getOutputFiles()) {
++        writablePaths.add(execRoot.getRelative(output.getExecPath()));
++      }
++
++      SandboxOptions sandboxOptions = getSandboxOptions();
++      Path sandboxDebugPath =
++          sandboxOptions.sandboxDebug ? sandboxPath.getRelative("debug.out") : null;
++      Path statisticsPath = sandboxPath.getRelative("stats.out");
++      NetworkPolicy networkPolicy = computeNetworkPolicy(allowNetwork, spawn, sandboxOptions);
++
++      Duration timeout = context.getTimeout();
++
++      WindowsSandboxUtil.CommandLineBuilder commandLineBuilder =
++          WindowsSandboxUtil.commandLineBuilder(windowsSandbox, spawn.getArguments())
++              .setWorkingDirectory(execRoot)
++              .setWritableFilesAndDirectories(writablePaths.build())
++              .setReadableFilesAndDirectories(
++                  collectReadablePaths(execRoot, inputMap, readablePaths, runfilesTrees))
++              .setInaccessiblePaths(getInaccessiblePaths())
++              .setNetworkPolicy(networkPolicy)
++              .setSandboxDebugPath(sandboxDebugPath)
++              .setStatisticsPath(statisticsPath)
++              .setKillDelay(timeoutKillDelay);
++
++      if (!timeout.isZero()) {
++        commandLineBuilder.setTimeout(timeout);
++      }
++
++      WindowsSandboxedSpawn sandboxedSpawn =
++          new WindowsSandboxedSpawn(
++              sandboxPath,
++              execRoot,
++              environment,
++              maybeUseArgumentFile(commandLineBuilder.build(), sandboxPath),
++              treeDeleter,
++              sandboxDebugPath,
++              statisticsPath,
++              spawn.getMnemonic());
++      success = true;
++      return sandboxedSpawn;
++    } finally {
++      if (!success && !getSandboxOptions().sandboxDebug) {
++        try {
++          treeDeleter.deleteTree(sandboxPath);
++        } catch (IOException ignored) {
++          // Best-effort cleanup of partially prepared scratch directory.
++        }
++      }
++    }
++  }
++
++  /**
++   * Computes the ordered set of readable paths to grant for a spawn: each declared input's in-place
++   * execroot path, its {@link SandboxInputs} target path, and its backing {@link Artifact#getPath}
++   * (covering source/external junction targets, runfiles forests, and {@code declare_symlink}
++   * artifacts; derived {@code bazel-out/...} paths deduplicate in the returned set), plus runfiles
++   * and symlink-tree manifests ({@code <bin>.runfiles_manifest}, {@code
++   * <tree>.symlink_tree_manifest}, and {@code <root>/MANIFEST}).
++   */
++  @VisibleForTesting
++  static ImmutableSet<Path> collectReadablePaths(
++      Path execRoot,
++      Map<PathFragment, ActionInput> inputMap,
++      SandboxInputs readablePaths,
++      List<RunfilesTree> runfilesTrees) {
++    Set<Path> readableFiles = new TreeSet<>();
++    Set<PathFragment> runfilesRoots = new HashSet<>();
++    for (RunfilesTree tree : runfilesTrees) {
++      runfilesRoots.add(tree.getExecPath());
++    }
++    for (Map.Entry<PathFragment, Path> entry : readablePaths.getFiles().entrySet()) {
++      PathFragment key = entry.getKey();
++      readableFiles.add(execRoot.getRelative(key));
++      Path value = entry.getValue();
++      if (value != null) {
++        readableFiles.add(value);
++      }
++      if (inputMap.get(key) instanceof Artifact artifact) {
++        readableFiles.add(artifact.getPath());
++      }
++      collectRunfilesRoot(key, runfilesRoots);
++    }
++    for (PathFragment symlink : readablePaths.getSymlinks().keySet()) {
++      readableFiles.add(execRoot.getRelative(symlink));
++      ActionInput backingInput = inputMap.get(symlink);
++      if (backingInput != null) {
++        readableFiles.add(execRoot.getRelative(backingInput.getExecPath()));
++        if (backingInput instanceof Artifact artifact) {
++          readableFiles.add(artifact.getPath());
++        }
++      }
++      collectRunfilesRoot(symlink, runfilesRoots);
++    }
+ 
+-    SandboxInputs readablePaths =
+-        SandboxHelpers.processInputFiles(
+-            context.getInputMapping(PathFragment.EMPTY_FRAGMENT, /* willAccessRepeatedly= */ true),
+-            execRoot);
++    for (PathFragment root : runfilesRoots) {
++      readableFiles.add(execRoot.getRelative(siblingPath(root, ".symlink_tree_manifest")));
++      if (root.getBaseName().endsWith(".runfiles")) {
++        readableFiles.add(execRoot.getRelative(siblingPath(root, "_manifest")));
++      }
++      readableFiles.add(execRoot.getRelative(root.getChild("MANIFEST")));
++    }
++    return ImmutableSet.copyOf(readableFiles);
++  }
+ 
+-    ImmutableSet.Builder<Path> writablePaths = ImmutableSet.builder();
+-    writablePaths.addAll(getWritableDirs(execRoot, environment));
+-    for (ActionInput output : spawn.getOutputFiles()) {
+-      writablePaths.add(execRoot.getRelative(output.getExecPath()));
++  private static PathFragment siblingPath(PathFragment path, String suffix) {
++    PathFragment parent = path.getParentDirectory();
++    String name = path.getBaseName() + suffix;
++    return parent == null ? PathFragment.create(name) : parent.getRelative(name);
++  }
++
++  @VisibleForTesting
++  static NetworkPolicy computeNetworkPolicy(
++      boolean allowNetworkByDefault, Spawn spawn, SandboxOptions sandboxOptions) {
++    boolean isolateNetwork =
++        !(allowNetworkByDefault
++            || Spawns.requiresNetwork(spawn, sandboxOptions.defaultSandboxAllowNetwork));
++    if (!isolateNetwork) {
++      return NetworkPolicy.ALLOW;
+     }
++    return sandboxOptions.sandboxEnableLoopbackDevice
++        ? NetworkPolicy.LOOPBACK_ONLY
++        : NetworkPolicy.BLOCK_ALL;
++  }
+ 
+-    Duration timeout = context.getTimeout();
++  private static void collectRunfilesRoot(PathFragment key, Set<PathFragment> runfilesRoots) {
++    for (PathFragment p = key; p != null; p = p.getParentDirectory()) {
++      if (p.getBaseName().endsWith(".runfiles")) {
++        runfilesRoots.add(p);
++        break;
++      }
++    }
++  }
+ 
+-    if (!readablePaths.getSymlinks().isEmpty()) {
+-      throw new IOException(
+-          "Windows sandbox does not support unresolved symlinks yet ("
+-              + Joiner.on(", ").join(readablePaths.getSymlinks().keySet())
+-              + ")");
++  /**
++   * Spills sandbox options (everything between {@code argv[0]} and {@code "--"}) into a UTF-8
++   * {@code @response-file} when the estimated command-line length exceeds {@link
++   * #MAX_INLINE_COMMAND_LINE_LENGTH}. The {@code "--"} separator and the child command arguments
++   * remain inline so arguments containing embedded newlines (such as {@code bash -c "<script>"})
++   * are never split across response-file lines.
++   */
++  @VisibleForTesting
++  static ImmutableList<String> maybeUseArgumentFile(
++      ImmutableList<String> arguments, Path sandboxPath) throws IOException {
++    if (estimateWindowsCommandLineLength(arguments) <= MAX_INLINE_COMMAND_LINE_LENGTH) {
++      return arguments;
+     }
+ 
+-    WindowsSandboxUtil.CommandLineBuilder commandLineBuilder =
+-        WindowsSandboxUtil.commandLineBuilder(windowsSandbox, spawn.getArguments())
+-            .setWritableFilesAndDirectories(writablePaths.build())
+-            .setReadableFilesAndDirectories(readablePaths.getFiles())
+-            .setInaccessiblePaths(getInaccessiblePaths())
+-            .setUseDebugMode(getSandboxOptions().sandboxDebug)
+-            .setKillDelay(timeoutKillDelay);
++    int commandStart = arguments.indexOf("--");
++    if (commandStart < 0) {
++      commandStart = arguments.size();
++    }
++    if (commandStart <= 1) {
++      return arguments;
++    }
+ 
+-    if (!timeout.isZero()) {
+-      commandLineBuilder.setTimeout(timeout);
++    Path argumentFile = sandboxPath.getRelative("sandbox_args.txt");
++    StringBuilder content = new StringBuilder();
++    for (String arg : arguments.subList(1, commandStart)) {
++      content.append(StringEncoding.internalToUnicode(arg)).append('\n');
+     }
++    FileSystemUtils.writeContent(argumentFile, StandardCharsets.UTF_8, content.toString());
++
++    return ImmutableList.<String>builder()
++        .add(arguments.get(0))
++        .add("@" + WindowsSandboxUtil.toWindowsPath(argumentFile))
++        .addAll(arguments.subList(commandStart, arguments.size()))
++        .build();
++  }
+ 
+-    return new WindowsSandboxedSpawn(
+-        execRoot, environment, commandLineBuilder.build(), spawn.getMnemonic());
++  /**
++   * Computes the exact character length of {@code arguments} when serialized into a Windows {@code
++   * CreateProcessW} command line under {@code CommandLineToArgvW} quoting rules (including doubled
++   * backslashes before quotes and before the closing quote).
++   */
++  @VisibleForTesting
++  static int estimateWindowsCommandLineLength(List<String> arguments) {
++    if (arguments.isEmpty()) {
++      return 0;
++    }
++    int total = 0;
++    for (int i = 0; i < arguments.size(); i++) {
++      if (i > 0) {
++        total += 1; // space separator
++      }
++      total += estimateWindowsArgumentLength(arguments.get(i));
++    }
++    return total;
+   }
+ 
+-  private static Path createActionTemp(Path execRoot) throws IOException {
+-    return execRoot.createTempDirectory("windows-sandbox.");
++  private static int estimateWindowsArgumentLength(String rawArg) {
++    String arg = StringEncoding.internalToUnicode(rawArg);
++    if (arg.isEmpty()) {
++      return 2; // ""
++    }
++    boolean needsQuotes = false;
++    for (int i = 0; i < arg.length(); i++) {
++      char c = arg.charAt(i);
++      if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"') {
++        needsQuotes = true;
++        break;
++      }
++    }
++    if (!needsQuotes) {
++      return arg.length();
++    }
++    int length = 2; // surrounding quotes
++    int backslashes = 0;
++    for (int i = 0; i < arg.length(); i++) {
++      char c = arg.charAt(i);
++      if (c == '\\') {
++        backslashes++;
++      } else if (c == '"') {
++        // Double pending backslashes plus one escape backslash + the quote itself.
++        length += backslashes * 2 + 2;
++        backslashes = 0;
++      } else {
++        length += backslashes + 1;
++        backslashes = 0;
++      }
++    }
++    // Double trailing backslashes before the closing quote.
++    length += backslashes * 2;
++    return length;
+   }
+ 
+   @Override
+diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunnerTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunnerTest.java
+new file mode 100644
+index 0000000000..b268537c76
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunnerTest.java
+@@ -0,0 +1,407 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.google.devtools.build.lib.sandbox;
++
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
++import static org.junit.Assert.assertThrows;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.eventbus.EventBus;
++import com.google.common.io.ByteStreams;
++import com.google.common.util.concurrent.ListenableFuture;
++import com.google.devtools.build.lib.actions.ActionContext;
++import com.google.devtools.build.lib.actions.ActionInput;
++import com.google.devtools.build.lib.actions.InputMetadataProvider;
++import com.google.devtools.build.lib.actions.ResourceManager;
++import com.google.devtools.build.lib.actions.ResourceSet;
++import com.google.devtools.build.lib.actions.Spawn;
++import com.google.devtools.build.lib.actions.SpawnResult;
++import com.google.devtools.build.lib.events.Reporter;
++import com.google.devtools.build.lib.exec.ExecutionOptions;
++import com.google.devtools.build.lib.exec.Protos.Digest;
++import com.google.devtools.build.lib.exec.SpawnRunner.ProgressStatus;
++import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
++import com.google.devtools.build.lib.exec.local.LocalExecutionOptions;
++import com.google.devtools.build.lib.exec.util.SpawnBuilder;
++import com.google.devtools.build.lib.runtime.BlazeRuntime;
++import com.google.devtools.build.lib.runtime.BlazeWorkspace;
++import com.google.devtools.build.lib.runtime.CommandEnvironment;
++import com.google.devtools.build.lib.shell.JavaSubprocessFactory;
++import com.google.devtools.build.lib.shell.Subprocess;
++import com.google.devtools.build.lib.shell.SubprocessBuilder;
++import com.google.devtools.build.lib.testutil.TestUtils;
++import com.google.devtools.build.lib.util.io.FileOutErr;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
++import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import com.google.devtools.common.options.OptionsParser;
++import java.io.ByteArrayInputStream;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.SortedMap;
++import java.util.TreeMap;
++import javax.annotation.Nullable;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Unit tests for {@link AbstractSandboxSpawnRunner} output-locking lifecycle. */
++@RunWith(JUnit4.class)
++public final class AbstractSandboxSpawnRunnerTest {
++  private Path execRoot;
++  private FileOutErr fileOutErr;
++  private CommandEnvironment cmdEnv;
++
++  @Before
++  public void setUp() throws Exception {
++    FileSystem fileSystem = new InMemoryFileSystem(DigestHashFunction.SHA256);
++    Path testRoot = fileSystem.getPath(TestUtils.tmpDir());
++    execRoot = testRoot.getRelative("execroot");
++    execRoot.createDirectoryAndParents();
++    fileOutErr = new FileOutErr(testRoot.getChild("stdout"), testRoot.getChild("stderr"));
++
++    OptionsParser optionsParser =
++        OptionsParser.builder()
++            .optionsClasses(
++                SandboxOptions.class, LocalExecutionOptions.class, ExecutionOptions.class)
++            .build();
++    BlazeRuntime runtime = mock(BlazeRuntime.class);
++    when(runtime.getFileSystem()).thenReturn(fileSystem);
++    BlazeWorkspace workspace = mock(BlazeWorkspace.class);
++    ResourceManager resourceManager = new ResourceManager();
++    resourceManager.setAvailableResources(ResourceSet.create(100, 1, 1));
++
++    cmdEnv = mock(CommandEnvironment.class);
++    when(cmdEnv.getOptions()).thenReturn(optionsParser);
++    when(cmdEnv.getRuntime()).thenReturn(runtime);
++    when(cmdEnv.getBlazeWorkspace()).thenReturn(workspace);
++    when(cmdEnv.getExecRoot()).thenReturn(execRoot);
++    when(cmdEnv.getLocalResourceManager()).thenReturn(resourceManager);
++    when(cmdEnv.getReporter()).thenReturn(new Reporter(new EventBus()));
++    when(cmdEnv.getClientEnv()).thenReturn(ImmutableMap.of());
++  }
++
++  @After
++  public void tearDown() {
++    SubprocessBuilder.setDefaultSubprocessFactory(JavaSubprocessFactory.INSTANCE);
++  }
++
++  @Test
++  public void writesOutputsInPlaceTrue_locksOutputsOnceBeforeSetupAndExecution() throws Exception {
++    List<String> events = new ArrayList<>();
++    installRecordingSubprocessFactory(events);
++    AbstractSandboxSpawnRunner runner =
++        createRunner(/* writesOutputsInPlace= */ true, events);
++    Spawn spawn = new SpawnBuilder("tool.exe").build();
++    RecordingSpawnExecutionContext context =
++        new RecordingSpawnExecutionContext(fileOutErr, events, /* interruptOnLock= */ false);
++
++    SpawnResult result = runner.exec(spawn, context);
++
++    assertThat(result.status()).isEqualTo(SpawnResult.Status.SUCCESS);
++    assertThat(events)
++        .containsExactly(
++            "lockOutputFiles",
++            "createFileSystem",
++            "subprocessStart",
++            "copyOutputs",
++            "delete")
++        .inOrder();
++  }
++
++  @Test
++  public void writesOutputsInPlaceFalse_locksOutputsAfterExecutionBeforeCopyOutputs()
++      throws Exception {
++    List<String> events = new ArrayList<>();
++    installRecordingSubprocessFactory(events);
++    AbstractSandboxSpawnRunner runner =
++        createRunner(/* writesOutputsInPlace= */ false, events);
++    Spawn spawn = new SpawnBuilder("tool.exe").build();
++    RecordingSpawnExecutionContext context =
++        new RecordingSpawnExecutionContext(fileOutErr, events, /* interruptOnLock= */ false);
++
++    SpawnResult result = runner.exec(spawn, context);
++
++    assertThat(result.status()).isEqualTo(SpawnResult.Status.SUCCESS);
++    assertThat(events)
++        .containsExactly(
++            "createFileSystem",
++            "subprocessStart",
++            "lockOutputFiles",
++            "copyOutputs",
++            "delete")
++        .inOrder();
++  }
++
++  @Test
++  public void writesOutputsInPlaceTrue_deletesSandboxWithoutStartingSubprocessWhenInterrupted() {
++    List<String> events = new ArrayList<>();
++    installRecordingSubprocessFactory(events);
++    AbstractSandboxSpawnRunner runner =
++        createRunner(/* writesOutputsInPlace= */ true, events);
++    Spawn spawn = new SpawnBuilder("tool.exe").build();
++    RecordingSpawnExecutionContext context =
++        new RecordingSpawnExecutionContext(fileOutErr, events, /* interruptOnLock= */ true);
++
++    assertThrows(InterruptedException.class, () -> runner.exec(spawn, context));
++    assertThat(events).containsExactly("lockOutputFiles", "delete").inOrder();
++  }
++
++  private void installRecordingSubprocessFactory(List<String> events) {
++    SubprocessBuilder.setDefaultSubprocessFactory(
++        params -> {
++          events.add("subprocessStart");
++          return new FinishedSubprocess();
++        });
++  }
++
++  private AbstractSandboxSpawnRunner createRunner(
++      boolean writesOutputsInPlace, List<String> events) {
++    return new AbstractSandboxSpawnRunner(cmdEnv) {
++      @Override
++      public String getName() {
++        return "test-sandbox";
++      }
++
++      @Override
++      protected SandboxedSpawn prepareSpawn(Spawn spawn, SpawnExecutionContext context) {
++        return new RecordingSandboxedSpawn(execRoot, writesOutputsInPlace, events);
++      }
++    };
++  }
++
++  private static final class RecordingSandboxedSpawn implements SandboxedSpawn {
++    private final Path execRoot;
++    private final boolean writesOutputsInPlace;
++    private final List<String> events;
++
++    RecordingSandboxedSpawn(Path execRoot, boolean writesOutputsInPlace, List<String> events) {
++      this.execRoot = execRoot;
++      this.writesOutputsInPlace = writesOutputsInPlace;
++      this.events = events;
++    }
++
++    @Override
++    public Path getSandboxExecRoot() {
++      return execRoot;
++    }
++
++    @Override
++    public boolean writesOutputsInPlace() {
++      return writesOutputsInPlace;
++    }
++
++    @Override
++    public ImmutableList<String> getArguments() {
++      return ImmutableList.of("tool.exe");
++    }
++
++    @Override
++    public ImmutableMap<String, String> getEnvironment() {
++      return ImmutableMap.of();
++    }
++
++    @Nullable
++    @Override
++    public Path getStatisticsPath() {
++      return null;
++    }
++
++    @Nullable
++    @Override
++    public Path getSandboxDebugPath() {
++      return null;
++    }
++
++    @Override
++    public String getMnemonic() {
++      return "Test";
++    }
++
++    @Override
++    public void createFileSystem() {
++      events.add("createFileSystem");
++    }
++
++    @Override
++    public void copyOutputs(Path targetExecRoot) {
++      events.add("copyOutputs");
++    }
++
++    @Override
++    public void delete() {
++      events.add("delete");
++    }
++  }
++
++  private static final class RecordingSpawnExecutionContext implements SpawnExecutionContext {
++    private final FileOutErr fileOutErr;
++    private final List<String> events;
++    private final boolean interruptOnLock;
++
++    RecordingSpawnExecutionContext(
++        FileOutErr fileOutErr, List<String> events, boolean interruptOnLock) {
++      this.fileOutErr = fileOutErr;
++      this.events = events;
++      this.interruptOnLock = interruptOnLock;
++    }
++
++    @Override
++    public int getId() {
++      return 1;
++    }
++
++    @Override
++    public void setDigest(Digest digest) {}
++
++    @Nullable
++    @Override
++    public Digest getDigest() {
++      return null;
++    }
++
++    @Override
++    public ListenableFuture<Void> prefetchInputs() {
++      return immediateVoidFuture();
++    }
++
++    @Override
++    public void lockOutputFiles(int exitCode, String errorMessage, FileOutErr outErr)
++        throws InterruptedException {
++      events.add("lockOutputFiles");
++      if (interruptOnLock) {
++        throw new InterruptedException("remote branch won dynamic race");
++      }
++    }
++
++    @Override
++    public boolean speculating() {
++      return true;
++    }
++
++    @Override
++    public InputMetadataProvider getInputMetadataProvider() {
++      return mock(InputMetadataProvider.class);
++    }
++
++    @Override
++    public Duration getTimeout() {
++      return Duration.ZERO;
++    }
++
++    @Override
++    public FileOutErr getFileOutErr() {
++      return fileOutErr;
++    }
++
++    @Override
++    public SortedMap<PathFragment, ActionInput> getInputMapping(
++        PathFragment baseDirectory, boolean willAccessRepeatedly) {
++      return new TreeMap<>();
++    }
++
++    @Override
++    public ImmutableMap<String, String> getClientEnv() {
++      return ImmutableMap.of();
++    }
++
++    @Override
++    public void report(ProgressStatus progress) {}
++
++    @Override
++    public boolean isRewindingEnabled() {
++      return false;
++    }
++
++    @Override
++    public void checkForLostInputs() {}
++
++    @Nullable
++    @Override
++    public <T extends ActionContext> T getContext(Class<T> identifyingType) {
++      return null;
++    }
++
++    @Nullable
++    @Override
++    public FileSystem getActionFileSystem() {
++      return null;
++    }
++  }
++
++  private static final class FinishedSubprocess implements Subprocess {
++    @Override
++    public boolean destroy() {
++      return false;
++    }
++
++    @Override
++    public int exitValue() {
++      return 0;
++    }
++
++    @Override
++    public boolean finished() {
++      return true;
++    }
++
++    @Override
++    public boolean isAlive() {
++      return false;
++    }
++
++    @Override
++    public boolean timedout() {
++      return false;
++    }
++
++    @Override
++    public void waitFor() {}
++
++    @Override
++    public OutputStream getOutputStream() {
++      return ByteStreams.nullOutputStream();
++    }
++
++    @Override
++    public InputStream getInputStream() {
++      return new ByteArrayInputStream(new byte[0]);
++    }
++
++    @Override
++    public InputStream getErrorStream() {
++      return new ByteArrayInputStream(new byte[0]);
++    }
++
++    @Override
++    public void close() {}
++
++    @Override
++    public long getProcessId() {
++      return 0;
++    }
++  }
++}
+diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/BUILD b/src/test/java/com/google/devtools/build/lib/sandbox/BUILD
+index a92921415e..65661dac87 100644
+--- a/src/test/java/com/google/devtools/build/lib/sandbox/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/sandbox/BUILD
+@@ -50,28 +50,47 @@ java_test(
+     srcs =
+         [
+             "AbstractContainerizingSandboxedSpawnTest.java",
++            "AbstractSandboxSpawnRunnerTest.java",
+             "SandboxHelpersTest.java",
+             "SandboxOptionsTest.java",
+             "SymlinkedSandboxedSpawnTest.java",
++            "WindowsSandboxUtilTest.java",
++            "WindowsSandboxedSpawnTest.java",
+         ],
+     jvm_flags = ["-Djava.lang.Thread.allowVirtualThreads=true"],
+     test_class = "com.google.devtools.build.lib.AllTests",
+     runtime_deps = [
+         "//src/test/java/com/google/devtools/build/lib:test_runner",
++        "//third_party/allocation_instrumenter:allocation_instrumenter_runtime",
+     ],
+     deps = [
++        "//src/main/java/com/google/devtools/build/lib:runtime",
+         "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:action_input_helper",
+         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:localhost_capacity",
++        "//src/main/java/com/google/devtools/build/lib/actions:resource_manager",
++        "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
++        "//src/main/java/com/google/devtools/build/lib/events",
+         "//src/main/java/com/google/devtools/build/lib/exec:bin_tools",
++        "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
++        "//src/main/java/com/google/devtools/build/lib/exec:spawn_runner",
+         "//src/main/java/com/google/devtools/build/lib/exec:tree_deleter",
++        "//src/main/java/com/google/devtools/build/lib/exec/local:options",
++        "//src/main/java/com/google/devtools/build/lib/sandbox:abstract_sandbox_spawn_runner",
+         "//src/main/java/com/google/devtools/build/lib/sandbox:sandbox_helpers",
+         "//src/main/java/com/google/devtools/build/lib/sandbox:sandbox_options",
+         "//src/main/java/com/google/devtools/build/lib/sandbox:sandboxed_spawns",
+         "//src/main/java/com/google/devtools/build/lib/sandbox:tree_deleter",
++        "//src/main/java/com/google/devtools/build/lib/sandbox:windows_sandbox",
++        "//src/main/java/com/google/devtools/build/lib/shell",
++        "//src/main/java/com/google/devtools/build/lib/util:string_encoding",
++        "//src/main/java/com/google/devtools/build/lib/util/io",
+         "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
+         "//src/main/java/com/google/devtools/common/options",
++        "//src/main/protobuf:spawn_java_proto",
+         "//src/test/java/com/google/devtools/build/lib/actions/util",
+         "//src/test/java/com/google/devtools/build/lib/exec/util",
+         "//src/test/java/com/google/devtools/build/lib/testutil",
+diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java
+new file mode 100644
+index 0000000000..9f6dc17b34
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java
+@@ -0,0 +1,422 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.google.devtools.build.lib.sandbox;
++
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
++import com.google.devtools.build.lib.actions.ActionInput;
++import com.google.devtools.build.lib.actions.ActionInputHelper;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.ArtifactRoot;
++import com.google.devtools.build.lib.actions.RunfilesTree;
++import com.google.devtools.build.lib.actions.Spawn;
++import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
++import com.google.devtools.build.lib.exec.util.SpawnBuilder;
++import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
++import com.google.devtools.build.lib.sandbox.WindowsSandboxUtil.NetworkPolicy;
++import com.google.devtools.build.lib.testutil.TestUtils;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
++import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
++import com.google.devtools.build.lib.vfs.Root;
++import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import com.google.devtools.common.options.Options;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.HashMap;
++import java.util.Map;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Unit tests for {@link WindowsSandboxUtil} and {@code windows-sandbox} argument spilling. */
++@RunWith(JUnit4.class)
++public final class WindowsSandboxUtilTest {
++  private Path testRoot;
++
++  @Before
++  public void setUp() throws Exception {
++    FileSystem fileSystem = new InMemoryFileSystem(DigestHashFunction.SHA256);
++    testRoot = fileSystem.getPath(TestUtils.tmpDir());
++    testRoot.createDirectoryAndParents();
++  }
++
++  @Test
++  public void commandLineBuilder_minimalArguments() {
++    PathFragment sandboxBin = testRoot.getRelative("windows-sandbox.exe").asFragment();
++    ImmutableList<String> command = ImmutableList.of("cmd.exe", "/c", "echo", "hi");
++
++    ImmutableList<String> built =
++        WindowsSandboxUtil.commandLineBuilder(sandboxBin, command).build();
++
++    assertThat(built)
++        .containsExactly(
++            WindowsSandboxUtil.toWindowsPath(sandboxBin), "--", "cmd.exe", "/c", "echo", "hi")
++        .inOrder();
++  }
++
++  @Test
++  public void commandLineBuilder_allStandardFlagsAndNetworkPoliciesEmitWindowsBackslashPaths() {
++    PathFragment sandboxBin = testRoot.getRelative("windows-sandbox.exe").asFragment();
++    Path workDir = testRoot.getRelative("execroot");
++    Path stdoutPath = testRoot.getRelative("stdout.log");
++    Path stderrPath = testRoot.getRelative("stderr.log");
++    Path writablePath = workDir.getRelative("bazel-out/out.txt");
++    Path readableA = workDir.getRelative("pkg/in.txt");
++    Path readableB = testRoot.getRelative("external/repo/dep.txt");
++    Path blockedPath = testRoot.getRelative("blocked");
++    Path debugPath = testRoot.getRelative("sandbox/1/debug.out");
++    Path statsPath = testRoot.getRelative("sandbox/1/stats.out");
++    ImmutableList<String> command = ImmutableList.of("tool.exe", "--arg");
++
++    ImmutableList<String> loopbackCmd =
++        WindowsSandboxUtil.commandLineBuilder(sandboxBin, command)
++            .setWorkingDirectory(workDir)
++            .setTimeout(Duration.ofSeconds(30))
++            .setKillDelay(Duration.ofSeconds(5))
++            .setStdoutPath(stdoutPath)
++            .setStderrPath(stderrPath)
++            .setWritableFilesAndDirectories(ImmutableSet.of(writablePath))
++            .setReadableFilesAndDirectories(ImmutableSet.of(readableA, readableB))
++            .setInaccessiblePaths(ImmutableSet.of(blockedPath))
++            .setNetworkPolicy(NetworkPolicy.LOOPBACK_ONLY)
++            .setSandboxDebugPath(debugPath)
++            .setStatisticsPath(statsPath)
++            .build();
++
++    assertThat(loopbackCmd)
++        .containsExactly(
++            WindowsSandboxUtil.toWindowsPath(sandboxBin),
++            "-W",
++            WindowsSandboxUtil.toWindowsPath(workDir),
++            "-T",
++            "30",
++            "-t",
++            "5",
++            "-l",
++            WindowsSandboxUtil.toWindowsPath(stdoutPath),
++            "-L",
++            WindowsSandboxUtil.toWindowsPath(stderrPath),
++            "-w",
++            WindowsSandboxUtil.toWindowsPath(writablePath),
++            "-r",
++            WindowsSandboxUtil.toWindowsPath(readableA),
++            "-r",
++            WindowsSandboxUtil.toWindowsPath(readableB),
++            "-b",
++            WindowsSandboxUtil.toWindowsPath(blockedPath),
++            "-N",
++            "-D",
++            WindowsSandboxUtil.toWindowsPath(debugPath),
++            "-S",
++            WindowsSandboxUtil.toWindowsPath(statsPath),
++            "--",
++            "tool.exe",
++            "--arg")
++        .inOrder();
++    for (String flagVal :
++        ImmutableList.of(
++            loopbackCmd.get(0),
++            loopbackCmd.get(2),
++            loopbackCmd.get(8),
++            loopbackCmd.get(10),
++            loopbackCmd.get(12),
++            loopbackCmd.get(14),
++            loopbackCmd.get(16),
++            loopbackCmd.get(18),
++            loopbackCmd.get(21),
++            loopbackCmd.get(23))) {
++      assertThat(flagVal).doesNotContain("/");
++    }
++
++    ImmutableList<String> blockAllCmd =
++        WindowsSandboxUtil.commandLineBuilder(sandboxBin, command)
++            .setNetworkPolicy(NetworkPolicy.BLOCK_ALL)
++            .build();
++    assertThat(blockAllCmd)
++        .containsExactly(
++            WindowsSandboxUtil.toWindowsPath(sandboxBin), "-n", "--", "tool.exe", "--arg")
++        .inOrder();
++  }
++
++  @Test
++  public void maybeUseArgumentFile_keepsShortCommandInline() throws Exception {
++    Path sandboxPath = testRoot.getRelative("sandbox/1");
++    sandboxPath.createDirectoryAndParents();
++    ImmutableList<String> args =
++        ImmutableList.of("windows-sandbox.exe", "-W", "C:\\execroot", "--", "tool.exe");
++
++    ImmutableList<String> result =
++        WindowsSandboxedSpawnRunner.maybeUseArgumentFile(args, sandboxPath);
++
++    assertThat(result).isEqualTo(args);
++    assertThat(sandboxPath.getRelative("sandbox_args.txt").exists()).isFalse();
++  }
++
++  @Test
++  public void maybeUseArgumentFile_spillsSandboxFlagsAndKeepsMultilineChildArgsInline()
++      throws Exception {
++    Path sandboxPath = testRoot.getRelative("sandbox/2");
++    sandboxPath.createDirectoryAndParents();
++
++    ImmutableList.Builder<String> longArgsBuilder = ImmutableList.builder();
++    longArgsBuilder.add("windows-sandbox.exe");
++    for (int i = 0; i < 600; i++) {
++      longArgsBuilder.add(
++          "-r", "C:\\workspace\\deeply\\nested\\package\\directory\\number_" + i + "\\input.cc");
++    }
++    String multilineScript = "echo line1\necho line2\n";
++    longArgsBuilder.add("--", "bash.exe", "-c", multilineScript);
++    ImmutableList<String> longArgs = longArgsBuilder.build();
++
++    ImmutableList<String> spilled =
++        WindowsSandboxedSpawnRunner.maybeUseArgumentFile(longArgs, sandboxPath);
++
++    Path argFile = sandboxPath.getRelative("sandbox_args.txt");
++    assertThat(argFile.exists()).isTrue();
++    assertThat(spilled)
++        .containsExactly(
++            "windows-sandbox.exe",
++            "@" + WindowsSandboxUtil.toWindowsPath(argFile),
++            "--",
++            "bash.exe",
++            "-c",
++            multilineScript)
++        .inOrder();
++    assertThat(spilled.get(1)).doesNotContain("/");
++
++    String content = FileSystemUtils.readContent(argFile, StandardCharsets.UTF_8);
++    assertThat(content).startsWith("-r\n");
++    assertThat(content).doesNotContain("bash.exe");
++    assertThat(content).doesNotContain("echo line1");
++  }
++
++  @Test
++  public void maybeUseArgumentFile_accountsForWindowsBackslashAndQuoteEscaping() throws Exception {
++    Path sandboxPath = testRoot.getRelative("sandbox/3");
++    sandboxPath.createDirectoryAndParents();
++
++    // 16,000 raw characters of `\"` expands to 32,002 characters under CommandLineToArgvW quoting
++    // (`\\\"` per pair + surrounding quotes), exceeding MAX_INLINE_COMMAND_LINE_LENGTH (30,000)
++    // even though naive `arg.length() + 3` would be ~16,000.
++    String quoteHeavyChildArg = "\\\"".repeat(8000);
++    ImmutableList<String> args =
++        ImmutableList.of(
++            "windows-sandbox.exe", "-r", "C:\\execroot\\in.txt", "--", "tool.exe", quoteHeavyChildArg);
++
++    assertThat(WindowsSandboxedSpawnRunner.estimateWindowsCommandLineLength(args))
++        .isGreaterThan(WindowsSandboxedSpawnRunner.MAX_INLINE_COMMAND_LINE_LENGTH);
++
++    ImmutableList<String> spilled =
++        WindowsSandboxedSpawnRunner.maybeUseArgumentFile(args, sandboxPath);
++    Path argFile = sandboxPath.getRelative("sandbox_args.txt");
++    assertThat(argFile.exists()).isTrue();
++    assertThat(spilled.get(1)).isEqualTo("@" + WindowsSandboxUtil.toWindowsPath(argFile));
++  }
++
++  @Test
++  public void maybeUseArgumentFile_encodesNonAsciiInternalStringsAsSingleUtf8() throws Exception {
++    Path sandboxPath = testRoot.getRelative("sandbox/4");
++    sandboxPath.createDirectoryAndParents();
++
++    Path nonAsciiInput =
++        testRoot.getRelative(unicodeToInternal("workspace/Jörg_日本語_🌱/input.cc"));
++    ImmutableList.Builder<String> argsBuilder =
++        ImmutableList.<String>builder()
++            .add("windows-sandbox.exe")
++            .add("-r")
++            .add(WindowsSandboxUtil.toWindowsPath(nonAsciiInput));
++    for (int i = 0; i < 600; i++) {
++      argsBuilder.add("-r").add("C:\\workspace\\padding\\path_segment_" + i + "\\header.h");
++    }
++    argsBuilder.add("--", "clang-cl.exe");
++
++    ImmutableList<String> spilled =
++        WindowsSandboxedSpawnRunner.maybeUseArgumentFile(argsBuilder.build(), sandboxPath);
++    Path argFile = sandboxPath.getRelative("sandbox_args.txt");
++    assertThat(spilled.get(1)).isEqualTo("@" + WindowsSandboxUtil.toWindowsPath(argFile));
++
++    String decodedUtf8 = FileSystemUtils.readContent(argFile, StandardCharsets.UTF_8);
++    assertThat(decodedUtf8).contains("workspace\\Jörg_日本語_🌱\\input.cc\n");
++  }
++
++  @Test
++  public void canExecSpawn_rejectsNoSandboxAndPathMappedSpawns() {
++    Spawn normalSpawn = new SpawnBuilder("tool.exe").build();
++    Spawn noSandboxSpawn = new SpawnBuilder("tool.exe").withExecutionInfo("no-sandbox", "").build();
++    Spawn pathMappedSpawn =
++        new SpawnBuilder("tool.exe").setPathMapper(execPath -> execPath).build();
++
++    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(normalSpawn)).isTrue();
++    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(noSandboxSpawn)).isFalse();
++    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(pathMappedSpawn)).isFalse();
++  }
++
++  @Test
++  public void collectReadablePaths_grantsLinksExternalTargetsSymlinksAndRunfilesManifests() {
++    Path execRoot = testRoot.getRelative("execroot/_main");
++    Path workspaceDir = testRoot.getRelative("workspace");
++    ArtifactRoot sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(workspaceDir));
++    ArtifactRoot derivedRoot =
++        ArtifactRoot.asDerivedRoot(execRoot, ArtifactRoot.RootType.OUTPUT, "bazel-out");
++    Artifact mappedSourceRunfile = ActionsTestUtil.createArtifact(sourceRoot, "pkg/data.txt");
++    Artifact directSourceInput = ActionsTestUtil.createArtifact(sourceRoot, "pkg/tool.exe");
++    Artifact derivedInput =
++        ActionsTestUtil.createArtifact(derivedRoot, "x64_windows-fastbuild/bin/pkg/gen.h");
++
++    PathFragment mappedRunfileKey =
++        PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/app.exe.runfiles/_main/data");
++    Map<PathFragment, Path> files = new HashMap<>();
++    // SandboxHelpers.processInputFiles maps keys to execRoot.getRelative(actionInput.getExecPath()).
++    files.put(mappedRunfileKey, execRoot.getRelative(mappedSourceRunfile.getExecPath()));
++    files.put(
++        directSourceInput.getExecPath(), execRoot.getRelative(directSourceInput.getExecPath()));
++    files.put(derivedInput.getExecPath(), execRoot.getRelative(derivedInput.getExecPath()));
++    // EmptyActionInput materialized in-place has a null backing Path in SandboxInputs.
++    files.put(PathFragment.create("pkg/virtual_empty.txt"), null);
++
++    PathFragment mappedRunfilesSymlink =
++        PathFragment.create(
++            "bazel-out/x64_windows-fastbuild/bin/pkg/app.exe.runfiles/_main/node_modules/rxjs");
++    ActionInput backingSymlinkArtifact =
++        ActionInputHelper.fromPath(
++            PathFragment.create("bazel-out/x64_windows-fastbuild/bin/node_modules/rxjs"));
++    Map<PathFragment, ActionInput> inputMap = new HashMap<>();
++    inputMap.put(mappedRunfileKey, mappedSourceRunfile);
++    inputMap.put(directSourceInput.getExecPath(), directSourceInput);
++    inputMap.put(derivedInput.getExecPath(), derivedInput);
++    inputMap.put(mappedRunfilesSymlink, backingSymlinkArtifact);
++
++    RunfilesTree customSymlinkTree = mock(RunfilesTree.class);
++    when(customSymlinkTree.getExecPath())
++        .thenReturn(PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/custom_tree"));
++
++    SandboxInputs inputs =
++        new SandboxInputs(
++            files,
++            ImmutableMap.of(),
++            ImmutableMap.of(
++                PathFragment.create("pkg/unresolved.lnk"),
++                PathFragment.create("../target"),
++                mappedRunfilesSymlink,
++                PathFragment.create("../../.aspect_rules_js/rxjs@7.8.2/node_modules/rxjs")));
++
++    ImmutableSet<Path> granted =
++        WindowsSandboxedSpawnRunner.collectReadablePaths(
++            execRoot, inputMap, inputs, ImmutableList.of(customSymlinkTree));
++
++    // Source/external inputs emit both their execRoot junction path and backing Artifact.getPath(),
++    // while derived bazel-out/... artifacts deduplicate to a single path.
++    assertThat(granted)
++        .containsExactly(
++            execRoot.getRelative(mappedRunfileKey),
++            execRoot.getRelative(mappedSourceRunfile.getExecPath()),
++            mappedSourceRunfile.getPath(),
++            execRoot.getRelative(directSourceInput.getExecPath()),
++            directSourceInput.getPath(),
++            execRoot.getRelative(derivedInput.getExecPath()),
++            execRoot.getRelative("pkg/virtual_empty.txt"),
++            execRoot.getRelative("pkg/unresolved.lnk"),
++            execRoot.getRelative(mappedRunfilesSymlink),
++            execRoot.getRelative(backingSymlinkArtifact.getExecPath()),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-fastbuild/bin/pkg/app.exe.runfiles_manifest"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-fastbuild/bin/pkg/app.exe.runfiles.symlink_tree_manifest"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-fastbuild/bin/pkg/app.exe.runfiles/MANIFEST"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-fastbuild/bin/pkg/custom_tree.symlink_tree_manifest"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-fastbuild/bin/pkg/custom_tree/MANIFEST"));
++  }
++
++  @Test
++  public void rewriteSpawnEnvironment_isolatesTmpDirsCaseInsensitively() {
++    Path commandTmpDir = testRoot.getRelative("sandbox/windows-sandbox/42/work");
++    Map<String, String> spawnEnv =
++        ImmutableMap.of(
++            "PATH", "C:\\Windows\\System32",
++            "Tmp", "C:\\Users\\host\\AppData\\Local\\Temp",
++            "Temp", "C:\\Users\\host\\AppData\\Local\\Temp",
++            "tmpdir", "C:\\Users\\host\\AppData\\Local\\Temp");
++
++    ImmutableMap<String, String> rewritten =
++        WindowsSandboxedSpawnRunner.rewriteSpawnEnvironment(spawnEnv, commandTmpDir);
++
++    String expectedTmp = WindowsSandboxUtil.toWindowsPath(commandTmpDir);
++    assertThat(rewritten)
++        .containsExactly(
++            "PATH", "C:\\Windows\\System32",
++            "TMP", expectedTmp,
++            "TEMP", expectedTmp,
++            "TMPDIR", expectedTmp);
++  }
++
++  @Test
++  public void computeNetworkPolicy_honorsSpawnExecutionInfoAndLoopbackOption() throws Exception {
++    SandboxOptions defaultOptions = Options.getDefaults(SandboxOptions.class);
++    Spawn regularSpawn = new SpawnBuilder("tool.exe").build();
++    Spawn testSpawn = new SpawnBuilder("test.exe").withExecutionInfo("block-network", "").build();
++    Spawn requiresNetworkSpawn =
++        new SpawnBuilder("tool.exe").withExecutionInfo("requires-network", "").build();
++
++    // Under default --sandbox_default_allow_network=true, regular build spawns allow network while
++    // block-network spawns (such as tests) get loopback-only isolation.
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ false, regularSpawn, defaultOptions))
++        .isEqualTo(NetworkPolicy.ALLOW);
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ false, testSpawn, defaultOptions))
++        .isEqualTo(NetworkPolicy.LOOPBACK_ONLY);
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ true, testSpawn, defaultOptions))
++        .isEqualTo(NetworkPolicy.ALLOW);
++
++    SandboxOptions strictNetworkOptions =
++        Options.parse(SandboxOptions.class, "--nosandbox_default_allow_network").getOptions();
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ false, regularSpawn, strictNetworkOptions))
++        .isEqualTo(NetworkPolicy.LOOPBACK_ONLY);
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ false, requiresNetworkSpawn, strictNetworkOptions))
++        .isEqualTo(NetworkPolicy.ALLOW);
++
++    SandboxOptions noLoopbackOptions =
++        Options.parse(
++                SandboxOptions.class,
++                "--nosandbox_default_allow_network",
++                "--nosandbox_enable_loopback_device")
++            .getOptions();
++    assertThat(
++            WindowsSandboxedSpawnRunner.computeNetworkPolicy(
++                /* allowNetworkByDefault= */ false, regularSpawn, noLoopbackOptions))
++        .isEqualTo(NetworkPolicy.BLOCK_ALL);
++  }
++}
+diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java
+new file mode 100644
+index 0000000000..dc197c7cce
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.google.devtools.build.lib.sandbox;
++
++import static com.google.common.truth.Truth.assertThat;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.devtools.build.lib.testutil.TestUtils;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
++import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Tests for {@link WindowsSandboxedSpawn}. */
++@RunWith(JUnit4.class)
++public final class WindowsSandboxedSpawnTest {
++  private Path testRoot;
++
++  @Before
++  public void setUp() throws Exception {
++    FileSystem fileSystem = new InMemoryFileSystem(DigestHashFunction.SHA256);
++    testRoot = fileSystem.getPath(TestUtils.tmpDir());
++    testRoot.createDirectoryAndParents();
++  }
++
++  @Test
++  public void deleteRemovesPerSpawnSandboxDirectoryAndLeavesExecRootIntact() throws Exception {
++    Path execRoot = testRoot.getRelative("execroot");
++    Path execRootFile = execRoot.getRelative("pkg/out.txt");
++    execRootFile.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.createEmptyFile(execRootFile);
++
++    Path sandboxPath = testRoot.getRelative("sandbox/windows-sandbox/7");
++    Path workFile = sandboxPath.getRelative("work/scratch.tmp");
++    workFile.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.createEmptyFile(workFile);
++    Path debugPath = sandboxPath.getRelative("debug.out");
++    Path statsPath = sandboxPath.getRelative("stats.out");
++
++    WindowsSandboxedSpawn spawn =
++        new WindowsSandboxedSpawn(
++            sandboxPath,
++            execRoot,
++            ImmutableMap.of("TMP", sandboxPath.getRelative("work").getPathString()),
++            ImmutableList.of("windows-sandbox.exe", "--", "cmd.exe"),
++            new SynchronousTreeDeleter(),
++            debugPath,
++            statsPath,
++            "Genrule");
++
++    assertThat(spawn.getSandboxExecRoot()).isEqualTo(execRoot);
++    assertThat(spawn.writesOutputsInPlace()).isTrue();
++    assertThat(spawn.getSandboxDebugPath()).isEqualTo(debugPath);
++    assertThat(spawn.getStatisticsPath()).isEqualTo(statsPath);
++    assertThat(sandboxPath.exists()).isTrue();
++
++    spawn.delete();
++
++    assertThat(sandboxPath.exists()).isFalse();
++    assertThat(execRootFile.exists()).isTrue();
++  }
++}

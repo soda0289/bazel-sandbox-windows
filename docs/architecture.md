@@ -1,0 +1,241 @@
+# System Architecture & Internals
+
+This document describes the architecture, runtime invariants, data structures, and execution lifecycle of `bazel-sandbox-windows` from a systems-architecture perspective.
+
+---
+
+## 1. Architectural Problem & Core Design Thesis
+
+On Linux and macOS, Bazel isolates build actions *constructively*: `linux-sandbox` creates a user/mount/network namespace (or per-action directory) and populates a symlink farm containing **only** the action's declared inputs and writable output directories. Undeclared files do not exist in the action's filesystem view, and temporary writes land in a throwaway scratch tree that is deleted after declared outputs are moved out.
+
+On Windows, constructive per-action filesystem materialization fails on two fronts:
+
+1. **NTFS metadata latency:** Creating and deleting tens of thousands of symlinks or hardlinks per build action (e.g. a TypeScript / Node.js action with 80,000+ `node_modules` entries) saturates NTFS journal and metadata locks, turning millisecond actions into multi-second bottlenecks — and NTFS symlinks require `SeCreateSymbolicLinkPrivilege` / Developer Mode.
+2. **Kernel filter driver friction:** Kernel filesystem minifilters (`FltMgr`) or Windows Projected File System (`ProjFS` / `PrjFlt`) require Administrator privileges, driver signing, or steep per-open kernel-to-user upcall latency (~8–11 ms/open measured under `ProjFS`; see [`history-and-design-evolution.md`](history-and-design-evolution.md)).
+
+### The Subtractive In-Place Architecture
+
+`bazel-sandbox-windows` inverts the Linux model. Instead of constructing a new filesystem tree per action, actions execute **in place inside Bazel's `execroot`**, and an injected user-mode hook library (`DetoursServices.dll`) enforces hermeticity *subtractively* at the Win32 / NT / Winsock API boundary:
+
+| Isolation Dimension | Linux (`linux-sandbox`) | Windows (`bazel-sandbox-windows`) |
+|---------------------|-------------------------|-----------------------------------|
+| **Host OS & toolchains** | Read-only bind mounts (`/usr`, `/lib`, ...) | Read-only baseline outside `-W` (`execroot`) |
+| **Undeclared inputs in `execroot`** | Absent from per-action symlink farm (`ENOENT`) | Masked as `NOT_FOUND` + stripped from directory listings (`--filter-inputs`) |
+| **Declared inputs (`-r`)** | Symlinked into sandbox tree | Marked `Read + DeclaredInput` in path trie (including resolved junction targets) |
+| **Declared outputs (`-w`)** | Written to sandbox, moved into `execroot` | Parent dirs pre-created; written directly in place |
+| **Undeclared scratch writes in `execroot`** | Land in throwaway sandbox dir, deleted on exit | Redirected via CoW `--write-overlay` into private backing dir, deleted on exit |
+| **Process tree & orphan cleanup** | PID namespace | Detours child-spawn propagation + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
+| **Network isolation (`-N` / `-n`)** | Network namespace (`lo` only or empty) | Winsock2 detours + `\Device\Afd` block in `NtCreateFile` |
+
+---
+
+## 2. Component Decomposition
+
+The repository compiles into two co-located x64 native binaries (`BazelSandbox.exe` and `DetoursServices.dll`) built from five logical modules:
+
+```
+┌───────────────────────────┐       ┌────────────────────────────────────────┐
+│     BazelSandbox.exe      │       │          DetoursServices.dll           │
+│                           │       │                                        │
+│  ┌─────────────────────┐  │       │  ┌──────────────────────────────────┐  │
+│  │    src/main.cpp     │  │       │  │ vendor/detours-services/         │  │
+│  │  CLI, Job Object,   │  │       │  │  • Detours.cpp (DLL bootstrap)   │  │
+│  │  output parent dirs,│  │       │  │  • DetouredFunctions.cpp (hooks) │  │
+│  │  stats & -D summary │  │       │  │  • PolicySearch / CanonicalPath  │  │
+│  └──────────┬──────────┘  │       │  │  • DetouredProcessInjector       │  │
+│             │             │       │  └────────┬───────────────┬─────────┘  │
+│             ▼             │       │           │               │            │
+│  ┌─────────────────────┐  │       │           ▼               ▼            │
+│  │ manifest_builder.cpp│  │       │  ┌─────────────────┐ ┌──────────────┐  │
+│  │  Binary FAM blob &  │──┼───────┼─►│overlay_engine + │ │network_      │  │
+│  │  FNV-1 path trie    │  │payload│  │enumeration_     │ │detours.cpp   │  │
+│  └─────────────────────┘  │       │  │filter (src/)    │ │(Winsock/AFD) │  │
+└───────────────────────────┘       │  └─────────────────┘ └──────────────┘  │
+                                    └────────────────────────────────────────┘
+```
+
+1. **Launcher (`src/main.cpp`):** Pure Win32/C++17 executable (links zero BuildXL code). Parses CLI flags and `@response` files, validates x64 PE target architecture, pre-creates output parent directories, allocates the per-invocation write-overlay backing root and optional denial report file, builds the binary manifest, creates a kill-on-close Job Object, spawns the suspended child via `DetourCreateProcessWithDllExW`, copies the manifest payload via `DetourCopyPayloadToProcess`, enforces `-T`/`-t` timeouts, writes `-S` protobuf stats, and formats the `-D` human-readable denial summary.
+2. **Manifest Compiler (`src/manifest_builder.{h,cpp}`):** Clean-room native serializer for the binary `FileAccessManifest` (FAM) blob consumed by `DetoursServices.dll`. Compiles hierarchical `-r`/`-w`/`-b` scopes into an open-addressing hash-indexed path trie using invariant UTF-16 uppercase folding and FNV-1 hashing, plus trailing blocks for the write-overlay root.
+3. **Interception & Policy Core (`vendor/detours-services/`):** Pruned C++ engine originating from `microsoft/BuildXL` (MIT), adapted to build against stock upstream `microsoft/Detours`. Performs canonical path normalization, O(depth) trie lookups (`FindFileAccessPolicyInTree`), NT root-alias translation, and `CreateProcess*` child-process re-injection.
+4. **Write Overlay & Enumeration Engine (`src/overlay_engine.{h,cpp}`, `src/enumeration_filter.cpp`):** Project-owned virtual filesystem layer implementing `--write-overlay` (backing-store-as-truth redirection, copy-up, handle overlay tracking, working-directory reverse mapping) and `--filter-inputs` (`NtQueryDirectoryFile[Ex]` and `FindFirstFile`/`FindNextFile` buffer filtering and overlay entry splicing).
+5. **Network Sandbox (`src/network_detours.{h,cpp}`):** Separate translation unit (so `<winsock2.h>` precedes `<windows.h>`) detouring 15 `ws2_32.dll` entry points for `-N` (loopback-only) and `-n` (total network block), paired with `\Device\Afd` kernel socket device blocking in `NtCreateFile`/`ZwCreateFile`.
+
+---
+
+## 3. End-to-End Lifecycle of a Sandboxed Action
+
+```
+Bazel (Java)             BazelSandbox.exe                 Child Tree (DetoursServices.dll)
+────────────             ────────────────                 ────────────────────────────────
+1. Materialize runfiles
+   Create <id>/work
+   Spill @sandbox_args
+         │
+         ├──CreateProcessW──► 2. Parse CLI + @args
+                                 Validate x64 target PE
+                                 Pre-create -w parent dirs
+                                 Allocate overlay dir & FAM trie
+                                 Create Job Object
+                                       │
+                                       ├─DetourCreateProcessWithDllExW (CREATE_SUSPENDED)─►
+                                       ├─DetourCopyPayloadToProcess (FAM + overlay root)──►
+                                       ├─AssignProcessToJobObject
+                                       └─ResumeThread ────────────────────────────────────►
+                                                                  3. DllMain(DLL_PROCESS_ATTACH)
+                                                                     Parse FAM payload & overlay root
+                                                                     Discover \Device\HarddiskVolumeN
+                                                                     Install Win32/NT/Winsock detours
+                                                                               │
+                                                                  4. Action executes:
+                                                                     • Reads checked against FAM trie
+                                                                     • Undeclared -W reads -> NOT_FOUND
+                                                                     • Scratch -W writes -> overlay dir
+                                                                     • Sub-spawns re-injected via hooks
+                                                                               │
+                              5. WaitForSingleObject(child) ◄───────── Process exits
+                                 Wait/terminate Job tree (-T/-t)
+                                 Query Job CPU/RAM/IO -> -S proto
+                                 Deduplicate denial report -> -D log
+                                 Delete temp overlay & denial log
+         ◄──exit code─────────── Return child exit code
+6. Read stats.out / debug.out
+   Async-delete <id>/ scratch
+```
+
+---
+
+## 4. Deep Dive: Policy Compilation & Path Trie Lookup
+
+### 4.1 Binary `FileAccessManifest` (FAM) Wire Layout
+
+The launcher communicates the immutable sandbox policy to the root child (and transitively to every grandchild) via a Detours in-memory payload GUID. The payload wraps a contiguous little-endian `FileAccessManifest` blob:
+
+```
+┌───────────────────────────────────────────────────────────────────┐
+│ Payload Wrapper Header: [u32 totalSize][u32 handleCount = 0]      │
+├───────────────────────────────────────────────────────────────────┤
+│ FAM Fixed Header & String Blocks:                                 │
+│   DebugFlag, ErrorDumpLocation, ReportPath (--trace / -D log)     │
+│   DllPaths (x86 = empty, x64 = DetoursServices.dll)               │
+│   FamFlags (ReportUnexpectedAccess, EnforceAccess, ...)           │
+│   FamExtraFlags (DeniedReadsAsNotFound, FilterDirEnum,            │
+│                  WriteOverlay, NetworkPolicy)                     │
+│   ManifestTreeBlock (open-addressing FNV-1 path hash trie)        │
+│   WriteOverlayRootBlock (UTF-16 path to g_bazelWriteOverlayRoot)  │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+### 4.2 Hierarchical Cone Policy & Precedence
+
+Every node in the manifest path trie stores two 16-bit masks (`ConePolicy` and `NodePolicy`):
+
+* **`ConePolicy`** applies to the path itself **and all descendants** that do not have a more specific child record.
+* **`NodePolicy`** applies **only** to that exact path (used for output parent directories so `stat("bazel-out/x64_windows-fastbuild/bin/pkg")` and `mkdir -p` succeed while sibling files inside `pkg/` remain hidden and read-denied).
+
+Baseline scopes established by `BazelSandbox.exe`:
+
+1. **Global drive root (`""`):** Read-only (`AllowRead`, writes denied). Allows Windows system DLLs and external toolchains (`C:\Windows`, `C:\Program Files\Microsoft Visual Studio`, etc.) to load without enumerating host installation files.
+2. **Working directory (`-W`, Bazel's `execroot`):** Under default hermetic mode (`-H` / `--filter-inputs`), `ConePolicy = DenyAll`, `NodePolicy = AllowRead` (the `execroot` root directory itself can be opened/queried, while everything beneath it defaults to hidden/denied).
+3. **Output parent directories:** Derived automatically for every `-w` path inside `-W`; pre-created on disk before spawn and granted `NodePolicy = AllowRead | AllowCreateDirectory` while keeping `ConePolicy = DenyAll`.
+4. **Explicit `-r` / `-w` / `-b` scopes:** Applied in specificity order; when the same normalized path is passed to both `-r`/`-w` and `-b`, `-b` (inaccessible) wins unconditionally regardless of CLI flag order.
+
+### 4.3 Case-Folding & NT Device Root Aliasing
+
+Windows paths are case-insensitive over UTF-16 code units and traverse multiple namespace prefixes (`C:\foo`, `\\?\C:\foo`, `\??\C:\foo`, `\Device\HarddiskVolume3\foo`). Consistency between compile time and runtime relies on two invariants:
+
+* **Invariant UTF-16 case folding:** Both `manifest_builder.cpp` (`LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, ...)` / `CharUpperBuffW`) and `DetoursServices.dll` (`CharUpperW`) fold BMP code points identically without locale-dependent hazards (such as Turkish dotted/dotless `I`) and compute an identical 32-bit FNV-1 hash per path atom.
+* **NT root-alias registration:** During DLL attach, `DetoursServices.dll` resolves drive-letter DOS devices (`QueryDosDeviceW` / `GetFinalPathNameByHandleW`) and registers `\Device\HarddiskVolumeN\` -> `X:\` aliases so native `NtCreateFile` / `NtOpenFile` / `NtSetInformationFile` calls using kernel device paths or `OBJECT_ATTRIBUTES::RootDirectory` handles resolve against the exact same drive-letter policy trie as Win32 calls.
+
+---
+
+## 5. Deep Dive: Subtractive Input Filtering (`--filter-inputs`)
+
+Running in place inside `execroot` exposes two subtle problems if undeclared reads simply fail with `ERROR_ACCESS_DENIED`:
+
+1. **Upward directory & probe walks crash on `EACCES`:** Toolchains like Node.js module resolution, Rollup, Angular `ng_package`, Python `importlib`, and MSVC header search probe candidate paths expecting `ENOENT` (`ERROR_FILE_NOT_FOUND`) when a file is absent, but abort immediately on `EACCES` (`ERROR_ACCESS_DENIED`).
+2. **Bazel's `execroot` symlink/junction forest:** On Windows, Bazel populates `execroot\_main\<top-level-dir>` as directory junctions pointing back to the user's real source workspace (`D:\repo\<top-level-dir>`). Because `D:\repo` lies *outside* `-W` (`execroot`), it falls under the global read-only baseline! If an action follows a junction or resolves its final path into `D:\repo\...`, a naive check on the target path would allow reading undeclared source files; conversely, blocking the junction outright breaks declared inputs reached through it.
+
+`--filter-inputs` solves both problems cleanly:
+
+### 5.1 `NOT_FOUND` Masking
+
+When a read/attribute/open probe targets an undeclared path inside `-W` (and not under an explicit `-b` block), the hook synthesizes `ERROR_FILE_NOT_FOUND` / `STATUS_OBJECT_NAME_NOT_FOUND` (or `STATUS_OBJECT_PATH_NOT_FOUND` when an intermediate directory is hidden) instead of `ACCESS_DENIED`. To the build tool, undeclared files simply do not exist.
+
+### 5.2 The `DeclaredInput` (`0x2000`) Policy Marker Bit
+
+To separate *"explicitly granted by Bazel"* from *"readable only because of the outside-`-W` host OS baseline"*, `manifest_builder.cpp` stamps `FileAccessPolicy_DeclaredInput` (`0x2000`) **only** onto explicit `-r`, `-w`, output-parent, and tool scopes — never onto the global root baseline.
+
+When an access inside `-W` traverses a symlink or junction whose resolved target lands outside `-W` (or inside Bazel's external cache), `DetoursServices.dll` evaluates the resolved target and requires the `DeclaredInput` bit:
+* Declared input (`pkg/declared.ts` -> `D:\repo\pkg\declared.ts`, granted via `-r` from `Artifact.getPath()`): has `DeclaredInput` -> **ALLOWED**.
+* Undeclared sibling (`pkg/secret.ts` -> `D:\repo\pkg\secret.ts`, covered only by `D:\` baseline): lacks `DeclaredInput` -> **MASKED (`NOT_FOUND`)**.
+
+### 5.3 In-Place Directory Enumeration Compaction
+
+`src/enumeration_filter.cpp` intercepts `NtQueryDirectoryFile` and `NtQueryDirectoryFileEx` across all Windows `FILE_INFORMATION_CLASS` layouts (`FileDirectoryInformation`, `FileFullDirectoryInformation`, `FileBothDirectoryInformation`, `FileIdBothDirectoryInformation`, `FileIdFullDirectoryInformation`, `FileNamesInformation`).
+
+After the kernel fills the caller's buffer:
+1. Entries inside `-W` whose child path is neither a `DeclaredInput`, an output parent node, nor a live overlay file (or that has an active overlay whiteout) are unlinked from the `NextEntryOffset` chain and compacted in place (including entry-0 replacement).
+2. If stripping hidden entries empties a non-final kernel batch, the hook loops and fetches subsequent kernel batches transparently until at least one visible entry is returned or `STATUS_NO_MORE_FILES` is reached — preventing callers from misinterpreting an empty buffer as end-of-directory.
+
+---
+
+## 6. Deep Dive: Disk-Backed Write Overlay VFS (`--write-overlay`)
+
+Many real-world compilers and bundlers write undeclared scratch artifacts inside the working tree during execution:
+* `goyacc` writes `y.output` into the current working directory (`execroot`) — two concurrent `goyacc` actions running in place collide and corrupt each other if allowed to write directly to `execroot`.
+* Vite, Vitest, Rollup, and Angular create `.vite-temp` or cache directories adjacent to `node_modules` or `package.json`.
+* `JavaBuilder` spawns helper subprocesses that create and unlink scratch directories.
+
+`src/overlay_engine.{h,cpp}` provides a lightweight, per-action copy-on-write (CoW) virtual filesystem rooted at `g_bazelWriteOverlayRoot` (`<sandbox_dir>\bzlsbx-<pid>-<tick>\overlay`, placed automatically inside Bazel's `<sandboxBase>\windows-sandbox\<id>\` directory when `-S` points there). Because the backing store lives on disk and its root path is carried immutably in the FAM payload, state is shared across all child/grandchild processes with **zero IPC or shared-memory synchronization**: physical file existence in the backing directory is the single source of truth.
+
+### 6.1 Routing Rules ("Backing-Store-as-Truth")
+
+For any path $P$ inside `-W`:
+
+1. **Declared writable scope (`-w`, e.g. declared Bazel outputs and `%TMP%`):** Bypasses the overlay and mutates $P$ directly in place so Bazel sees final outputs with zero post-action copy cost.
+2. **Explicitly blocked scope (`-b`):** Fails immediately with `ACCESS_DENIED`.
+3. **Undeclared or read-only path inside `-W`:**
+   * **Create / Write / Overwrite:** Redirected to `<overlay_root>\<drive_relpath(P)>`. If $P$ already exists on disk and is opened for non-truncating modification (`OPEN_EXISTING` / `OPEN_ALWAYS` with write access) and $P$ is visible (not hidden by `--filter-inputs`), its bytes are **copied up** (`StageOverlayCopyFromReal`) into the backing store before opening so the real `execroot` file is never mutated.
+   * **Subsequent Reads / Stats (`HasOverlayBackingShadow`):** Check the backing directory first:
+     * If present in `<overlay_root>` -> served from the overlay copy.
+     * Otherwise -> falls through to the normal FAM policy check on `execroot` (meaning if an action creates an overlay file over a hidden undeclared input and later deletes that overlay copy, the backing file disappears and the underlying undeclared input remains masked as `NOT_FOUND`!).
+   * **Delete / Rename (`ResolveOverlayDelete` / `ResolveOverlayRenameDest`):**
+     * Deleting or renaming an **overlay-backed** entry mutates the backing store directly.
+     * Deleting or renaming a **real declared `-r` input** is denied (`ACCESS_DENIED`) — declared inputs are immutable, so no tombstone/whiteout metadata table is needed.
+     * Deleting or renaming a **hidden undeclared file** (with no overlay copy) returns `NOT_FOUND` without touching `execroot`.
+   * **Directory Enumeration Splice (`InsertOverlayEntries`):** Per-handle enumeration state (`HandleOverlay`) snapshots backing-store children matching the caller's wildcard filter and appends them after visible real entries across `NtQueryDirectoryFile[Ex]` and `FindFirstFile`/`FindNextFile` (deduplicating case-insensitively when an overlay copy shadows a real file).
+   * **Working-Directory Virtualization (`ResolveOverlayWorkingDirectory` / `ReverseOverlayFinalPath`):** If a child `cd`s into or spawns from an overlay-only directory (physically under `<overlay_root>\sub`), `CreateProcess*` points the child's OS working directory at the concrete de-prefixed backing directory (avoiding `ERROR_DIRECTORY` and `\\?\` `cmd.exe`/JVM quirks), while `GetCurrentDirectoryW/A`, `GetFinalPathNameByHandleW/A`, and relative-path hooks reverse-map the backing prefix back to the logical `execroot` path.
+
+---
+
+## 7. Cross-Process State & Diagnostics
+
+Build actions frequently spawn deep process trees (`cmd.exe` -> `bash.exe` -> `python.exe` -> `cl.exe` -> `link.exe`). Three mechanisms keep the entire tree coherent:
+
+1. **Hooked `CreateProcess*` Injection:** `DetouredProcessInjector` intercepts `CreateProcessW/A`, checks target bitness (failing closed on 32-bit children rather than letting them escape unsandboxed), injects `DetoursServices.dll` suspended, and copies the immutable FAM payload (including `g_bazelWriteOverlayRoot` and the report file path) into the child before resuming.
+2. **Cross-Process File/Network Access & Denial Reporting (`--trace` and `-D`):**
+   * `SendReport.cpp` opens the report path configured in the FAM with `FILE_APPEND_DATA` so every process in the tree atomically appends UTF-16LE `[pid=...] ALLOW|DENY ...` lines without a background IPC server.
+   * Under `-D <debug.out>` (Bazel's `--sandbox_debug`), `BazelSandbox.exe` enables `ReportUnexpectedAccess` into a temporary report file (or reuses `--trace` when both are specified), filters out benign `NOT_FOUND` probes on non-existent search paths inside `-W` (preserving explicit `-b` blocks), and appends a deduplicated `denied accesses` summary to `debug.out` after the tree exits.
+3. **Kill-on-Close Job Object (`-T` / `-t` / `-S`):** All processes belong to a single Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Timeout expiration (`-T` + `-t` grace delay) terminates the entire job atomically, and `JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION` + `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` feed Bazel's `ExecutionStatistics` protobuf (`-S`).
+
+---
+
+## 8. Critical Build & Runtime Invariants
+
+ Maintainers modifying `src/` or `vendor/detours-services/` must preserve four non-negotiable invariants:
+
+1. **Static Release CRT (`/MT` without `_DEBUG`):**
+   * `DetoursServices.dll` is injected into arbitrary binaries (which may load incompatible `vcruntime` / `msvcp` DLL versions or run before CRT initialization stabilizes). Linking `/MT` embeds a self-contained CRT in the DLL.
+   * BuildXL's binary `FileAccessManifest` structs conditionally embed debug tag fields `#ifdef _DEBUG`. Both `manifest_builder.cpp` and `DetoursServices.dll` **must** compile with `_DEBUG` undefined (enforced in `.bazelrc` via `--features=static_link_msvcrt` and `#error` guards).
+2. **TLS Recursion Guard (`TlsContext`):** Inside any detoured hook, internal helper calls (`GetFileAttributesW`, `CreateFileW`, overlay copy-up, report file writes) must run under recursion suppression or call saved `Real_*` trampolines directly so hooks never re-enter themselves infinitely.
+3. **Pre-Operation Checks on Compound Win32 Routines:** High-level Win32 APIs (`CopyFileExW`, `MoveFileWithProgressW`, `ReplaceFileW`, `CreateHardLinkW`) perform multiple internal NT calls and can create partial destination files or truncate targets before failing. Hooks must validate *both* source read policy and destination write policy **before** invoking any underlying trampoline.
+4. **Warning-Clean Project Code (`/W4 /WX`):** All first-party targets (`//:manifest_builder`, `//:network_detours`, `//:BazelSandbox`, `//tests/...`, `//tests/e2e/...`) build with `/W4 /WX`.
+
+---
+
+## 9. Security Boundary and Known Limitations
+
+* **Cooperative hermeticity vs. hostile containment:** User-mode API detouring assumes build tools use standard Windows DLLs (`ntdll.dll`, `kernelbase.dll`, `ws2_32.dll`). Untrusted malware can issue direct `syscall` instructions or overwrite in-memory inline hooks.
+* **x64-only child processes:** Only 64-bit `DetoursServices.dll` is built; 32-bit (WoW64) child spawns fail closed (`exit 3` at launch or `ERROR_ACCESS_DENIED` on sub-spawn). Supporting 32-bit tools would require adding an x86 toolchain transition for `DetoursServices32.dll` and populating the manifest's 32-bit DLL path slot.
+* **Child `longPathAware` requirement for raw `> 260` char paths:** Windows' own Win32 path layer truncates/rejects unprefixed `> MAX_PATH` paths before user-mode hooks see the full string unless the child binary's PE manifest declares `longPathAware` (and OS `LongPathsEnabled=1`) or passes `\\?\` paths.
+* **8.3 short filenames & intra-scope out-of-tree junctions:** Path trie hashing operates on normalized long names (`LONGFI~1.TXT` is not expanded via filesystem queries on hot-path opens), and junctions placed *inside* an explicitly allowed scope pointing outside all blocked scopes are not recursively target-checked outside `--filter-inputs` `DeclaredInput` validation.

@@ -39,7 +39,7 @@
     # header note. Historically rules_js REQUIRED --enable_runfiles because without a
     # tree its js_binary launcher resolves entry points via the caller's BAZEL_BINDIR
     # cross-config path and relies on execroot leakage, which the sandbox/RBE deny -
-    # see docs/e2e/rules_js-windows-runfiles.md.)
+    # see docs/testing-and-benchmarks.md.)
     rules_js = @{
         RepoUrl        = 'https://github.com/aspect-build/rules_js'
         Subdir         = 'examples'
@@ -121,7 +121,7 @@
     # cross-process created-set (JavaBuilder writes _javac scratch in one process and
     # reads/cleans it in another) and discard-on-exit cleanup end to end. Validated
     # GREEN with 0 sandbox-class failures; sandbox overhead was ~0 (see
-    # docs/e2e/smoke-testing.md). Slow (~65 min/phase) - run deliberately, not in a
+    # docs/testing-and-benchmarks.md). Slow (~65 min/phase) - run deliberately, not in a
     # quick loop.
     bazel_self_full = @{
         RepoUrl = 'https://github.com/bazelbuild/bazel'

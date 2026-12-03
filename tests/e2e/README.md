@@ -168,7 +168,7 @@ the Windows cert store (matches the root repo).
   execroot keeps only its seeded files. It deliberately mutates only *overlay*
   entries: a real visible in-cone file is immutable (delete/rename is denied by
   design — backing-store-as-truth with no whiteout markers, see
-  `docs/design/detours-write-overlay-vfs.md` §6.3.1), so the real entries always
+  [`docs/architecture.md`](../../docs/architecture.md)), so the real entries always
   enumerate through the passthrough unchanged. `DotnetSpawnOverlayOnlyCwd` covers
   the CreateProcess working-directory redirect (the GoStdlib regression) via
   `ProcessStartInfo.WorkingDirectory` set to an overlay-only dir,

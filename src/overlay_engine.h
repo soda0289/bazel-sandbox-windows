@@ -5,10 +5,9 @@
 // backing-store redirection and the input-filter visibility predicates used by the
 // file-system hooks in vendor/detours-services/DetouredFunctions.cpp. Extracted
 // from that translation unit to keep project-authored logic out of the vendored
-// code and shrink the vendor patch. See docs/design/detours-write-overlay-vfs.md.
+// code and shrink the vendor patch. See docs/architecture.md.
 //
-// Licensed under this repository's own terms (see README "License"). No Microsoft
-// MIT grant applies to this file.
+// Licensed under the MIT License (see LICENSE).
 
 #pragma once
 
