@@ -393,10 +393,19 @@ void EnsureOverlayEnumSnapshot(const std::wstring& rawEnumDir, HandleOverlayRef&
     {
         if (isCfgVirtualDir)
         {
-            // For bazel-out\cfg[...], the open OS handle is already enumerating the
-            // Layer 0 backing directory, so splice in visible lower <C_i> entries not
-            // already shadowed in Layer 0.
-            ListLowerMappedChildren(enumDir, names);
+            if (overlay->OpenedFromOverlayBacking)
+            {
+                // The open OS handle is enumerating the Layer 0 backing directory, so
+                // splice in visible lower <C_i> entries not already shadowed in Layer 0.
+                ListLowerMappedChildren(enumDir, names);
+            }
+            else
+            {
+                // The open OS handle was redirected directly to a lower <C_k> directory
+                // (e.g. a reparse-point directory), so the OS already emits the lower
+                // entries; only splice any Layer 0 overlay entries.
+                ListBackingChildren(enumDir, names);
+            }
         }
         else
         {
@@ -612,16 +621,17 @@ HANDLE TrySynthesizeOverlayFindFirstW(
 
     const bool isCfgVirtualDir = IsBazelCfgVirtualPath(base);
     std::wstring handleOpenDir = base;
+    bool openedFromBacking = false;
     if (isCfgVirtualDir)
     {
-        if (!ResolveVirtualOnlyDirectoryToBacking(base, handleOpenDir))
+        if (!ResolveOverlayFindDirectory(base, handleOpenDir, &openedFromBacking))
         {
             return INVALID_HANDLE_VALUE;
         }
     }
 
     std::vector<std::wstring> children;
-    if (isCfgVirtualDir)
+    if (isCfgVirtualDir && openedFromBacking)
     {
         ListLowerMappedChildren(base, children);
     }
@@ -661,7 +671,7 @@ HANDLE TrySynthesizeOverlayFindFirstW(
         return INVALID_HANDLE_VALUE;
     }
 
-    RegisterHandleOverlay(h, dirAccessCheck, dirPolicy, HandleType::Find);
+    RegisterHandleOverlay(h, dirAccessCheck, dirPolicy, HandleType::Find, openedFromBacking);
     HandleOverlayRef ov = TryLookupHandleOverlay(h);
     if (ov == nullptr)
     {

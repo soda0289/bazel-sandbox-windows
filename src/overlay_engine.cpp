@@ -444,11 +444,13 @@ bool ResolveLowerMappedPath(
     const std::wstring& baseVirtual,
     std::wstring& lowerExtOut,
     bool* outIsDirectory,
-    bool* outHiddenOnly)
+    bool* outHiddenOnly,
+    bool* outIsOrTraversesReparse)
 {
     lowerExtOut.clear();
     if (outIsDirectory != nullptr) *outIsDirectory = false;
     if (outHiddenOnly != nullptr) *outHiddenOnly = false;
+    if (outIsOrTraversesReparse != nullptr) *outIsOrTraversesReparse = false;
 
     std::wstring subPath;
     if (!IsBazelCfgVirtualPath(baseVirtual, &subPath))
@@ -473,6 +475,66 @@ bool ResolveLowerMappedPath(
         return false;
     }
 
+    auto resolveFinalLinkTarget = [](const std::wstring& extSrc) -> std::wstring {
+        HANDLE h = CreateFileW(
+            extSrc.c_str(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            return std::wstring();
+        }
+        wchar_t stackBuf[MAX_PATH + 1];
+        DWORD n = GetFinalPathNameByHandleW(h, stackBuf, MAX_PATH + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n > 0 && n <= MAX_PATH)
+        {
+            CloseHandle(h);
+            return std::wstring(stackBuf, n);
+        }
+        if (n > MAX_PATH)
+        {
+            std::wstring dyn(n, L'\0');
+            DWORD n2 = GetFinalPathNameByHandleW(h, &dyn[0], n, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            CloseHandle(h);
+            if (n2 > 0 && n2 < n)
+            {
+                dyn.resize(n2);
+                return dyn;
+            }
+        }
+        else
+        {
+            CloseHandle(h);
+        }
+        return std::wstring();
+    };
+
+    auto hasReparsePointInMappedChain = [](const std::wstring& cfgRootPlain,
+                                           const std::wstring& candPlain,
+                                           DWORD candAttrs) -> bool {
+        if ((candAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return true;
+        }
+        size_t sep = candPlain.find_last_of(L'\\');
+        while (sep != std::wstring::npos && sep > cfgRootPlain.size())
+        {
+            const std::wstring anc = candPlain.substr(0, sep);
+            const DWORD ancAttrs = GetFileAttributesW(ToExtendedWin32Path(anc).c_str());
+            if (ancAttrs != INVALID_FILE_ATTRIBUTES &&
+                (ancAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                return true;
+            }
+            sep = candPlain.find_last_of(L'\\', sep - 1);
+        }
+        return false;
+    };
+
     bool sawHidden = false;
     for (const std::wstring& cfg : *g_bazelMappedConfigs)
     {
@@ -491,14 +553,39 @@ bool ResolveLowerMappedPath(
         const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
         PolicyResult candPr;
         const bool initOk = candPr.Initialize(cand.c_str());
-        if (initOk && !candPr.IsIndeterminate() &&
-            !(candPr.AllowRead() || (isDir && candPr.HasManifestChildNodes())))
+        bool allowed = !initOk || candPr.IsIndeterminate() ||
+                       candPr.AllowRead() || (isDir && candPr.HasManifestChildNodes());
+        if (!allowed && !candPr.IsExplicitlyBlocked())
+        {
+            const std::wstring resolvedTarget = resolveFinalLinkTarget(extCand);
+            if (!resolvedTarget.empty())
+            {
+                PolicyResult targetPr;
+                if (targetPr.Initialize(resolvedTarget.c_str()) &&
+                    !targetPr.IsIndeterminate() &&
+                    !targetPr.IsExplicitlyBlocked() &&
+                    targetPr.IsDeclaredInput() &&
+                    (targetPr.AllowRead() || (isDir && targetPr.HasManifestChildNodes())))
+                {
+                    allowed = true;
+                }
+            }
+        }
+        if (!allowed)
         {
             sawHidden = true;
             continue;
         }
         lowerExtOut = extCand;
         if (outIsDirectory != nullptr) *outIsDirectory = isDir;
+        if (outIsOrTraversesReparse != nullptr)
+        {
+            const std::wstring cfgRoot =
+                bazelsandbox::BuildMappedConfigPath(g_bazelOverlaySourceRoot, cfg, L"");
+            *outIsOrTraversesReparse = isDir
+                ? hasReparsePointInMappedChain(cfgRoot, cand, attrs)
+                : ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+        }
         return true;
     }
 
@@ -532,13 +619,64 @@ bool ResolveVirtualOnlyDirectoryToBacking(const std::wstring& dirVirtual, std::w
     }
     std::wstring lowerExt;
     bool lowerIsDir = false;
-    if (ResolveLowerMappedPath(dirVirtual, lowerExt, &lowerIsDir) && lowerIsDir)
+    bool lowerIsOrTraversesReparse = false;
+    if (ResolveLowerMappedPath(dirVirtual, lowerExt, &lowerIsDir, nullptr, &lowerIsOrTraversesReparse) &&
+        lowerIsDir && !lowerIsOrTraversesReparse)
     {
         EnsureBackingParentDirs(backingDir);
         CreateDirectoryW(backingDir.c_str(), nullptr);
         if (OverlayIsDirectory(backingDir))
         {
             backingDirOut = std::move(backingDir);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResolveOverlayFindDirectory(
+    const std::wstring& dirVirtual,
+    std::wstring& searchDirOut,
+    bool* outOpenedFromBacking)
+{
+    searchDirOut.clear();
+    if (outOpenedFromBacking != nullptr) *outOpenedFromBacking = false;
+    if (!ShouldWriteOverlay() || dirVirtual.empty())
+    {
+        return false;
+    }
+    if (OverlayIsDirectory(ToExtendedWin32Path(dirVirtual)))
+    {
+        return false;
+    }
+    std::wstring backingDir = OverlayBackingPath(dirVirtual);
+    if (backingDir.empty())
+    {
+        return false;
+    }
+    if (OverlayIsDirectory(backingDir))
+    {
+        searchDirOut = std::move(backingDir);
+        if (outOpenedFromBacking != nullptr) *outOpenedFromBacking = true;
+        return true;
+    }
+    std::wstring lowerExt;
+    bool lowerIsDir = false;
+    bool lowerIsOrTraversesReparse = false;
+    if (ResolveLowerMappedPath(dirVirtual, lowerExt, &lowerIsDir, nullptr, &lowerIsOrTraversesReparse) &&
+        lowerIsDir)
+    {
+        if (lowerIsOrTraversesReparse)
+        {
+            searchDirOut = std::move(lowerExt);
+            return true;
+        }
+        EnsureBackingParentDirs(backingDir);
+        CreateDirectoryW(backingDir.c_str(), nullptr);
+        if (OverlayIsDirectory(backingDir))
+        {
+            searchDirOut = std::move(backingDir);
+            if (outOpenedFromBacking != nullptr) *outOpenedFromBacking = true;
             return true;
         }
     }
@@ -940,9 +1078,11 @@ OverlayOpenAction ResolveOverlayOpen(
 
     std::wstring lowerMappedExt;
     bool lowerMappedIsDir = false;
+    bool lowerMappedIsOrTraversesReparse = false;
     if (isCfgVirtual)
     {
-        ResolveLowerMappedPath(baseVirtual, lowerMappedExt, &lowerMappedIsDir);
+        ResolveLowerMappedPath(
+            baseVirtual, lowerMappedExt, &lowerMappedIsDir, nullptr, &lowerMappedIsOrTraversesReparse);
     }
 
     const bool hiddenByFilter = !isSourceRoot && OverlayRealFileHiddenByFilter(policyResult);
@@ -969,8 +1109,28 @@ OverlayOpenAction ResolveOverlayOpen(
             {
                 return OverlayOpenAction::FailAccessDenied;
             }
-            if (WantsWriteAccess(dwDesiredAccess) || isCfgVirtual)
+            if (WantsWriteAccess(dwDesiredAccess))
             {
+                EnsureBackingParentDirs(baseBacking);
+                CreateDirectoryW(baseBacking.c_str(), nullptr);
+                if (OverlayIsDirectory(baseBacking))
+                {
+                    backingOut = std::move(baseBacking);
+                    return OverlayOpenAction::Redirect;
+                }
+                return OverlayOpenAction::FailAccessDenied;
+            }
+            if (isCfgVirtual)
+            {
+                // Preserve NTFS junctions/symlinks (and directories traversed through
+                // them) on read-only opens so FILE_OPEN_REPARSE_POINT (lstat/readlink)
+                // and GetFinalPathNameByHandleW (realpath) see the true reparse point
+                // instead of shadowing it with an empty directory in `overlay\`.
+                if (!OverlayIsDirectory(baseBacking) && lowerMappedIsOrTraversesReparse)
+                {
+                    backingOut = lowerMappedExt;
+                    return OverlayOpenAction::Redirect;
+                }
                 EnsureBackingParentDirs(baseBacking);
                 CreateDirectoryW(baseBacking.c_str(), nullptr);
                 if (OverlayIsDirectory(baseBacking))
@@ -1339,21 +1499,27 @@ OverlayDeleteAction ResolveOverlayDelete(PolicyResult& policyResult, std::wstrin
         return OverlayDeleteAction::NotFound;
     }
 
-    // Neither backing nor lower exists: under bazel-out\cfg, ensure we return
-    // NotFound (when parent VFS dir exists) rather than falling through to real
-    // execroot where bazel-out\cfg is absent (which would return PATH_NOT_FOUND).
+    // Neither backing nor lower exists: under bazel-out\cfg, return NotFound
+    // (ERROR_FILE_NOT_FOUND) when parent VFS dir exists, or RedirectToBacking
+    // (whose parent is absent in `overlay\`, yielding ERROR_PATH_NOT_FOUND) without
+    // creating any empty directories in `overlay\`.
     if (IsBazelCfgVirtualPath(virtualPath))
     {
-        backingOut = std::move(backing);
         const size_t vsep = virtualPath.find_last_of(L'\\');
         if (vsep != std::wstring::npos)
         {
-            std::wstring backingParent;
-            if (ResolveVirtualOnlyDirectoryToBacking(virtualPath.substr(0, vsep), backingParent))
+            const std::wstring vParent = virtualPath.substr(0, vsep);
+            const std::wstring backingParent = OverlayBackingPath(vParent);
+            std::wstring lowerParentExt;
+            bool lowerParentIsDir = false;
+            if ((!backingParent.empty() && OverlayIsDirectory(backingParent)) ||
+                (ResolveLowerMappedPath(vParent, lowerParentExt, &lowerParentIsDir) && lowerParentIsDir))
             {
-                return OverlayDeleteAction::RedirectToBacking;
+                return OverlayDeleteAction::NotFound;
             }
         }
+        backingOut = std::move(backing);
+        return OverlayDeleteAction::RedirectToBacking;
     }
 
     return OverlayDeleteAction::PassThrough;
@@ -1409,17 +1575,28 @@ std::wstring ResolveOverlayProbePath(PolicyResult& policyResult)
             return lowerExt + streamSuffix;
         }
         // Target absent across Layer 0 and all <C_i>: if its parent VFS directory
-        // exists, materialize the empty parent in Layer 0 and probe `baseBacking` so
-        // the kernel returns ERROR_FILE_NOT_FOUND rather than ERROR_PATH_NOT_FOUND.
+        // exists, probe against an ALREADY-EXISTING parent directory (either Layer 0
+        // `backingParent` or lower `lowerParentExt`) so the kernel returns
+        // ERROR_FILE_NOT_FOUND rather than ERROR_PATH_NOT_FOUND WITHOUT creating
+        // empty directories in `overlay\` (which would shadow lower junctions).
         const size_t vsep = baseVirtual.find_last_of(L'\\');
         if (vsep != std::wstring::npos)
         {
-            std::wstring backingParent;
-            if (ResolveVirtualOnlyDirectoryToBacking(baseVirtual.substr(0, vsep), backingParent))
+            const std::wstring vParent = baseVirtual.substr(0, vsep);
+            const std::wstring backingParent = OverlayBackingPath(vParent);
+            if (!backingParent.empty() && OverlayIsDirectory(backingParent))
             {
                 return baseBacking + streamSuffix;
             }
+            std::wstring lowerParentExt;
+            bool lowerParentIsDir = false;
+            if (ResolveLowerMappedPath(vParent, lowerParentExt, &lowerParentIsDir) && lowerParentIsDir)
+            {
+                return bazelsandbox::JoinDirectoryAndName(lowerParentExt, baseVirtual.substr(vsep + 1)) +
+                       streamSuffix;
+            }
         }
+        return baseBacking + streamSuffix;
     }
     else
     {
@@ -1581,52 +1758,168 @@ std::wstring MaybeStageChildExecutableWithSiblings(
     std::wstring cfgSubDir;
     const bool isUnderCfg = IsBazelCfgVirtualPath(virtualDir, &cfgSubDir);
 
-    // If the executable itself already lives in the overlay backing store (a scratch
-    // write-then-execute binary) AND is not under bazel-out\cfg, check whether real
-    // lower `virtualDir` has any sibling DLLs to merge or hide; otherwise check
-    // physicalDir for undeclared or blocked DLLs.
     std::wstring plainPhysical = bazelsandbox::StripExtendedPrefixForChild(physicalImage);
     const size_t physSep = plainPhysical.find_last_of(L'\\');
     const std::wstring physicalDir = (physSep != std::wstring::npos)
         ? plainPhysical.substr(0, physSep)
         : std::wstring();
+    const bool imageInBacking = IsPathInWriteOverlayBacking(physicalImage);
 
-    if (!isUnderCfg)
-    {
-        const bool imageInBacking = IsPathInWriteOverlayBacking(physicalImage);
-        if (!imageInBacking)
+    auto toLowerCopy = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return s;
+    };
+    const std::wstring exeLowerKey = toLowerCopy(exeName);
+
+    auto evaluateLoaderSibling = [&](const std::wstring& scanDir,
+                                     const std::wstring& nameStr,
+                                     bool enforceFilter) -> bool {
+        const std::wstring srcFile = bazelsandbox::JoinDirectoryAndName(scanDir, nameStr);
+        const std::wstring virtFile = bazelsandbox::JoinDirectoryAndName(virtualDir, nameStr);
+
+        PolicyResult physPr;
+        const bool physOk = physPr.Initialize(srcFile.c_str()) && !physPr.IsIndeterminate();
+        PolicyResult virtPr;
+        const bool virtOk = virtPr.Initialize(virtFile.c_str()) && !virtPr.IsIndeterminate();
+
+        if ((physOk && physPr.IsExplicitlyBlocked()) ||
+            (virtOk && virtPr.IsExplicitlyBlocked()))
         {
-            if (physicalDir.empty())
+            return false;
+        }
+        if (!enforceFilter)
+        {
+            return true;
+        }
+        const bool physAllowed = physOk && physPr.AllowRead();
+        const bool virtAllowed = isUnderCfg && virtOk && virtPr.AllowRead();
+        return physAllowed || virtAllowed;
+    };
+
+    // Only stage into `exe_stage` when pre-DllMain loader siblings (.dll, .manifest,
+    // .local, .config, etc.) actually differ between `physicalDir` and the merged VFS
+    // view (either an undeclared/blocked sibling in `physicalDir` must be hidden, or
+    // a visible sibling in Layer 0 / another mapped `<C_j>` must be merged). Single-
+    // binary tools with zero DLL siblings (e.g. Go toolchain `builder.exe`, `asm.exe`,
+    // `compile.exe`) execute directly in place without creating `exe_stage` copies.
+    bool needsStaging = false;
+    std::set<std::wstring> physicalVisibleSiblings;
+    if (!physicalDir.empty() && OverlayIsDirectory(ToExtendedWin32Path(physicalDir)))
+    {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((ToExtendedWin32Path(physicalDir) + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
             {
-                return std::wstring();
-            }
-            bool hasUndeclaredOrBlockedDll = false;
-            WIN32_FIND_DATAW fd{};
-            HANDLE h = FindFirstFileW((ToExtendedWin32Path(physicalDir) + L"\\*.dll").c_str(), &fd);
-            if (h != INVALID_HANDLE_VALUE)
-            {
-                do
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                std::wstring nameStr(fd.cFileName);
+                if (!bazelsandbox::IsPreDllMainLoaderSibling(nameStr)) continue;
+                const std::wstring lowerKey = toLowerCopy(nameStr);
+                if (lowerKey == exeLowerKey) continue;
+                if (!evaluateLoaderSibling(physicalDir, nameStr, /*enforceFilter=*/!imageInBacking))
                 {
-                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-                    const std::wstring dllPath =
-                        bazelsandbox::JoinDirectoryAndName(physicalDir, fd.cFileName);
-                    PolicyResult dllPr;
-                    if (dllPr.Initialize(dllPath.c_str()) &&
-                        !dllPr.IsIndeterminate() &&
-                        (dllPr.IsExplicitlyBlocked() ||
-                         !(dllPr.AllowRead() || dllPr.HasManifestChildNodes())))
+                    needsStaging = true;
+                    break;
+                }
+                physicalVisibleSiblings.insert(lowerKey);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+
+    const std::wstring backingDirExt = OverlayBackingPath(virtualDir);
+    const std::wstring backingDirPlain =
+        !backingDirExt.empty() ? bazelsandbox::StripExtendedPrefixForChild(backingDirExt) : std::wstring();
+
+    auto dirHasVisibleLoaderSibling = [&](const std::wstring& scanDir,
+                                          bool enforceFilter,
+                                          bool onlyMissingFromPhysical) -> bool {
+        if (scanDir.empty()) return false;
+        const std::wstring extScan = ToExtendedWin32Path(scanDir);
+        if (!OverlayIsDirectory(extScan)) return false;
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((extScan + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool found = false;
+        do
+        {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            std::wstring nameStr(fd.cFileName);
+            if (!bazelsandbox::IsPreDllMainLoaderSibling(nameStr)) continue;
+            const std::wstring lowerKey = toLowerCopy(nameStr);
+            if (lowerKey == exeLowerKey) continue;
+            if (onlyMissingFromPhysical && physicalVisibleSiblings.count(lowerKey) != 0) continue;
+            if (evaluateLoaderSibling(scanDir, nameStr, enforceFilter))
+            {
+                found = true;
+                break;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return found;
+    };
+
+    if (!needsStaging)
+    {
+        if (imageInBacking)
+        {
+            if (isUnderCfg)
+            {
+                for (const std::wstring& cfg : *g_bazelMappedConfigs)
+                {
+                    if (dirHasVisibleLoaderSibling(
+                            bazelsandbox::BuildMappedConfigPath(g_bazelOverlaySourceRoot, cfg, cfgSubDir),
+                            /*enforceFilter=*/true,
+                            /*onlyMissingFromPhysical=*/true))
                     {
-                        hasUndeclaredOrBlockedDll = true;
+                        needsStaging = true;
                         break;
                     }
-                } while (FindNextFileW(h, &fd));
-                FindClose(h);
+                }
             }
-            if (!hasUndeclaredOrBlockedDll)
+            else if (dirHasVisibleLoaderSibling(
+                         virtualDir, /*enforceFilter=*/true, /*onlyMissingFromPhysical=*/true))
             {
-                return std::wstring();
+                needsStaging = true;
             }
         }
+        else
+        {
+            if (dirHasVisibleLoaderSibling(
+                    backingDirPlain, /*enforceFilter=*/false, /*onlyMissingFromPhysical=*/false))
+            {
+                needsStaging = true;
+            }
+            else if (isUnderCfg)
+            {
+                bool reachedPhysical = false;
+                for (const std::wstring& cfg : *g_bazelMappedConfigs)
+                {
+                    const std::wstring cfgDir =
+                        bazelsandbox::BuildMappedConfigPath(g_bazelOverlaySourceRoot, cfg, cfgSubDir);
+                    if (!physicalDir.empty() &&
+                        CompareStringOrdinal(cfgDir.c_str(), -1, physicalDir.c_str(), -1, TRUE) == CSTR_EQUAL)
+                    {
+                        reachedPhysical = true;
+                        continue;
+                    }
+                    if (dirHasVisibleLoaderSibling(
+                            cfgDir, /*enforceFilter=*/true, /*onlyMissingFromPhysical=*/reachedPhysical))
+                    {
+                        needsStaging = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!needsStaging)
+    {
+        return std::wstring();
     }
 
     const std::wstring exeStageRoot = bazelsandbox::ComputeOverlayExeStageDir(g_bazelWriteOverlayRoot);
@@ -1653,12 +1946,7 @@ std::wstring MaybeStageChildExecutableWithSiblings(
     }
 
     std::set<std::wstring> stagedLowerNames;
-    auto toLowerCopy = [](std::wstring s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        return s;
-    };
-    stagedLowerNames.insert(toLowerCopy(exeName));
+    stagedLowerNames.insert(exeLowerKey);
 
     auto stageFromDir = [&](const std::wstring& scanDir, bool enforceFilter) {
         if (scanDir.empty()) return;
@@ -1674,34 +1962,14 @@ std::wstring MaybeStageChildExecutableWithSiblings(
             if (nm[0] == L'.' && (nm[1] == L'\0' || (nm[1] == L'.' && nm[2] == L'\0'))) continue;
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
             std::wstring nameStr(nm);
+            if (!bazelsandbox::IsPreDllMainLoaderSibling(nameStr)) continue;
             const std::wstring lowerKey = toLowerCopy(nameStr);
             if (stagedLowerNames.count(lowerKey) != 0) continue;
-
-            const std::wstring srcFile = bazelsandbox::JoinDirectoryAndName(scanDir, nameStr);
-            const std::wstring virtFile = bazelsandbox::JoinDirectoryAndName(virtualDir, nameStr);
-
-            PolicyResult physPr;
-            const bool physOk = !enforceFilter
-                ? false
-                : (physPr.Initialize(srcFile.c_str()) && !physPr.IsIndeterminate());
-            PolicyResult virtPr;
-            const bool virtOk = virtPr.Initialize(virtFile.c_str()) && !virtPr.IsIndeterminate();
-
-            // Explicit `-b` block on either physical or virtual sibling always wins.
-            if ((physOk && physPr.IsExplicitlyBlocked()) ||
-                (virtOk && virtPr.IsExplicitlyBlocked()))
+            if (!evaluateLoaderSibling(scanDir, nameStr, enforceFilter))
             {
                 continue;
             }
-            if (enforceFilter)
-            {
-                const bool physAllowed = physOk && physPr.AllowRead();
-                const bool virtAllowed = isUnderCfg && virtOk && virtPr.AllowRead();
-                if (!physAllowed && !virtAllowed)
-                {
-                    continue;
-                }
-            }
+            const std::wstring srcFile = bazelsandbox::JoinDirectoryAndName(scanDir, nameStr);
             const std::wstring extDst =
                 ToExtendedWin32Path(bazelsandbox::JoinDirectoryAndName(stageTargetDir, nameStr));
             if (LinkOrCopyReadOnlySafeInHook(ToExtendedWin32Path(srcFile), extDst))
@@ -1712,10 +1980,9 @@ std::wstring MaybeStageChildExecutableWithSiblings(
         FindClose(h);
     };
 
-    const std::wstring backingDir = OverlayBackingPath(virtualDir);
-    if (!backingDir.empty())
+    if (!backingDirPlain.empty())
     {
-        stageFromDir(bazelsandbox::StripExtendedPrefixForChild(backingDir), /*enforceFilter=*/false);
+        stageFromDir(backingDirPlain, /*enforceFilter=*/false);
     }
     if (isUnderCfg)
     {

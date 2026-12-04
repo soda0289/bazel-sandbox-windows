@@ -79,12 +79,18 @@ void InitializeHandleOverlay() {
     g_initialized = true;
 }
 
-void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type) {
+void RegisterHandleOverlay(
+    HANDLE handle,
+    AccessCheckResult const& accessCheck,
+    PolicyResult const& policy,
+    HandleType type,
+    bool openedFromOverlayBacking) {
     // Allocate both the HandleOverlay object AND its std::map tree node OUTSIDE
     // g_handleOverlayLock, and release any displaced node/ref OUTSIDE the lock.
     // RtlAllocateHeap can call NtClose while holding the OS heap lock, so zero
     // heap allocations or frees may occur while holding g_handleOverlayLock.
-    HandleOverlayRef newRef = std::make_shared<HandleOverlay>(accessCheck, policy, type);
+    HandleOverlayRef newRef =
+        std::make_shared<HandleOverlay>(accessCheck, policy, type, openedFromOverlayBacking);
     HandleOverlayMap::MapType staging;
     staging.emplace(handle, std::move(newRef));
     HandleOverlayMap::NodeType newNode = staging.extract(staging.begin());
@@ -97,8 +103,14 @@ void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, 
     }
 }
 
-HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type) {
-    HandleOverlayRef newRef = std::make_shared<HandleOverlay>(accessCheck, policy, type);
+HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(
+    HANDLE handle,
+    AccessCheckResult const& accessCheck,
+    PolicyResult const& policy,
+    HandleType type,
+    bool openedFromOverlayBacking) {
+    HandleOverlayRef newRef =
+        std::make_shared<HandleOverlay>(accessCheck, policy, type, openedFromOverlayBacking);
     HandleOverlayMap::MapType staging;
     staging.emplace(handle, std::move(newRef));
     HandleOverlayMap::NodeType newNode = staging.extract(staging.begin());

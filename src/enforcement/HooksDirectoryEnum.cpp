@@ -97,16 +97,17 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
     // handle to avoid double-listing. Only when we did not already redirect to an
     // exact backing probe above.
     std::wstring overlayDirSearch;
+    bool findOpenedFromBacking = false;
     if (ShouldWriteOverlay() && findTarget == lpFileName)
     {
         const std::wstring dirVirtual(directoryPolicyResult.GetTranslatedPathWithoutTypePrefix());
         if (!dirVirtual.empty())
         {
-            std::wstring backingDir;
-            if (ResolveVirtualOnlyDirectoryToBacking(dirVirtual, backingDir))
+            std::wstring searchDir;
+            if (ResolveOverlayFindDirectory(dirVirtual, searchDir, &findOpenedFromBacking))
             {
                 wchar_t const* lastComp = canonicalizedPathIncludingFilter.GetLastComponent();
-                overlayDirSearch = JoinDirAndName(backingDir, (lastComp != nullptr && *lastComp) ? lastComp : L"*");
+                overlayDirSearch = JoinDirAndName(searchDir, (lastComp != nullptr && *lastComp) ? lastComp : L"*");
                 findTarget = overlayDirSearch.c_str();
             }
         }
@@ -284,7 +285,8 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
         else if (success && isEnumeration)
         {
             // We are returning a find handle that might return more results; mark it so that we can respond to FindNextFile on it.
-            RegisterHandleOverlay(searchHandle, directoryAccessCheck, directoryPolicyResult, HandleType::Find);
+            RegisterHandleOverlay(
+                searchHandle, directoryAccessCheck, directoryPolicyResult, HandleType::Find, findOpenedFromBacking);
 
             // Model W write-overlay (gap #1): remember the caller's wildcard on the Find
             // handle so the overlay tail appended at FindNextFile exhaustion is filtered
@@ -567,6 +569,7 @@ static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
         return nullptr;
     }
 
+    const bool openedFromBacking = IsPathInWriteOverlayBacking(dirPath);
     wstring virtualDirPath;
     if (CanonicalizeVirtualHandleFinalPath(dirPath, virtualDirPath))
     {
@@ -581,7 +584,8 @@ static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
     }
 
     AccessCheckResult allowCheck(RequestedAccess::Enumerate, ResultAction::Allow, ReportLevel::Ignore);
-    overlay = RegisterOrGetHandleOverlayIfAbsent(hFile, allowCheck, dirPolicy, HandleType::Directory);
+    overlay = RegisterOrGetHandleOverlayIfAbsent(
+        hFile, allowCheck, dirPolicy, HandleType::Directory, openedFromBacking);
     SetLastError(savedErr);
     return overlay;
 }

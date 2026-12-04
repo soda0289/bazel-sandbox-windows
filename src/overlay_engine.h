@@ -56,8 +56,13 @@ bool ResolveLowerMappedPath(
     const std::wstring& baseVirtual,
     std::wstring& lowerExtOut,
     bool* outIsDirectory = nullptr,
-    bool* outHiddenOnly = nullptr);
+    bool* outHiddenOnly = nullptr,
+    bool* outIsOrTraversesReparse = nullptr);
 bool ResolveVirtualOnlyDirectoryToBacking(const std::wstring& dirVirtual, std::wstring& backingDirOut);
+bool ResolveOverlayFindDirectory(
+    const std::wstring& dirVirtual,
+    std::wstring& searchDirOut,
+    bool* outOpenedFromBacking = nullptr);
 bool OverlayVisibleLowerExists(const PolicyResult& policyResult, bool* outIsDirectory = nullptr);
 void ListBackingChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
 void ListLowerMappedChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);

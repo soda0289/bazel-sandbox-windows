@@ -764,4 +764,21 @@ std::vector<std::wstring> ParseMappedConfigsPayload(std::wstring_view payload)
     return result;
 }
 
+bool IsPreDllMainLoaderSibling(std::wstring_view fileName) noexcept
+{
+    const size_t dot = fileName.find_last_of(L'.');
+    if (dot == std::wstring_view::npos || dot == 0 || dot + 1 >= fileName.size())
+    {
+        return false;
+    }
+    const std::wstring_view ext = fileName.substr(dot);
+    return EqualsOrdinalCi(ext, L".dll") ||
+           EqualsOrdinalCi(ext, L".manifest") ||
+           EqualsOrdinalCi(ext, L".local") ||
+           EqualsOrdinalCi(ext, L".config") ||
+           EqualsOrdinalCi(ext, L".ocx") ||
+           EqualsOrdinalCi(ext, L".drv") ||
+           EqualsOrdinalCi(ext, L".cpl");
+}
+
 }  // namespace bazelsandbox

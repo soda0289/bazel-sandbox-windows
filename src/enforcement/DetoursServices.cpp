@@ -35,8 +35,8 @@
 // Winsock detours live in a separate stdafx-free translation unit.
 #include "network_detours.h"
 
-#define BUILDXL_DETOURS_CREATE_PROCESS_RETRY_COUNT 5
-#define BUILDXL_DETOURS_MS_TO_SLEEP 10
+#define BUILDXL_DETOURS_CREATE_PROCESS_RETRY_COUNT 8
+#define BUILDXL_DETOURS_MS_TO_SLEEP 20
 
 extern "C" {
     NTSTATUS NTAPI ZwSetInformationFile(
@@ -335,7 +335,8 @@ InternalCreateDetouredProcess(
 
         if (fProcCreated == 0) // Failed
         {
-            if (GetLastError() == ERROR_ACCESS_DENIED)
+            const DWORD createErr = GetLastError();
+            if (createErr == ERROR_ACCESS_DENIED || createErr == ERROR_SHARING_VIOLATION)
             {
                 if (nRetryCount < BUILDXL_DETOURS_CREATE_PROCESS_RETRY_COUNT)
                 {

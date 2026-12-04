@@ -716,5 +716,146 @@ TEST_F(EnforceTest, MappedBatchScriptRootAndNestedRelativeSpawn) {
     EXPECT_FALSE(std::filesystem::exists(Join(ws, L"bazel-out\\cfg")));
 }
 
+TEST_F(EnforceTest, MappedDirectoryJunctionPreservesReparseSemanticsAndAvoidsDuplicateEnum) {
+    const auto ws = NewWorkspace();
+    const std::wstring sbxDir = (TempRoot() / L"sbx_cfg_junction").make_preferred().wstring();
+    const std::wstring ovDir = Join(sbxDir, L"overlay");
+    MakeDirs(ovDir);
+    const std::wstring execCfg = L"x64_windows-opt-exec";
+
+    // Mirror aspect_rules_js's pnpm virtual store layout under bazel-out\<execCfg>:
+    // real store directory `store\yargs` + subdirectory `store\yargs\lib`, linked via
+    // NTFS directory junction `runfiles\node_modules\yargs` -> `store\yargs`.
+    const std::wstring realYargs = Join(ws, L"bazel-out\\" + execCfg + L"\\bin\\store\\yargs");
+    const std::wstring realYargsLib = Join(realYargs, L"lib");
+    MakeDirs(realYargsLib);
+    WriteText(Join(realYargs, L"package.json"), "{\"name\":\"yargs\"}");
+    WriteText(Join(realYargs, L"cliui.txt"), "ok");
+    WriteText(Join(realYargsLib, L"esm.mjs"), "export default 1;");
+
+    const std::wstring realRunfilesNm =
+        Join(ws, L"bazel-out\\" + execCfg + L"\\bin\\runfiles\\node_modules");
+    MakeDirs(realRunfilesNm);
+    const std::wstring realJunction = Join(realRunfilesNm, L"yargs");
+    ASSERT_TRUE(MakeJunction(realJunction, realYargs));
+
+    const std::wstring cfgJunction =
+        Join(ws, L"bazel-out\\cfg\\bin\\runfiles\\node_modules\\yargs");
+    const std::wstring cfgJunctionLib = Join(cfgJunction, L"lib");
+    const std::wstring cfgRealYargs = Join(ws, L"bazel-out\\cfg\\bin\\store\\yargs");
+    const std::wstring cfgRealYargsLib = Join(cfgRealYargs, L"lib");
+
+    const std::vector<std::wstring> sbxArgs = {
+        L"-H",
+        L"--filter-inputs",
+        L"--write-overlay",
+        L"--stage-outputs",
+        L"--keep-overlay",
+        L"--overlay-dir", ovDir,
+        L"-W", ws,
+        L"--map-config", execCfg,
+        L"-r", ProbePath(),
+        L"-r", realYargs,
+        L"-r", realRunfilesNm,
+    };
+
+    // 1. Probing absent children inside the junction or a subdirectory traversed through
+    // the junction must return FILE_NOT_FOUND (kNotFound, not PATH_NOT_FOUND) WITHOUT
+    // materializing a plain directory at `overlay\...\yargs` that would shadow the junction!
+    EXPECT_EQ(kNotFound, RunProbeRaw(
+        sbxArgs, {L"vfs_read_errkind", Join(cfgJunction, L"absent.js")}));
+    EXPECT_EQ(kNotFound, RunProbeRaw(
+        sbxArgs, {L"vfs_read_errkind", Join(cfgJunctionLib, L"absent.mjs")}));
+    EXPECT_FALSE(std::filesystem::exists(
+        Join(ovDir, L"bazel-out\\cfg\\bin\\runfiles\\node_modules\\yargs")));
+
+    // 2. Opening with FILE_FLAG_OPEN_REPARSE_POINT (lstat / readlink) sees
+    // FILE_ATTRIBUTE_REPARSE_POINT and succeeds FSCTL_GET_REPARSE_POINT!
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_check_reparse", cfgJunction}));
+
+    // 3. Normal handle resolution (realpathSync.native / GetFinalPathNameByHandleW)
+    // follows the junction to `store\yargs` (and `store\yargs\lib`) and canonicalizes
+    // `<execCfg>` to `cfg`!
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_finalpath", cfgJunction, cfgRealYargs}));
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_finalpath", cfgJunctionLib, cfgRealYargsLib}));
+
+    // 4. All 4 directory enumeration APIs (FindFirstFileW, GetFileInformationByHandleEx,
+    // NtQueryDirectoryFile, NtQueryDirectoryFileEx) on both the junction and its
+    // subdirectory emit each entry ONCE (no duplicate splicing) without creating any
+    // backing directory in `ovDir`!
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs, {L"vfs_enum_exact", cfgJunction, L"*", L"cliui.txt;lib;package.json"}));
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs, {L"vfs_enum_exact", cfgJunctionLib, L"*", L"esm.mjs"}));
+    EXPECT_FALSE(std::filesystem::exists(
+        Join(ovDir, L"bazel-out\\cfg\\bin\\runfiles\\node_modules\\yargs")));
+}
+
+TEST_F(EnforceTest, StandaloneMappedAndScratchExesSkipUnnecessaryExeStageCopies) {
+    const auto ws = NewWorkspace();
+    const std::wstring sbxDir = (TempRoot() / L"sbx_go_no_stage").make_preferred().wstring();
+    const std::wstring ovDir = Join(sbxDir, L"overlay");
+    MakeDirs(ovDir);
+    const std::wstring execCfg = L"x64_windows-opt-exec";
+
+    // Place standalone PE `.exe` tools (with a sibling `.exe` and ZERO `.dll` files,
+    // mirroring `rules_go` GoStdlib `builder.exe` / `compile.exe` / `asm.exe`) in both
+    // lower `<execCfg>` and Layer 0 `overlay\`.
+    const std::wstring realToolDir = Join(ws, L"bazel-out\\" + execCfg + L"\\bin\\gotool");
+    CopyBinaryFile(ProbePath(), Join(realToolDir, L"builder.exe"));
+    CopyBinaryFile(ProbePath(), Join(realToolDir, L"sibling_unused.exe"));
+
+    const std::wstring ovStdlibToolDir =
+        Join(ovDir, L"bazel-out\\cfg\\bin\\stdlib\\pkg\\tool\\windows_amd64");
+    CopyBinaryFile(ProbePath(), Join(ovStdlibToolDir, L"asm.exe"));
+    CopyBinaryFile(ProbePath(), Join(ovStdlibToolDir, L"compile.exe"));
+
+    const std::wstring cfgBuilder = Join(ws, L"bazel-out\\cfg\\bin\\gotool\\builder.exe");
+    const std::wstring cfgAsm =
+        Join(ws, L"bazel-out\\cfg\\bin\\stdlib\\pkg\\tool\\windows_amd64\\asm.exe");
+
+    // 1. Root launch of mapped `cfgBuilder` succeeds, canonicalizes GetModuleFileNameW
+    // to `cfgBuilder`, and creates ZERO `exe_stage` copies!
+    EXPECT_EQ(kOk, RunSandbox({
+        L"-H",
+        L"--filter-inputs",
+        L"--write-overlay",
+        L"--stage-outputs",
+        L"--keep-overlay",
+        L"--overlay-dir", ovDir,
+        L"-W", ws,
+        L"--map-config", execCfg,
+        L"-r", Join(realToolDir, L"builder.exe"),
+        L"--",
+        cfgBuilder,
+        L"vfs_check_self_module",
+        cfgBuilder,
+    }));
+
+    // 2. Nested spawn of both lower `cfgBuilder` and upper scratch `cfgAsm` succeeds,
+    // canonicalizes GetModuleFileNameW to `bazel-out\cfg\...`, and still creates ZERO
+    // `exe_stage` directories!
+    const std::vector<std::wstring> nestedArgs = {
+        L"-H",
+        L"--filter-inputs",
+        L"--write-overlay",
+        L"--stage-outputs",
+        L"--keep-overlay",
+        L"--overlay-dir", ovDir,
+        L"-W", ws,
+        L"--map-config", execCfg,
+        L"-r", ProbePath(),
+        L"-r", Join(realToolDir, L"builder.exe"),
+        L"-w", Join(ws, L"bazel-out\\cfg\\bin\\stdlib"),
+    };
+    EXPECT_EQ(kOk, RunProbeRaw(
+        nestedArgs, {L"vfs_spawn_app", cfgBuilder, L"vfs_check_self_module", cfgBuilder, L"-"}));
+    EXPECT_EQ(kOk, RunProbeRaw(
+        nestedArgs, {L"vfs_spawn_app", cfgAsm, L"vfs_check_self_module", cfgAsm, L"-"}));
+
+    EXPECT_FALSE(std::filesystem::exists(Join(sbxDir, L"exe_stage")));
+    EXPECT_FALSE(std::filesystem::exists(ovDir + L".bzlsbx_exe_stage"));
+}
+
 }  // namespace
 }  // namespace bsx

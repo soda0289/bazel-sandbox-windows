@@ -127,4 +127,10 @@ bool TryRewriteRealConfigToCfgVirtual(
 std::wstring SerializeMappedConfigsPayload(const std::vector<std::wstring>& mappedConfigs);
 std::vector<std::wstring> ParseMappedConfigsPayload(std::wstring_view payload);
 
+// Returns true if `fileName` has an extension consulted by ntdll's pre-DllMain
+// static PE loader or SxS activation context (.dll, .manifest, .local, .config,
+// .ocx, .drv, .cpl), case-insensitively. Sibling .exe/.pdb/.obj/.a files are NOT
+// pre-DllMain loader siblings and never need hardlink/copy staging into exe_stage.
+bool IsPreDllMainLoaderSibling(std::wstring_view fileName) noexcept;
+
 }  // namespace bazelsandbox

@@ -174,5 +174,27 @@ TEST(OverlayPathsTest, IsPathUnderRootAndStripExtendedPrefixForChild)
     EXPECT_TRUE(IsPathUnderRootOrdinalCi(L"\\\\?\\UNC\\srv\\share\\ov\\sub", L"\\\\srv\\share\\ov"));
 }
 
+TEST(OverlayPathsTest, IsPreDllMainLoaderSiblingClassifiesExtensions)
+{
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"foo.dll"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"FOO.DLL"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"app.exe.manifest"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"app.exe.local"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"tool.exe.config"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"plugin.ocx"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"driver.drv"));
+    EXPECT_TRUE(IsPreDllMainLoaderSibling(L"applet.cpl"));
+
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"compile.exe"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"asm.EXE"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"tool.pdb"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"libfoo.a"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"esm.mjs"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"dll"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L".dll"));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L"foo.dll."));
+    EXPECT_FALSE(IsPreDllMainLoaderSibling(L""));
+}
+
 }  // namespace
 }  // namespace bazelsandbox

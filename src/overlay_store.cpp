@@ -480,30 +480,118 @@ std::wstring MaybeStageRootExecutableWithSiblings(
     };
 
     const std::wstring physicalDir = ParentDir(physicalToolPath);
-    if (!isUnderCfg) {
-        if (!opts.hermetic && opts.blockedFiles.empty()) {
-            return physicalToolPath;
+    const std::wstring relVirtualDir = virtualDir.substr(opts.workingDir.size());
+    const std::wstring backingDir =
+        !store.overlayRoot.empty() ? (store.overlayRoot + relVirtualDir) : std::wstring();
+    const bool imageInBacking =
+        !store.overlayRoot.empty() && IsSameOrUnder(physicalToolPath, store.overlayRoot);
+
+    auto makeLower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return s;
+    };
+    const std::wstring exeLowerKey = makeLower(exeName);
+
+    auto isLoaderSiblingVisible = [&](const std::wstring& scanDir,
+                                      const std::wstring& name,
+                                      bool checkPolicy) -> bool {
+        const std::wstring srcSibling = JoinDirectoryAndName(scanDir, name);
+        const std::wstring virtSibling = JoinDirectoryAndName(virtualDir, name);
+        if (isBlocked(srcSibling) || (isUnderCfg && isBlocked(virtSibling))) {
+            return false;
         }
-        bool hasUndeclaredOrBlockedDll = false;
+        if (!checkPolicy) {
+            return true;
+        }
+        return isUnderCfg
+            ? (isDeclaredReadable(srcSibling) || isDeclaredReadable(virtSibling))
+            : isDeclaredReadable(srcSibling);
+    };
+
+    bool needsStaging = false;
+    std::set<std::wstring> physicalVisibleSiblings;
+    {
         WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW((ToExtendedPath(physicalDir) + L"\\*.dll").c_str(), &fd);
+        HANDLE h = FindFirstFileW((ToExtendedPath(physicalDir) + L"\\*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-                std::wstring dllPath = JoinDirectoryAndName(physicalDir, fd.cFileName);
-                if (isBlocked(dllPath) || !isDeclaredReadable(dllPath)) {
-                    hasUndeclaredOrBlockedDll = true;
+                const std::wstring name = fd.cFileName;
+                if (!IsPreDllMainLoaderSibling(name)) continue;
+                const std::wstring lowerKey = makeLower(name);
+                if (lowerKey == exeLowerKey) continue;
+                if (!isLoaderSiblingVisible(physicalDir, name, /*checkPolicy=*/!imageInBacking)) {
+                    needsStaging = true;
                     break;
                 }
+                physicalVisibleSiblings.insert(lowerKey);
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
-        if (!hasUndeclaredOrBlockedDll) {
-            return physicalToolPath;
+    }
+
+    auto dirHasVisibleLoaderSibling = [&](const std::wstring& scanDir,
+                                          bool checkPolicy,
+                                          bool onlyMissingFromPhysical) -> bool {
+        if (scanDir.empty()) return false;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((ToExtendedPath(scanDir) + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool found = false;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            const std::wstring name = fd.cFileName;
+            if (!IsPreDllMainLoaderSibling(name)) continue;
+            const std::wstring lowerKey = makeLower(name);
+            if (lowerKey == exeLowerKey) continue;
+            if (onlyMissingFromPhysical && physicalVisibleSiblings.count(lowerKey) != 0) continue;
+            if (isLoaderSiblingVisible(scanDir, name, checkPolicy)) {
+                found = true;
+                break;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return found;
+    };
+
+    if (!needsStaging) {
+        if (imageInBacking) {
+            if (isUnderCfg) {
+                for (const std::wstring& cfg : opts.mappedConfigs) {
+                    const std::wstring cfgDir = BuildMappedConfigPath(opts.workingDir, cfg, cfgSubDir);
+                    if (dirHasVisibleLoaderSibling(cfgDir, /*checkPolicy=*/true, /*onlyMissingFromPhysical=*/true)) {
+                        needsStaging = true;
+                        break;
+                    }
+                }
+            } else if (dirHasVisibleLoaderSibling(virtualDir, /*checkPolicy=*/true, /*onlyMissingFromPhysical=*/true)) {
+                needsStaging = true;
+            }
+        } else {
+            if (dirHasVisibleLoaderSibling(backingDir, /*checkPolicy=*/false, /*onlyMissingFromPhysical=*/false)) {
+                needsStaging = true;
+            } else if (isUnderCfg) {
+                bool reachedPhysical = false;
+                for (const std::wstring& cfg : opts.mappedConfigs) {
+                    const std::wstring cfgDir = BuildMappedConfigPath(opts.workingDir, cfg, cfgSubDir);
+                    if (PathEqualsOrdinalIgnoreCase(cfgDir, physicalDir)) {
+                        reachedPhysical = true;
+                        continue;
+                    }
+                    if (dirHasVisibleLoaderSibling(cfgDir, /*checkPolicy=*/true, /*onlyMissingFromPhysical=*/reachedPhysical)) {
+                        needsStaging = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    std::wstring relVirtualDir = virtualDir.substr(opts.workingDir.size());
+    if (!needsStaging) {
+        return physicalToolPath;
+    }
+
     const std::wstring stageTargetDir = store.exeStageDir + L"\\0" + relVirtualDir;
     if (!EnsureDirectoryTreeExists(stageTargetDir)) {
         if (outStageFailed != nullptr) *outStageFailed = true;
@@ -517,12 +605,7 @@ std::wstring MaybeStageRootExecutableWithSiblings(
     }
 
     std::set<std::wstring> stagedLowerNames;
-    auto makeLower = [](std::wstring s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        return s;
-    };
-    stagedLowerNames.insert(makeLower(exeName));
+    stagedLowerNames.insert(exeLowerKey);
 
     auto stageVisibleSiblingsFromDir = [&](const std::wstring& scanDir, bool checkPolicy) {
         WIN32_FIND_DATAW fd{};
@@ -532,22 +615,13 @@ std::wstring MaybeStageRootExecutableWithSiblings(
             const std::wstring name = fd.cFileName;
             if (name == L"." || name == L"..") continue;
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            if (!IsPreDllMainLoaderSibling(name)) continue;
             const std::wstring lowerName = makeLower(name);
             if (stagedLowerNames.count(lowerName) != 0) continue;
-            const std::wstring srcSibling = JoinDirectoryAndName(scanDir, name);
-            const std::wstring virtSibling = JoinDirectoryAndName(virtualDir, name);
-            // Explicit `-b` block on either physical or virtual sibling always wins.
-            if (isBlocked(srcSibling) || (isUnderCfg && isBlocked(virtSibling))) {
+            if (!isLoaderSiblingVisible(scanDir, name, checkPolicy)) {
                 continue;
             }
-            if (checkPolicy) {
-                const bool allowed = isUnderCfg
-                    ? (isDeclaredReadable(srcSibling) || isDeclaredReadable(virtSibling))
-                    : isDeclaredReadable(srcSibling);
-                if (!allowed) {
-                    continue;
-                }
-            }
+            const std::wstring srcSibling = JoinDirectoryAndName(scanDir, name);
             if (LinkOrCopyFileReadOnlySafe(
                     srcSibling, JoinDirectoryAndName(stageTargetDir, name))) {
                 stagedLowerNames.insert(lowerName);
@@ -556,8 +630,8 @@ std::wstring MaybeStageRootExecutableWithSiblings(
         FindClose(h);
     };
 
-    if (!store.overlayRoot.empty()) {
-        stageVisibleSiblingsFromDir(store.overlayRoot + relVirtualDir, /*checkPolicy=*/false);
+    if (!backingDir.empty()) {
+        stageVisibleSiblingsFromDir(backingDir, /*checkPolicy=*/false);
     }
     if (isUnderCfg) {
         for (const std::wstring& cfg : opts.mappedConfigs) {

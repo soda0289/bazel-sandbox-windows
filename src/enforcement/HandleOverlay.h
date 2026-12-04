@@ -28,9 +28,14 @@ enum class HandleType {
 struct HandleOverlay {
     // Constructs a handle overlay for a handle, wrapping the creating operation's policy / access check.
     // The policy represents what operations should be allowed via operations on this handle.
-    HandleOverlay(AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type)
+    HandleOverlay(
+        AccessCheckResult const& accessCheck,
+        PolicyResult const& policy,
+        HandleType type,
+        bool openedFromOverlayBacking = false)
         : Policy(policy), AccessCheck(accessCheck), Type(type), EnumerationHasBeenReported(false),
-          OverlayEnumStarted(false), OverlayEnumCursor(0), OverlayEnumFilterSet(false) {
+          OverlayEnumStarted(false), OverlayEnumCursor(0), OverlayEnumFilterSet(false),
+          OpenedFromOverlayBacking(openedFromOverlayBacking) {
         InitializeSRWLock(&EnumLock);
     }
 
@@ -83,6 +88,11 @@ struct HandleOverlay {
     // by this pattern) is ever returned from that handle.
     std::wstring OverlayEnumFilter;
     bool OverlayEnumFilterSet;
+
+    // True when the underlying OS directory/find handle was redirected to the
+    // Layer 0 write-overlay backing store (`overlay\...`), false when it points to
+    // a real lower directory (including a reparse-point directory under `<C_k>`).
+    bool OpenedFromOverlayBacking;
 };
 
 struct HandleOverlayEnumLock {
@@ -110,10 +120,20 @@ typedef std::shared_ptr<HandleOverlay> HandleOverlayRef;
 // Creates or replaces an overlay for the given handle (intended for the time at which a handle is created).
 // The new overlays wraps the policy / access check determined for the handle so far.
 // The policy represents what operations should be allowed via operations on this handle.
-void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type);
+void RegisterHandleOverlay(
+    HANDLE handle,
+    AccessCheckResult const& accessCheck,
+    PolicyResult const& policy,
+    HandleType type,
+    bool openedFromOverlayBacking = false);
 
 // Registers a new overlay only if `handle` does not currently have one, returning the active overlay ref.
-HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type);
+HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(
+    HANDLE handle,
+    AccessCheckResult const& accessCheck,
+    PolicyResult const& policy,
+    HandleType type,
+    bool openedFromOverlayBacking = false);
 
 // Tries to look up an existing overlay for the given handle. The returned ref may wrap nullptr in the event that there was no overlay found.
 HandleOverlayRef TryLookupHandleOverlay(HANDLE handle);

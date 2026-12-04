@@ -1,6 +1,7 @@
 #include "tests/probe/probe_registry.h"
 
 #include <windows.h>
+#include <winioctl.h>
 #include <winternl.h>
 
 #include <algorithm>
@@ -494,6 +495,52 @@ int DoVfsCopyFailExists(const wchar_t* src, const wchar_t* dst) {
     return MapLastError();
 }
 
+int DoVfsCheckReparse(const wchar_t* linkPath) {
+    HANDLE h = CreateFileW(
+        linkPath,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return MapLastError();
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!GetFileInformationByHandle(h, &bhfi)) {
+        CloseHandle(h);
+        return kOtherError;
+    }
+    if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        CloseHandle(h);
+        return kOtherError;
+    }
+    alignas(8) BYTE reparseBuf[MAXIMUM_REPARSE_DATA_BUFFER_SIZE] = {};
+    DWORD bytesReturned = 0;
+    const BOOL ioctlOk = DeviceIoControl(
+        h,
+        FSCTL_GET_REPARSE_POINT,
+        nullptr,
+        0,
+        reparseBuf,
+        sizeof(reparseBuf),
+        &bytesReturned,
+        nullptr);
+    CloseHandle(h);
+    if (!ioctlOk || bytesReturned == 0) {
+        return kOtherError;
+    }
+    return kOk;
+}
+
+int DoVfsCheckSelfModule(const wchar_t* expectedModulePath) {
+    wchar_t modW[2048] = {};
+    DWORD nW = GetModuleFileNameW(nullptr, modW, ARRAYSIZE(modW));
+    if (nW == 0 || nW >= ARRAYSIZE(modW)) return kOtherError;
+    return EqualsPathCi(std::wstring(modW, nW), expectedModulePath) ? kOk : kOtherError;
+}
+
 }  // namespace
 
 void RegisterVfsProbes(ProbeRegistry& reg) {
@@ -522,6 +569,8 @@ void RegisterVfsProbes(ProbeRegistry& reg) {
                   L"vfs_move_noreplace <src> <dst>");
     reg.Register2(L"vfs_copy_fail_exists", DoVfsCopyFailExists,
                   L"vfs_copy_fail_exists <src> <dst>");
+    reg.Register1(L"vfs_check_reparse", DoVfsCheckReparse);
+    reg.Register1(L"vfs_check_self_module", DoVfsCheckSelfModule);
 }
 
 }  // namespace probe

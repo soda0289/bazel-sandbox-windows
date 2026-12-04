@@ -469,6 +469,8 @@ static NTSTATUS DetoursNtCreateFileCommon(
         return DETOURS_STATUS_ACCESS_DENIED;
     }
     const bool overlayHandled = (overlayAction != OverlayOpenAction::PassThrough);
+    const bool openedFromBacking =
+        (overlayAction == OverlayOpenAction::Redirect) && IsPathInWriteOverlayBacking(overlayBackingNt);
     NTSTATUS result = static_cast<NTSTATUS>(0);
     bool downgradedOpenIf = false;
     if (overlayAction == OverlayOpenAction::FailFileNotFound ||
@@ -698,7 +700,7 @@ static NTSTATUS DetoursNtCreateFileCommon(
     else if (hasValidHandle)
     {
         HandleType handleType = readContext.OpenedDirectory ? HandleType::Directory : HandleType::File;
-        RegisterHandleOverlay(*FileHandle, accessCheck, policyResult, handleType);
+        RegisterHandleOverlay(*FileHandle, accessCheck, policyResult, handleType, openedFromBacking);
     }
 
     ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result),

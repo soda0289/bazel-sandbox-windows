@@ -342,7 +342,9 @@ HANDLE WINAPI Detoured_CreateFileW(
     else if (handle != INVALID_HANDLE_VALUE)
     {
         HandleType handleType = readContext.OpenedDirectory ? HandleType::Directory : HandleType::File;
-        RegisterHandleOverlay(handle, accessCheck, policyResult, handleType);
+        const bool openedFromBacking =
+            (overlayAction == OverlayOpenAction::Redirect) && IsPathInWriteOverlayBacking(overlayOpenPath);
+        RegisterHandleOverlay(handle, accessCheck, policyResult, handleType, openedFromBacking);
     }
 
     if (shouldReportAccessCheck)
