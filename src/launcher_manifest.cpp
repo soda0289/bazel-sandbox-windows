@@ -66,7 +66,7 @@ bool BuildSandboxManifest(
     const std::string& dllAnsi,
     const std::wstring& reportPath,
     uint32_t reportFlags,
-    const std::wstring& writeOverlayRoot,
+    WriteOverlayStore& inOutOverlayStore,
     bool createOutputDirsOnDisk,
     ScopeDebugLogFn debugFn,
     void* debugContext,
@@ -173,13 +173,28 @@ bool BuildSandboxManifest(
     }
 
     if (opts.writeOverlay) {
-        if (!mb.AddScope(writeOverlayRoot, Policy_MaskAll, Policy_AllowAll)) {
-            errorOut = L"bad write-overlay root: " + writeOverlayRoot;
+        bool allocatedHere = false;
+        if (inOutOverlayStore.overlayRoot.empty()) {
+            inOutOverlayStore = SetupWriteOverlayRoot(
+                opts.overlayDir, opts.statsPath, opts.workingDir);
+            if (inOutOverlayStore.overlayRoot.empty() ||
+                inOutOverlayStore.cleanupWrapper.empty()) {
+                errorOut = L"cannot create write-overlay backing store";
+                return false;
+            }
+            allocatedHere = true;
+        }
+        if (!mb.AddScope(inOutOverlayStore.overlayRoot, Policy_MaskAll, Policy_AllowAll)) {
+            errorOut = L"bad write-overlay root: " + inOutOverlayStore.overlayRoot;
+            if (allocatedHere && opts.debugPath.empty()) {
+                CleanupWriteOverlay(inOutOverlayStore.cleanupWrapper);
+                inOutOverlayStore = WriteOverlayStore{};
+            }
             return false;
         }
-        mb.SetWriteOverlayRoot(writeOverlayRoot);
+        mb.SetWriteOverlayRoot(inOutOverlayStore.overlayRoot);
         mb.SetOverlaySourceRoot(opts.workingDir);
-        dbg(L"ov", writeOverlayRoot);
+        dbg(L"ov", inOutOverlayStore.overlayRoot);
         dbg(L"ovsrc", opts.workingDir);
     }
 

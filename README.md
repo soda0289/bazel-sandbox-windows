@@ -215,7 +215,7 @@ denied accesses (2 unique, 3 total):
 bazel test //...
 
 # Run pure Detours-free unit suites under MSVC AddressSanitizer:
-bazel test --config=asan_units //tests:manifest_unit //tests:overlay_paths_unit //tests:dir_enum_unit //tests:launcher_unit
+bazel test --config=asan_units //...
 
 # Run hermetic multi-language E2E suites (native C++, coreutils, MSYS2, Python, Go, Java, .NET, Node.js):
 $env:USE_BAZEL_VERSION = (Get-Content .bazelversion -Raw).Trim()

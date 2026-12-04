@@ -19,6 +19,20 @@
 namespace bazelsandbox {
 namespace {
 
+struct ScopedTempFile {
+    std::wstring path;
+    ~ScopedTempFile() {
+        if (!path.empty()) DeleteFileW(path.c_str());
+    }
+};
+
+struct ScopedTempTree {
+    std::wstring path;
+    ~ScopedTempTree() {
+        if (!path.empty()) RemoveTreeRecursive(path);
+    }
+};
+
 TEST(LauncherPathsTest, PrefixAndParentPredicatesHandleTrailingSlashesAndBoundaries) {
     EXPECT_TRUE(PathEqualsOrdinalIgnoreCase(L"C:\\ws\\repo\\", L"c:\\WS\\repo"));
     EXPECT_TRUE(PathEqualsOrdinalIgnoreCase(L"C:\\", L"c:\\"));
@@ -39,10 +53,10 @@ TEST(CliOptionsTest, ParsesFlagsResponseFilesAndRejectsInvalidCombinations) {
     // Write a temporary UTF-8 response file with BOM and CRLF lines.
     wchar_t tmpDir[MAX_PATH]{};
     ASSERT_GT(GetTempPathW(MAX_PATH, tmpDir), 0u);
-    std::wstring rspPath = std::wstring(tmpDir) + L"bzlsbx_launcher_unit_" +
-                           std::to_wstring(GetCurrentProcessId()) + L".rsp";
+    ScopedTempFile rspGuard{std::wstring(tmpDir) + L"bzlsbx_launcher_unit_" +
+                            std::to_wstring(GetCurrentProcessId()) + L".rsp"};
     {
-        std::ofstream f(rspPath.c_str(), std::ios::binary);
+        std::ofstream f(rspGuard.path.c_str(), std::ios::binary);
         const char kBomAndFlags[] =
             "\xEF\xBB\xBF-T\r\n"
             "45\r\n"
@@ -53,11 +67,10 @@ TEST(CliOptionsTest, ParsesFlagsResponseFilesAndRejectsInvalidCombinations) {
     }
 
     ParseResult res = TryParseOptions({
-        L"@" + rspPath,
+        L"@" + rspGuard.path,
         L"-W", L"C:\\Windows",
         L"--", L"cmd.exe", L"/c", L"@rsp_after_dashdash_stays_literal"
     });
-    DeleteFileW(rspPath.c_str());
 
     ASSERT_EQ(res.status, ParseStatus::Ok) << res.error;
     EXPECT_EQ(res.options.timeoutSecs, 45u);
@@ -67,6 +80,32 @@ TEST(CliOptionsTest, ParsesFlagsResponseFilesAndRejectsInvalidCombinations) {
     EXPECT_FALSE(res.options.writeOverlay);
     ASSERT_EQ(res.options.args.size(), 3u);
     EXPECT_EQ(res.options.args[2], L"@rsp_after_dashdash_stays_literal");
+
+    // Flag ordering: last flag wins between --permissive, -H, and --filter-inputs.
+    ParseResult reEnabled = TryParseOptions({
+        L"--permissive", L"--filter-inputs", L"--", L"tool.exe"
+    });
+    ASSERT_EQ(reEnabled.status, ParseStatus::Ok);
+    EXPECT_TRUE(reEnabled.options.hermetic);
+    EXPECT_TRUE(reEnabled.options.filterInputs);
+
+    ParseResult dashHAfPerms = TryParseOptions({
+        L"--permissive", L"-H", L"--", L"tool.exe"
+    });
+    ASSERT_EQ(dashHAfPerms.status, ParseStatus::Ok);
+    EXPECT_TRUE(dashHAfPerms.options.hermetic);
+    EXPECT_FALSE(dashHAfPerms.options.filterInputs);
+
+    // Invalid UTF-8 in @response file fails cleanly.
+    ScopedTempFile badUtf8Guard{std::wstring(tmpDir) + L"bzlsbx_bad_utf8_" +
+                                std::to_wstring(GetCurrentProcessId()) + L".rsp"};
+    {
+        std::ofstream f(badUtf8Guard.path.c_str(), std::ios::binary);
+        const unsigned char kInvalidUtf8[] = {0xFF, 0xFE, '\n'};
+        f.write(reinterpret_cast<const char*>(kInvalidUtf8), sizeof(kInvalidUtf8));
+    }
+    ParseResult badRsp = TryParseOptions({L"@" + badUtf8Guard.path, L"--", L"tool.exe"});
+    EXPECT_EQ(badRsp.status, ParseStatus::Error);
 
     // Mutually exclusive -N and -n.
     ParseResult badNet = TryParseOptions({L"-N", L"-n", L"--", L"tool.exe"});
@@ -215,21 +254,25 @@ TEST(OverlayStoreTest, SetupAndRemoveTreeRecursiveHandlesReadOnlyFilesAndNestedD
     while (tmpRoot.size() > 3 && tmpRoot.back() == L'\\') {
         tmpRoot.pop_back();
     }
-    const std::wstring base = tmpRoot + L"\\bzlsbx_rm_unit_" +
-                              std::to_wstring(GetCurrentProcessId());
-    RemoveTreeRecursive(base);
+    ScopedTempTree baseGuard{tmpRoot + L"\\bzlsbx_rm_unit_" +
+                             std::to_wstring(GetCurrentProcessId())};
+    RemoveTreeRecursive(baseGuard.path);
 
-    const std::wstring fakeWorkingDir = tmpRoot + L"\\bzlsbx_fake_ws_" +
-                                        std::to_wstring(GetCurrentProcessId());
-    ASSERT_TRUE(CreateDirectoryW(fakeWorkingDir.c_str(), nullptr) ||
+    ScopedTempTree wsGuard{tmpRoot + L"\\bzlsbx_fake_ws_" +
+                           std::to_wstring(GetCurrentProcessId())};
+    RemoveTreeRecursive(wsGuard.path);
+    ASSERT_TRUE(CreateDirectoryW(wsGuard.path.c_str(), nullptr) ||
                 GetLastError() == ERROR_ALREADY_EXISTS);
 
-    WriteOverlayStore store = SetupWriteOverlayRoot(base, L"", fakeWorkingDir);
+    WriteOverlayStore store = SetupWriteOverlayRoot(baseGuard.path, L"", wsGuard.path);
     ASSERT_FALSE(store.overlayRoot.empty());
     ASSERT_FALSE(store.cleanupWrapper.empty());
     EXPECT_TRUE(IsNonReparseDirectory(store.overlayRoot));
 
-    const std::wstring roFile = store.overlayRoot + L"\\readonly.txt";
+    const std::wstring nestedDir = store.overlayRoot + L"\\nested_a\\nested_b";
+    ASSERT_TRUE(CreateDirectoryW((store.overlayRoot + L"\\nested_a").c_str(), nullptr));
+    ASSERT_TRUE(CreateDirectoryW(nestedDir.c_str(), nullptr));
+    const std::wstring roFile = nestedDir + L"\\readonly.txt";
     {
         HANDLE h = CreateFileW(roFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_READONLY, nullptr);
@@ -240,9 +283,52 @@ TEST(OverlayStoreTest, SetupAndRemoveTreeRecursiveHandlesReadOnlyFilesAndNestedD
     CleanupWriteOverlay(store.cleanupWrapper);
     EXPECT_EQ(GetFileAttributesW(store.cleanupWrapper.c_str()), INVALID_FILE_ATTRIBUTES);
 
-    RemoveTreeRecursive(base);
-    RemoveTreeRecursive(fakeWorkingDir);
-    EXPECT_EQ(GetFileAttributesW(base.c_str()), INVALID_FILE_ATTRIBUTES);
+    RemoveTreeRecursive(baseGuard.path);
+    EXPECT_EQ(GetFileAttributesW(baseGuard.path.c_str()), INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(LauncherManifestTest, CreatesOutputParentsBeforeAllocatingOverlayDirUnderUncreatedOutputParent) {
+    wchar_t tmpBuf[MAX_PATH]{};
+    ASSERT_GT(GetTempPathW(MAX_PATH, tmpBuf), 0u);
+    std::wstring tmpRoot = ToAbsoluteOrDie(tmpBuf);
+    while (tmpRoot.size() > 3 && tmpRoot.back() == L'\\') {
+        tmpRoot.pop_back();
+    }
+    ScopedTempTree wsGuard{tmpRoot + L"\\bzlsbx_manifest_order_" +
+                           std::to_wstring(GetCurrentProcessId())};
+    RemoveTreeRecursive(wsGuard.path);
+    ASSERT_TRUE(CreateDirectoryW(wsGuard.path.c_str(), nullptr));
+
+    LauncherOptions opts;
+    opts.workingDir = wsGuard.path;
+    opts.writableFiles = {wsGuard.path + L"\\out\\result.obj"};
+    opts.overlayDir = wsGuard.path + L"\\out\\scratch";
+    opts.writeOverlay = true;
+
+    // 1. Invalid -r scope fails BEFORE allocating the overlay directory on disk.
+    LauncherOptions badOpts = opts;
+    badOpts.readonlyFiles = {L"\\\\?\\"};
+    WriteOverlayStore badStore;
+    std::vector<uint8_t> badManifest;
+    std::wstring badErr;
+    EXPECT_FALSE(BuildSandboxManifest(
+        badOpts, L"C:\\Windows\\System32\\cmd.exe", "C:\\fake\\DetoursServices.dll",
+        L"", 0, badStore, /*createOutputDirsOnDisk=*/true, nullptr, nullptr,
+        badManifest, badErr));
+    EXPECT_TRUE(badStore.overlayRoot.empty());
+    EXPECT_EQ(GetFileAttributesW((wsGuard.path + L"\\out").c_str()), INVALID_FILE_ATTRIBUTES);
+
+    // 2. Valid invocation creates <ws>\out first, then allocates <ws>\out\scratch\bzlsbx-...
+    WriteOverlayStore store;
+    std::vector<uint8_t> manifest;
+    std::wstring err;
+    ASSERT_TRUE(BuildSandboxManifest(
+        opts, L"C:\\Windows\\System32\\cmd.exe", "C:\\fake\\DetoursServices.dll",
+        L"", 0, store, /*createOutputDirsOnDisk=*/true, nullptr, nullptr,
+        manifest, err)) << err;
+    EXPECT_FALSE(store.overlayRoot.empty());
+    EXPECT_TRUE(IsNonReparseDirectory(store.overlayRoot));
+    CleanupWriteOverlay(store.cleanupWrapper);
 }
 
 }  // namespace

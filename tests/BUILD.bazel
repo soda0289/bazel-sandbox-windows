@@ -96,6 +96,7 @@ cc_test(
     srcs = ["manifest_builder_test.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+    tags = ["unit"],
     deps = ["//:manifest_builder"],
 )
 
@@ -105,6 +106,7 @@ cc_test(
     srcs = ["overlay_paths_test.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+    tags = ["unit"],
     deps = [
         "//:overlay_paths",
         "@googletest//:gtest_main",
@@ -117,6 +119,7 @@ cc_test(
     srcs = ["dir_enum_records_test.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+    tags = ["unit"],
     deps = [
         "//:dir_enum_records",
         "@googletest//:gtest_main",
@@ -129,6 +132,7 @@ cc_test(
     srcs = ["launcher_unit_test.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+    tags = ["unit"],
     deps = [
         "//:launcher_core",
         "@googletest//:gtest_main",

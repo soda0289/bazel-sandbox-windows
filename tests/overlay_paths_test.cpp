@@ -135,6 +135,16 @@ TEST(OverlayPathsTest, IsPathUnderRootAndStripExtendedPrefixForChild)
     EXPECT_EQ(StripExtendedPrefixForChild(deep), deep);
 
     EXPECT_EQ(JoinDirectoryAndName(L"C:\\dir\\\\", L"child.txt"), L"C:\\dir\\child.txt");
+
+    // Drive-root source root and UNC reverse mapping / containment edge cases.
+    EXPECT_EQ(
+        MapVirtualToOverlayBacking(L"D:\\sub\\a.txt", L"D:\\", L"C:\\Temp\\ov"),
+        L"\\\\?\\C:\\Temp\\ov\\sub\\a.txt");
+    std::wstring uncOut;
+    ASSERT_TRUE(ReverseMapOverlayBackingToVirtual(
+        L"\\\\?\\UNC\\srv\\share\\ov\\dir\\f.txt", L"D:\\ws", L"\\\\srv\\share\\ov", uncOut));
+    EXPECT_EQ(uncOut, L"\\\\?\\D:\\ws\\dir\\f.txt");
+    EXPECT_TRUE(IsPathUnderRootOrdinalCi(L"\\\\?\\UNC\\srv\\share\\ov\\sub", L"\\\\srv\\share\\ov"));
 }
 
 }  // namespace

@@ -125,21 +125,11 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     WriteOverlayStore overlayStore;
-    if (o.writeOverlay) {
-        overlayStore = SetupWriteOverlayRoot(o.overlayDir, o.statsPath, o.workingDir);
-        if (overlayStore.overlayRoot.empty() || overlayStore.cleanupWrapper.empty()) {
-            LauncherDie(L"cannot create write-overlay backing store");
-        }
-    }
-
     std::vector<uint8_t> manifest;
     std::wstring manifestErr;
     if (!BuildSandboxManifest(
-            o, toolPath, dllAnsi, reportPath, reportFlags, overlayStore.overlayRoot,
+            o, toolPath, dllAnsi, reportPath, reportFlags, overlayStore,
             /*createOutputDirsOnDisk=*/true, &LogScopeLine, dbgFp, manifest, manifestErr)) {
-        if (o.writeOverlay && o.debugPath.empty()) {
-            CleanupWriteOverlay(overlayStore.cleanupWrapper);
-        }
         LauncherDie(manifestErr);
     }
     dline(L"manifest bytes: " + std::to_wstring(manifest.size()));

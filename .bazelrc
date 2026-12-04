@@ -43,13 +43,15 @@ test --test_output=errors
 test --local_test_jobs=1
 
 # AddressSanitizer config for pure in-process unit test targets ONLY:
-#   bazel test --config=asan_units //tests:manifest_unit //tests:overlay_paths_unit //tests:dir_enum_unit //tests:launcher_unit
-# Do NOT apply --config=asan_units to DetoursServices.dll or enforce_* targets:
-# MSVC ASan runtime interceptors conflict with Detours syscall hooking in injected children.
+#   bazel test --config=asan_units //...
+# Filtered to targets tagged "unit" (with --build_tests_only) so DetoursServices.dll
+# and enforce_* targets are never instrumented with MSVC ASan interceptors.
 build:asan_units --compilation_mode=opt
 build:asan_units --copt=/fsanitize=address
 build:asan_units --copt=/Z7
 build:asan_units --linkopt=/DEBUG
 build:asan_units --linkopt=/INCREMENTAL:NO
+test:asan_units --build_tests_only
+test:asan_units --test_tag_filters=unit
 test:asan_units --test_env=PATH
 

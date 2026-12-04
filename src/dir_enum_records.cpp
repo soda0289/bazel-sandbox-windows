@@ -284,7 +284,9 @@ uint32_t EmitSyntheticDirectoryRecords(
             std::memcpy(rec + nameOff, nm.data(), nameBytes);
         }
 
-        if (queryMetadata != nullptr)
+        // FileNamesInformation (class 12) has no attribute/timestamp/size/FileId fields;
+        // skip the metadata callback so name-only enumeration avoids per-entry stat I/O.
+        if (queryMetadata != nullptr && infoClass != 12)
         {
             SyntheticDirEntryMetadata meta{};
             queryMetadata(metadataContext, nm, meta);

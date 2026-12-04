@@ -119,15 +119,30 @@ bool AllowSetPredicate(void* ctx, const wchar_t* name, size_t chars)
     return allowed->count(std::wstring(name, chars)) > 0;
 }
 
-TEST(DirEnumRecordsTest, LayoutTableCoversAllEightInfoClasses)
+TEST(DirEnumRecordsTest, LayoutTableMatchesIndependentNtSpecificationOracle)
 {
-    const uint32_t kSupported[] = {1, 2, 3, 12, 37, 38, 60, 63};
-    for (uint32_t cls : kSupported)
+    struct ExpectedLayout {
+        uint32_t infoClass;
+        uint32_t expectedLenOff;
+        uint32_t expectedNameOff;
+    };
+    const ExpectedLayout kOracle[] = {
+        {1,  60,  64},  // FILE_DIRECTORY_INFORMATION
+        {2,  60,  68},  // FILE_FULL_DIR_INFORMATION
+        {3,  60,  94},  // FILE_BOTH_DIR_INFORMATION
+        {12,  8,  12},  // FILE_NAMES_INFORMATION
+        {37, 60, 104},  // FILE_ID_BOTH_DIR_INFORMATION
+        {38, 60,  80},  // FILE_ID_FULL_DIR_INFORMATION
+        {60, 60,  88},  // FILE_ID_EXTD_DIR_INFORMATION
+        {63, 60, 114},  // FILE_ID_EXTD_BOTH_DIR_INFORMATION
+    };
+    for (const auto& e : kOracle)
     {
         uint32_t lenOff = 0;
         uint32_t nameOff = 0;
-        EXPECT_TRUE(TryGetDirInfoLayout(cls, lenOff, nameOff)) << "class " << cls;
-        EXPECT_GT(nameOff, lenOff);
+        ASSERT_TRUE(TryGetDirInfoLayout(e.infoClass, lenOff, nameOff)) << "class " << e.infoClass;
+        EXPECT_EQ(lenOff, e.expectedLenOff) << "class " << e.infoClass;
+        EXPECT_EQ(nameOff, e.expectedNameOff) << "class " << e.infoClass;
     }
     uint32_t lenOff = 0;
     uint32_t nameOff = 0;
@@ -171,6 +186,18 @@ TEST(DirEnumRecordsTest, CompactsAcrossAllSupportedClassesIncludingLeadingDrop)
         EXPECT_EQ(parsed[1].offset % 8u, 0u);
         EXPECT_EQ(parsed[1].name, L"declared_long_name.cpp");
         EXPECT_EQ(parsed[1].fileIndex, 0x103u);
+
+        // Final record must terminate with NextEntryOffset == 0 and exact unpadded end length.
+        uint32_t finalNext = 999;
+        std::memcpy(&finalNext, buf.data() + parsed[1].offset, sizeof(finalNext));
+        EXPECT_EQ(finalNext, 0u) << "class " << cls;
+        uint32_t lenOff = 0;
+        uint32_t nameOff = 0;
+        ASSERT_TRUE(TryGetDirInfoLayout(cls, lenOff, nameOff));
+        EXPECT_EQ(
+            compactedBytes,
+            parsed[1].offset + nameOff +
+                static_cast<uint32_t>(parsed[1].name.size() * sizeof(wchar_t)));
     }
 }
 
@@ -279,6 +306,52 @@ TEST(DirEnumRecordsTest, EmitSyntheticRecordsPaginatesSmallBuffersAndWritesMetad
         buf.data(), static_cast<uint32_t>(buf.size()), 37, /*singleEntry=*/false,
         names, cursor, filterTxtOrDir, nullptr, fillMeta, nullptr);
     EXPECT_EQ(written3, 0u);
+}
+
+TEST(DirEnumRecordsTest, EmitSyntheticRecordsRespectsSingleEntryBufferUnderflowAndSkipsClass12Metadata)
+{
+    const std::vector<std::wstring> names = {L"one.txt", L"two.txt"};
+    int metaCalls = 0;
+    auto countMeta = +[](void* ctx, const std::wstring&, SyntheticDirEntryMetadata& m) {
+        ++(*static_cast<int*>(ctx));
+        m.hasAttributes = true;
+    };
+
+    // Buffer too small for a single record -> returns 0 without advancing cursor.
+    std::vector<uint8_t> tiny(16, 0);
+    size_t cursor = 0;
+    EXPECT_EQ(
+        EmitSyntheticDirectoryRecords(
+            tiny.data(), static_cast<uint32_t>(tiny.size()), 12, /*singleEntry=*/false,
+            names, cursor, nullptr, nullptr, countMeta, &metaCalls),
+        0u);
+    EXPECT_EQ(cursor, 0u);
+    EXPECT_EQ(metaCalls, 0);
+
+    // Class 12 (FileNamesInformation) with singleEntry=true emits exactly one entry
+    // and never invokes the metadata callback.
+    std::vector<uint8_t> buf(256, 0xAB);
+    const uint32_t written = EmitSyntheticDirectoryRecords(
+        buf.data(), static_cast<uint32_t>(buf.size()), 12, /*singleEntry=*/true,
+        names, cursor, nullptr, nullptr, countMeta, &metaCalls);
+    EXPECT_EQ(written, 12u + 14u);
+    EXPECT_EQ(cursor, 1u);
+    EXPECT_EQ(metaCalls, 0);
+
+    // Malformed NextEntryOffset smaller than header size must terminate without looping.
+    std::vector<uint8_t> selfLoop(32, 0);
+    const uint32_t badDelta = 4;  // < nameOff (12)
+    const uint32_t nameBytes = 6;
+    std::memcpy(selfLoop.data(), &badDelta, sizeof(badDelta));
+    std::memcpy(selfLoop.data() + 8, &nameBytes, sizeof(nameBytes));
+    std::memcpy(selfLoop.data() + 12, L"abc", 6);
+    const std::set<std::wstring> allowed = {L"abc"};
+    uint32_t compacted = 0;
+    EXPECT_EQ(
+        CompactDirectoryRecords(
+            selfLoop.data(), 12, static_cast<uint32_t>(selfLoop.size()),
+            &AllowSetPredicate, const_cast<std::set<std::wstring>*>(&allowed), &compacted),
+        1u);
 }
 
 }  // namespace
