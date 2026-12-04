@@ -82,7 +82,8 @@ OverlayOpenAction ResolveOverlayOpen(
     DWORD dwDesiredAccess,
     DWORD dwCreationDisposition,
     std::wstring& backingOut,
-    DWORD* failErrorOut = nullptr);
+    DWORD* failErrorOut = nullptr,
+    bool* constrainMaxAllowedOut = nullptr);
 std::wstring ResolveOverlayOpenPath(const PolicyResult& policyResult, DWORD dwDesiredAccess, DWORD dwCreationDisposition);
 // Strips a leading \\?\ extended-length prefix from an overlay backing path so it can be
 // handed to a CHILD process (as its image path or working directory). The \\?\ form is

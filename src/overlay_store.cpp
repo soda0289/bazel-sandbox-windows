@@ -495,18 +495,52 @@ std::wstring MaybeStageRootExecutableWithSiblings(
 
     auto isLoaderSiblingVisible = [&](const std::wstring& scanDir,
                                       const std::wstring& name,
+                                      DWORD fileAttrs,
                                       bool checkPolicy) -> bool {
         const std::wstring srcSibling = JoinDirectoryAndName(scanDir, name);
         const std::wstring virtSibling = JoinDirectoryAndName(virtualDir, name);
         if (isBlocked(srcSibling) || (isUnderCfg && isBlocked(virtSibling))) {
             return false;
         }
+        bool reparseTargetDeclared = false;
+        if ((fileAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            HANDLE hLink = CreateFileW(
+                ToExtendedPath(srcSibling).c_str(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                nullptr);
+            if (hLink != INVALID_HANDLE_VALUE) {
+                wchar_t targetBuf[MAX_PATH + 1];
+                std::wstring resolvedTarget;
+                DWORD n = GetFinalPathNameByHandleW(
+                    hLink, targetBuf, MAX_PATH + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                if (n > 0 && n <= MAX_PATH) {
+                    resolvedTarget.assign(targetBuf, n);
+                } else if (n > MAX_PATH) {
+                    resolvedTarget.assign(n, L'\0');
+                    DWORD n2 = GetFinalPathNameByHandleW(
+                        hLink, &resolvedTarget[0], n, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                    if (n2 > 0 && n2 < n) resolvedTarget.resize(n2);
+                    else resolvedTarget.clear();
+                }
+                CloseHandle(hLink);
+                if (!resolvedTarget.empty()) {
+                    if (isBlocked(resolvedTarget)) {
+                        return false;
+                    }
+                    reparseTargetDeclared = isDeclaredReadable(resolvedTarget);
+                }
+            }
+        }
         if (!checkPolicy) {
             return true;
         }
         return isUnderCfg
-            ? (isDeclaredReadable(srcSibling) || isDeclaredReadable(virtSibling))
-            : isDeclaredReadable(srcSibling);
+            ? (isDeclaredReadable(srcSibling) || isDeclaredReadable(virtSibling) || reparseTargetDeclared)
+            : (isDeclaredReadable(srcSibling) || reparseTargetDeclared);
     };
 
     bool needsStaging = false;
@@ -521,7 +555,7 @@ std::wstring MaybeStageRootExecutableWithSiblings(
                 if (!IsPreDllMainLoaderSibling(name)) continue;
                 const std::wstring lowerKey = makeLower(name);
                 if (lowerKey == exeLowerKey) continue;
-                if (!isLoaderSiblingVisible(physicalDir, name, /*checkPolicy=*/!imageInBacking)) {
+                if (!isLoaderSiblingVisible(physicalDir, name, fd.dwFileAttributes, /*checkPolicy=*/!imageInBacking)) {
                     needsStaging = true;
                     break;
                 }
@@ -546,7 +580,7 @@ std::wstring MaybeStageRootExecutableWithSiblings(
             const std::wstring lowerKey = makeLower(name);
             if (lowerKey == exeLowerKey) continue;
             if (onlyMissingFromPhysical && physicalVisibleSiblings.count(lowerKey) != 0) continue;
-            if (isLoaderSiblingVisible(scanDir, name, checkPolicy)) {
+            if (isLoaderSiblingVisible(scanDir, name, fd.dwFileAttributes, checkPolicy)) {
                 found = true;
                 break;
             }
@@ -618,7 +652,7 @@ std::wstring MaybeStageRootExecutableWithSiblings(
             if (!IsPreDllMainLoaderSibling(name)) continue;
             const std::wstring lowerName = makeLower(name);
             if (stagedLowerNames.count(lowerName) != 0) continue;
-            if (!isLoaderSiblingVisible(scanDir, name, checkPolicy)) {
+            if (!isLoaderSiblingVisible(scanDir, name, fd.dwFileAttributes, checkPolicy)) {
                 continue;
             }
             const std::wstring srcSibling = JoinDirectoryAndName(scanDir, name);

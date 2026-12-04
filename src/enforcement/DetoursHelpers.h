@@ -79,6 +79,7 @@ bool GetSpecialCaseRulesForWindows(
 bool WantsWriteAccess(DWORD access);
 bool WantsReadAccess(DWORD access);
 bool WantsProbeOnlyAccess(DWORD access);
+DWORD ConstrainMaximumAllowedForReadOnlyOpen(DWORD access);
 
 bool PathContainsWildcard(LPCWSTR path);
 

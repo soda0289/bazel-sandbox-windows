@@ -12,9 +12,15 @@
 // Verbs are grouped by domain in tests/probe/probe_*.cpp and explicitly
 // registered here so MSVC static linking never drops an object file.
 
+#include <cwchar>
+
 #include "tests/probe/probe_registry.h"
+#include "tests/probe/probe_support.h"
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc >= 2 && std::wcscmp(argv[argc - 1], L"--unquoted-noop-ok") == 0) {
+        return probe::kOk;
+    }
     probe::ProbeRegistry reg;
     probe::RegisterFilesystemProbes(reg);
     probe::RegisterEnumerationProbes(reg);

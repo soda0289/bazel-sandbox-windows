@@ -459,8 +459,15 @@ static NTSTATUS DetoursNtCreateFileCommon(
     OBJECT_ATTRIBUTES overlayObjectAttributes;
     std::wstring overlayBackingNt;
     DWORD overlayFailError = ERROR_SUCCESS;
+    bool overlayConstrainMaxAllowed = false;
     const OverlayOpenAction overlayAction =
-        ResolveOverlayOpen(policyResult, DesiredAccess, win32Disposition, overlayBackingNt, &overlayFailError);
+        ResolveOverlayOpen(
+            policyResult,
+            DesiredAccess,
+            win32Disposition,
+            overlayBackingNt,
+            &overlayFailError,
+            &overlayConstrainMaxAllowed);
     if (overlayAction == OverlayOpenAction::FailAccessDenied)
     {
         AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
@@ -551,6 +558,22 @@ static NTSTATUS DetoursNtCreateFileCommon(
 
         // Close TOCTOU on read-only paths: if FILE_OPEN_IF bypassed create/write checks
         // solely because the target existed at probe time, pass FILE_OPEN to the kernel.
+        if ((desiredAccess & MAXIMUM_ALLOWED) != 0 &&
+            (overlayConstrainMaxAllowed || !openedFromBacking))
+        {
+            DWORD savedErr = GetLastError();
+            const bool mustConstrain =
+                overlayConstrainMaxAllowed ||
+                (overlayAction == OverlayOpenAction::Redirect) ||
+                (overlayAction == OverlayOpenAction::PassThrough && ShouldRedirectToOverlay(policyResult)) ||
+                policyResult.CheckWriteAccess().ShouldDenyAccess();
+            SetLastError(savedErr);
+            if (mustConstrain)
+            {
+                desiredAccess = ConstrainMaximumAllowedForReadOnlyOpen(desiredAccess);
+            }
+        }
+
         ULONG effectiveCreateDisposition = CreateDisposition;
         if (CreateDisposition == FILE_OPEN_IF &&
             !WantsWriteAccess(opContext.DesiredAccess))

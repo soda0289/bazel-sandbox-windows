@@ -135,7 +135,7 @@ bool WantsWriteAccess(DWORD access)
 
 bool WantsReadAccess(DWORD access)
 {
-    return (access & (GENERIC_READ | FILE_READ_DATA)) != 0;
+    return (access & (GENERIC_READ | FILE_READ_DATA | MAXIMUM_ALLOWED)) != 0;
 }
 
 bool WantsProbeOnlyAccess(DWORD access)
@@ -143,6 +143,15 @@ bool WantsProbeOnlyAccess(DWORD access)
     return !WantsReadAccess(access)
         && !WantsWriteAccess(access)
         && (access == 0 || (access & (FILE_READ_ATTRIBUTES | FILE_READ_EA)) != 0);
+}
+
+DWORD ConstrainMaximumAllowedForReadOnlyOpen(DWORD access)
+{
+    if ((access & MAXIMUM_ALLOWED) == 0)
+    {
+        return access;
+    }
+    return (access & ~static_cast<DWORD>(MAXIMUM_ALLOWED)) | GENERIC_READ;
 }
 
 /* Indicates if a path contains a wildcard that may be interpreted by FindFirstFile / FindFirstFileEx. */
@@ -695,7 +704,8 @@ CanonicalizedPath GetImagePath(_In_opt_ LPCWSTR lpApplicationName, _In_opt_ LPWS
             CanonicalizedPath imagePath;
             applicationNamePath.append(start, length);
 
-            if (GetRootLength(applicationNamePath.c_str()) > 0)
+            if (GetRootLength(applicationNamePath.c_str()) > 0 ||
+                wcspbrk(applicationNamePath.c_str(), L"\\/") != nullptr)
             {
                 if (TryFindImagePath(applicationNamePath, imagePath))
                 {
@@ -704,7 +714,7 @@ CanonicalizedPath GetImagePath(_In_opt_ LPCWSTR lpApplicationName, _In_opt_ LPWS
             }
             else
             {
-                // For non-rooted path, check path existence using SearchFullPath.
+                // For bare names (e.g. "cmd.exe args"), check path existence using SearchFullPath.
                 imagePath = GetCanonicalizedApplicationPath(applicationNamePath.c_str());
                 if (!imagePath.IsNull())
                 {

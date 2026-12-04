@@ -495,7 +495,18 @@ int DoVfsCopyFailExists(const wchar_t* src, const wchar_t* dst) {
     return MapLastError();
 }
 
-int DoVfsCheckReparse(const wchar_t* linkPath) {
+struct MountPointReparseView {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    USHORT SubstituteNameOffset;
+    USHORT SubstituteNameLength;
+    USHORT PrintNameOffset;
+    USHORT PrintNameLength;
+    WCHAR PathBuffer[1];
+};
+
+int DoVfsCheckReparse(const wchar_t* linkPath, const wchar_t* expectedTarget) {
     HANDLE h = CreateFileW(
         linkPath,
         0,
@@ -528,10 +539,116 @@ int DoVfsCheckReparse(const wchar_t* linkPath) {
         &bytesReturned,
         nullptr);
     CloseHandle(h);
-    if (!ioctlOk || bytesReturned == 0) {
+    if (!ioctlOk || bytesReturned < FIELD_OFFSET(MountPointReparseView, PathBuffer)) {
+        return kOtherError;
+    }
+    const auto* hdr = reinterpret_cast<const MountPointReparseView*>(reparseBuf);
+    if (hdr->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+        return kOtherError;
+    }
+    const size_t pathBytes =
+        bytesReturned - static_cast<size_t>(FIELD_OFFSET(MountPointReparseView, PathBuffer));
+    if (static_cast<size_t>(hdr->SubstituteNameOffset) + hdr->SubstituteNameLength > pathBytes ||
+        static_cast<size_t>(hdr->PrintNameOffset) + hdr->PrintNameLength > pathBytes) {
+        return kOtherError;
+    }
+    std::wstring sub(
+        hdr->PathBuffer + (hdr->SubstituteNameOffset / sizeof(wchar_t)),
+        hdr->SubstituteNameLength / sizeof(wchar_t));
+    std::wstring prt(
+        hdr->PathBuffer + (hdr->PrintNameOffset / sizeof(wchar_t)),
+        hdr->PrintNameLength / sizeof(wchar_t));
+    if (sub.rfind(L"\\??\\", 0) != 0) {
+        return kOtherError;
+    }
+    sub.erase(0, 4);
+    if (!EqualsPathCi(sub, expectedTarget)) {
+        return kOtherError;
+    }
+    if (!prt.empty()) {
+        if (prt.rfind(L"\\??\\", 0) == 0) prt.erase(0, 4);
+        if (!EqualsPathCi(prt, expectedTarget)) {
+            return kOtherError;
+        }
+    }
+    return kOk;
+}
+
+int DoVfsMaxAllowedRo(const wchar_t* path) {
+    HANDLE h = CreateFileW(
+        path,
+        MAXIMUM_ALLOWED,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return MapLastError();
+    }
+    const FILETIME ft{1u, 1u};
+    const BOOL timeOk = SetFileTime(h, nullptr, nullptr, &ft);
+    const DWORD timeErr = GetLastError();
+    FILE_DISPOSITION_INFO disp{TRUE};
+    const BOOL delOk = SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp));
+    const DWORD delErr = GetLastError();
+    CloseHandle(h);
+    if (timeOk || timeErr != ERROR_ACCESS_DENIED || delOk || delErr != ERROR_ACCESS_DENIED) {
+        return kOtherError;
+    }
+
+    // Also verify NtCreateFile(MAXIMUM_ALLOWED | SYNCHRONIZE) constrains write rights.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto ntCreate = reinterpret_cast<NtCreateFileFn>(GetProcAddress(ntdll, "NtCreateFile"));
+    if (ntCreate == nullptr) return kOtherError;
+    std::wstring ntPath = L"\\??\\" + std::wstring(path);
+    UNICODE_STRING ustr{};
+    ustr.Buffer = ntPath.data();
+    ustr.Length = static_cast<USHORT>(ntPath.size() * sizeof(wchar_t));
+    ustr.MaximumLength = static_cast<USHORT>((ntPath.size() + 1) * sizeof(wchar_t));
+    OBJECT_ATTRIBUTES oa{};
+    InitializeObjectAttributes(&oa, &ustr, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+    IO_STATUS_BLOCK iosb{};
+    HANDLE ntH = INVALID_HANDLE_VALUE;
+    const NTSTATUS st = ntCreate(
+        &ntH,
+        MAXIMUM_ALLOWED | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        nullptr,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        1 /* FILE_OPEN */,
+        FILE_SYNCHRONOUS_IO_NONALERT | 0x00200000 /* FILE_OPEN_REPARSE_POINT */,
+        nullptr,
+        0);
+    if (st < 0 || ntH == INVALID_HANDLE_VALUE) {
+        return kOtherError;
+    }
+    const BOOL ntTimeOk = SetFileTime(ntH, nullptr, nullptr, &ft);
+    const DWORD ntTimeErr = GetLastError();
+    CloseHandle(ntH);
+    if (ntTimeOk || ntTimeErr != ERROR_ACCESS_DENIED) {
         return kOtherError;
     }
     return kOk;
+}
+
+int DoVfsSpawnUnquoted(const wchar_t* rawCmdLine) {
+    std::wstring cmd(rawCmdLine);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(
+            nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return MapLastError();
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = kOtherError;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exitCode);
 }
 
 int DoVfsCheckSelfModule(const wchar_t* expectedModulePath) {
@@ -569,7 +686,10 @@ void RegisterVfsProbes(ProbeRegistry& reg) {
                   L"vfs_move_noreplace <src> <dst>");
     reg.Register2(L"vfs_copy_fail_exists", DoVfsCopyFailExists,
                   L"vfs_copy_fail_exists <src> <dst>");
-    reg.Register1(L"vfs_check_reparse", DoVfsCheckReparse);
+    reg.Register2(L"vfs_check_reparse", DoVfsCheckReparse,
+                  L"vfs_check_reparse <linkPath> <expectedTarget>");
+    reg.Register1(L"vfs_max_allowed_ro", DoVfsMaxAllowedRo);
+    reg.Register1(L"vfs_spawn_unquoted", DoVfsSpawnUnquoted);
     reg.Register1(L"vfs_check_self_module", DoVfsCheckSelfModule);
 }
 

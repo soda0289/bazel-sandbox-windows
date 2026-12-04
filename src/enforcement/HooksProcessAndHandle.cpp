@@ -923,12 +923,157 @@ BOOL WINAPI Detoured_CreatePipe(
     return Real_CreatePipe(hReadPipe, hWritePipe, lpPipeAttributes, nSize);
 }
 
+#ifndef SYMLINK_FLAG_RELATIVE
+#define SYMLINK_FLAG_RELATIVE 0x00000001
+#endif
+
+static BOOL MaybeTranslateReparseDataBuffer(
+    _Inout_updates_bytes_(nOutBufferSize) LPVOID lpOutBuffer,
+    _In_ DWORD nOutBufferSize,
+    _Inout_opt_ LPDWORD lpBytesReturned,
+    _In_ DWORD rawBytesReturned)
+{
+    const size_t availBytes = (std::min<size_t>)(rawBytesReturned, nOutBufferSize);
+    const size_t genericHdrBytes = FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer);
+    if (availBytes < genericHdrBytes)
+    {
+        return TRUE;
+    }
+
+    auto* rdb = static_cast<PREPARSE_DATA_BUFFER>(lpOutBuffer);
+    const ULONG tag = rdb->ReparseTag;
+    size_t pathBufOffset = 0;
+    USHORT subOff = 0;
+    USHORT subLen = 0;
+    USHORT printOff = 0;
+    USHORT printLen = 0;
+    bool includeTerminatingNuls = false;
+
+    if (tag == IO_REPARSE_TAG_MOUNT_POINT)
+    {
+        pathBufOffset = FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
+        if (availBytes < pathBufOffset) return TRUE;
+        subOff = rdb->MountPointReparseBuffer.SubstituteNameOffset;
+        subLen = rdb->MountPointReparseBuffer.SubstituteNameLength;
+        printOff = rdb->MountPointReparseBuffer.PrintNameOffset;
+        printLen = rdb->MountPointReparseBuffer.PrintNameLength;
+        includeTerminatingNuls = true;
+    }
+    else if (tag == IO_REPARSE_TAG_SYMLINK)
+    {
+        pathBufOffset = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+        if (availBytes < pathBufOffset) return TRUE;
+        if ((rdb->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE) != 0)
+        {
+            return TRUE;
+        }
+        subOff = rdb->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+        subLen = rdb->SymbolicLinkReparseBuffer.SubstituteNameLength;
+        printOff = rdb->SymbolicLinkReparseBuffer.PrintNameOffset;
+        printLen = rdb->SymbolicLinkReparseBuffer.PrintNameLength;
+        includeTerminatingNuls = false;
+    }
+    else
+    {
+        return TRUE;
+    }
+
+    if ((subOff % sizeof(WCHAR)) != 0 || (subLen % sizeof(WCHAR)) != 0 ||
+        (printOff % sizeof(WCHAR)) != 0 || (printLen % sizeof(WCHAR)) != 0 ||
+        pathBufOffset + subOff + subLen > availBytes ||
+        pathBufOffset + printOff + printLen > availBytes)
+    {
+        return TRUE;
+    }
+
+    const auto* pathChars = reinterpret_cast<const WCHAR*>(
+        static_cast<const BYTE*>(lpOutBuffer) + pathBufOffset);
+    std::wstring subName(pathChars + (subOff / sizeof(WCHAR)), subLen / sizeof(WCHAR));
+    std::wstring printName(pathChars + (printOff / sizeof(WCHAR)), printLen / sizeof(WCHAR));
+
+    std::wstring mappedSub;
+    std::wstring mappedPrint;
+    const bool subChanged = !subName.empty() && CanonicalizeVirtualHandleFinalPath(subName, mappedSub);
+    const bool printChanged = !printName.empty() && CanonicalizeVirtualHandleFinalPath(printName, mappedPrint);
+    if (!subChanged && !printChanged)
+    {
+        return TRUE;
+    }
+
+    const std::wstring& finalSub = subChanged ? mappedSub : subName;
+    const std::wstring& finalPrint = printChanged ? mappedPrint : printName;
+    const size_t subBytes = finalSub.size() * sizeof(WCHAR);
+    const size_t printBytes = finalPrint.size() * sizeof(WCHAR);
+    const size_t nulBytes = includeTerminatingNuls ? sizeof(WCHAR) : 0;
+    const size_t newPrintOff = subBytes + nulBytes;
+    const size_t payloadBytes = newPrintOff + printBytes + nulBytes;
+    const size_t metaBytes = pathBufOffset - genericHdrBytes;
+    const size_t newReparseDataLen = metaBytes + payloadBytes;
+    const size_t totalBytes = genericHdrBytes + newReparseDataLen;
+
+    constexpr size_t kMaxUshort = 0xFFFFu;
+    if (subBytes > kMaxUshort || printBytes > kMaxUshort ||
+        newPrintOff > kMaxUshort || newReparseDataLen > kMaxUshort)
+    {
+        return TRUE;
+    }
+
+    if (totalBytes > nOutBufferSize)
+    {
+        if (lpBytesReturned != nullptr)
+        {
+            *lpBytesReturned = static_cast<DWORD>(totalBytes);
+        }
+        SetLastError(ERROR_MORE_DATA);
+        return FALSE;
+    }
+
+    DWORD savedErr = GetLastError();
+    rdb->ReparseDataLength = static_cast<USHORT>(newReparseDataLen);
+    auto* outBytes = static_cast<BYTE*>(lpOutBuffer) + pathBufOffset;
+    if (tag == IO_REPARSE_TAG_MOUNT_POINT)
+    {
+        rdb->MountPointReparseBuffer.SubstituteNameOffset = 0;
+        rdb->MountPointReparseBuffer.SubstituteNameLength = static_cast<USHORT>(subBytes);
+        rdb->MountPointReparseBuffer.PrintNameOffset = static_cast<USHORT>(newPrintOff);
+        rdb->MountPointReparseBuffer.PrintNameLength = static_cast<USHORT>(printBytes);
+    }
+    else
+    {
+        rdb->SymbolicLinkReparseBuffer.SubstituteNameOffset = 0;
+        rdb->SymbolicLinkReparseBuffer.SubstituteNameLength = static_cast<USHORT>(subBytes);
+        rdb->SymbolicLinkReparseBuffer.PrintNameOffset = static_cast<USHORT>(newPrintOff);
+        rdb->SymbolicLinkReparseBuffer.PrintNameLength = static_cast<USHORT>(printBytes);
+    }
+
+    if (subBytes > 0)
+    {
+        memcpy(outBytes, finalSub.data(), subBytes);
+    }
+    if (includeTerminatingNuls)
+    {
+        *reinterpret_cast<WCHAR*>(outBytes + subBytes) = L'\0';
+    }
+    if (printBytes > 0)
+    {
+        memcpy(outBytes + newPrintOff, finalPrint.data(), printBytes);
+    }
+    if (includeTerminatingNuls)
+    {
+        *reinterpret_cast<WCHAR*>(outBytes + newPrintOff + printBytes) = L'\0';
+    }
+    if (lpBytesReturned != nullptr)
+    {
+        *lpBytesReturned = static_cast<DWORD>(totalBytes);
+    }
+    SetLastError(savedErr);
+    return TRUE;
+}
+
 /// <summary>
-/// We are only detouring the FSCTL_GET_REPARSE_POINT control code in order to apply a proper translation if needed. This is in sync
-/// with the treatment we give to GetFinalPathNameByHandle, where translations (if defined) are applied to the result.
-/// Observe it is not necessary to enforce policies/report accesses for the FSCTL_GET_REPARSE_POINT case: a handle to the reparse point
-/// source needs to be provided (which we presumably already detoured and reported) and the call returns a string with the target file path
-/// without actually implying a file operation on it.
+/// Detours FSCTL_SET_REPARSE_POINT / FSCTL_DELETE_REPARSE_POINT for write policy enforcement
+/// and FSCTL_GET_REPARSE_POINT to translate physical mapped `<C_k>` / overlay-backing targets
+/// back to virtual execroot (`bazel-out\cfg\...`) paths so `readlink` matches `realpath`.
 /// </summary>
 IMPLEMENTED(Detoured_DeviceIoControl)
 BOOL WINAPI Detoured_DeviceIoControl(
@@ -994,15 +1139,34 @@ BOOL WINAPI Detoured_DeviceIoControl(
         SetLastError(savedErr);
     }
 
-    return Real_DeviceIoControl(
+    DWORD localBytesReturned = 0;
+    const bool translateGetReparse =
+        !scope.Detoured_IsDisabled() &&
+        dwIoControlCode == FSCTL_GET_REPARSE_POINT &&
+        lpOverlapped == nullptr &&
+        lpOutBuffer != nullptr &&
+        ShouldWriteOverlay();
+    LPDWORD effectiveBytesReturned =
+        (translateGetReparse && lpBytesReturned == nullptr) ? &localBytesReturned : lpBytesReturned;
+
+    BOOL ok = Real_DeviceIoControl(
         hDevice,
         dwIoControlCode,
         lpInBuffer,
         nInBufferSize,
         lpOutBuffer,
         nOutBufferSize,
-        lpBytesReturned,
+        effectiveBytesReturned,
         lpOverlapped);
+    if (ok && translateGetReparse)
+    {
+        return MaybeTranslateReparseDataBuffer(
+            lpOutBuffer,
+            nOutBufferSize,
+            lpBytesReturned,
+            *effectiveBytesReturned);
+    }
+    return ok;
 }
 
 #undef IMPLEMENTED

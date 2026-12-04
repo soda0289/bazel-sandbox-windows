@@ -770,8 +770,15 @@ TEST_F(EnforceTest, MappedDirectoryJunctionPreservesReparseSemanticsAndAvoidsDup
         Join(ovDir, L"bazel-out\\cfg\\bin\\runfiles\\node_modules\\yargs")));
 
     // 2. Opening with FILE_FLAG_OPEN_REPARSE_POINT (lstat / readlink) sees
-    // FILE_ATTRIBUTE_REPARSE_POINT and succeeds FSCTL_GET_REPARSE_POINT!
-    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_check_reparse", cfgJunction}));
+    // FILE_ATTRIBUTE_REPARSE_POINT, succeeds FSCTL_GET_REPARSE_POINT, AND rewrites
+    // SubstituteName / PrintName from `<execCfg>` to virtual `bazel-out\cfg\...`!
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_check_reparse", cfgJunction, cfgRealYargs}));
+
+    // 2b. Opening the mapped junction with MAXIMUM_ALLOWED succeeds read-only without
+    // shadowing in `ovDir` and denies SetFileTime / FileDispositionInfo on Win32 + NT!
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_max_allowed_ro", cfgJunction}));
+    EXPECT_FALSE(std::filesystem::exists(
+        Join(ovDir, L"bazel-out\\cfg\\bin\\runfiles\\node_modules\\yargs")));
 
     // 3. Normal handle resolution (realpathSync.native / GetFinalPathNameByHandleW)
     // follows the junction to `store\yargs` (and `store\yargs\lib`) and canonicalizes
@@ -855,6 +862,119 @@ TEST_F(EnforceTest, StandaloneMappedAndScratchExesSkipUnnecessaryExeStageCopies)
 
     EXPECT_FALSE(std::filesystem::exists(Join(sbxDir, L"exe_stage")));
     EXPECT_FALSE(std::filesystem::exists(ovDir + L".bzlsbx_exe_stage"));
+}
+
+TEST_F(EnforceTest, MultiConfigPrecedenceMaxAllowedAndUnquotedSpaceSpawn) {
+    ASSERT_FALSE(VfsStaticAppPath().empty());
+    ASSERT_FALSE(VfsStaticDllPath().empty());
+
+    const auto ws = NewWorkspace();
+    const std::wstring sbxDir = (TempRoot() / L"sbx_review_fixes").make_preferred().wstring();
+    const std::wstring ovDir = Join(sbxDir, L"overlay");
+    MakeDirs(ovDir);
+
+    const std::wstring c1 = L"x64_windows-fastbuild-ST-101";
+    const std::wstring c2 = L"x64_windows-opt-exec-ST-202";
+
+    // (a) Link-rescue vs direct-declaration precedence across configs:
+    // `c1` has an UNDECLARED junction `pkg\entry` -> declared `store_target` ("rescued-c1"),
+    // while `c2` has a DIRECTLY declared directory `pkg\entry` ("direct-c2").
+    const std::wstring c1StoreTarget = Join(ws, L"bazel-out\\" + c1 + L"\\bin\\store_target");
+    MakeDirs(c1StoreTarget);
+    WriteText(Join(c1StoreTarget, L"val.txt"), "rescued-c1");
+    const std::wstring c1Pkg = Join(ws, L"bazel-out\\" + c1 + L"\\bin\\pkg");
+    MakeDirs(c1Pkg);
+    ASSERT_TRUE(MakeJunction(Join(c1Pkg, L"entry"), c1StoreTarget));
+
+    // Also place an undeclared `secret.txt` in `c1\bin\shared_dir` while granting `-r` on
+    // `c2\bin\shared_dir` (which does NOT contain `secret.txt`) to verify `stat` on
+    // `bazel-out\cfg\bin\shared_dir\secret.txt` returns kNotFound instead of leaking attributes.
+    const std::wstring c1Shared = Join(ws, L"bazel-out\\" + c1 + L"\\bin\\shared_dir");
+    const std::wstring c2Shared = Join(ws, L"bazel-out\\" + c2 + L"\\bin\\shared_dir");
+    MakeDirs(c1Shared);
+    MakeDirs(c2Shared);
+    WriteText(Join(c1Shared, L"secret.txt"), "hidden-c1");
+    WriteText(Join(c2Shared, L"visible.txt"), "visible-c2");
+
+    const std::wstring c2Entry = Join(ws, L"bazel-out\\" + c2 + L"\\bin\\pkg\\entry");
+    MakeDirs(c2Entry);
+    WriteText(Join(c2Entry, L"val.txt"), "direct-c2");
+
+    // (b) Per-config `exe_stage` DLL selection:
+    // `c1\bin\appdir` has declared `vfs_static_app.exe` AND an UNDECLARED corrupt `vfs_static_dll.dll`.
+    // `c2\bin\appdir` has the DECLARED valid `vfs_static_dll.dll`.
+    const std::wstring c1App = Join(ws, L"bazel-out\\" + c1 + L"\\bin\\appdir\\vfs_static_app.exe");
+    const std::wstring c1BadDll = Join(ws, L"bazel-out\\" + c1 + L"\\bin\\appdir\\vfs_static_dll.dll");
+    const std::wstring c2GoodDll = Join(ws, L"bazel-out\\" + c2 + L"\\bin\\appdir\\vfs_static_dll.dll");
+    CopyBinaryFile(VfsStaticAppPath(), c1App);
+    WriteText(c1BadDll, "corrupt-undeclared-dll");
+    CopyBinaryFile(VfsStaticDllPath(), c2GoodDll);
+
+    // (c) Unquoted relative `CreateProcessW` path containing spaces under `bazel-out\cfg\...`:
+    const std::wstring c2SpaceExe =
+        Join(ws, L"bazel-out\\" + c2 + L"\\bin\\sub dir with spaces\\space_probe.exe");
+    CopyBinaryFile(ProbePath(), c2SpaceExe);
+
+    // (d) Undeclared workspace file + external `-r` read-only file to verify MAXIMUM_ALLOWED:
+    const std::wstring undeclaredMax = Join(ws, L"undeclared_max.txt");
+    WriteText(undeclaredMax, "nope");
+    const std::wstring extRoDir = (TempRoot() / L"ext_ro_max").make_preferred().wstring();
+    MakeDirs(extRoDir);
+    const std::wstring extRoFile = Join(extRoDir, L"readonly_tool.dat");
+    WriteText(extRoFile, "ro-external");
+
+    const std::wstring cfgApp = Join(ws, L"bazel-out\\cfg\\bin\\appdir\\vfs_static_app.exe");
+    const std::wstring cfgDll = Join(ws, L"bazel-out\\cfg\\bin\\appdir\\vfs_static_dll.dll");
+
+    const std::vector<std::wstring> sbxArgs = {
+        L"-H",
+        L"--filter-inputs",
+        L"--write-overlay",
+        L"--stage-outputs",
+        L"--keep-overlay",
+        L"--overlay-dir", ovDir,
+        L"-W", ws,
+        L"--map-config", c1,
+        L"--map-config", c2,
+        L"-r", ProbePath(),
+        L"-r", c1StoreTarget,
+        L"-r", c2Entry,
+        L"-r", c2Shared,
+        L"-r", c1App,
+        L"-r", c2GoodDll,
+        L"-r", c2SpaceExe,
+        L"-r", extRoFile,
+    };
+
+    // (a1) Direct declaration in `c2` wins over undeclared rescue link in `c1`:
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs,
+        {L"vfs_read_expect", Join(ws, L"bazel-out\\cfg\\bin\\pkg\\entry\\val.txt"), L"direct-c2"}));
+
+    // (a2) Undeclared leaf in `c1` under a directory granted in `c2` stays hidden from stat:
+    EXPECT_EQ(kNotFound, RunProbeRaw(
+        sbxArgs,
+        {L"stat", Join(ws, L"bazel-out\\cfg\\bin\\shared_dir\\secret.txt")}));
+
+    // (b) `exe_stage` rejects `c1`'s undeclared corrupt DLL and stages `c2`'s declared valid DLL:
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs,
+        {L"vfs_spawn_app", cfgApp, L"checkmodule", cfgApp, cfgDll}));
+
+    // (c) Unquoted relative command line with spaces resolves across tokens via VFS:
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs,
+        {L"vfs_spawn_unquoted",
+         L"bazel-out\\cfg\\bin\\sub dir with spaces\\space_probe.exe --unquoted-noop-ok"}));
+
+    // (d) MAXIMUM_ALLOWED on undeclared file fails with kNotFound, and on both external `-r`
+    // files and mapped lower directories succeeds read-only while denying write/delete:
+    EXPECT_EQ(kNotFound, RunProbeRaw(sbxArgs, {L"vfs_max_allowed_ro", undeclaredMax}));
+    EXPECT_EQ(kOk, RunProbeRaw(sbxArgs, {L"vfs_max_allowed_ro", extRoFile}));
+    EXPECT_EQ("ro-external", ReadText(extRoFile));
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs,
+        {L"vfs_max_allowed_ro", Join(ws, L"bazel-out\\cfg\\bin\\shared_dir")}));
 }
 
 }  // namespace

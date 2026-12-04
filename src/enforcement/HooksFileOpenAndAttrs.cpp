@@ -148,8 +148,15 @@ HANDLE WINAPI Detoured_CreateFileW(
     // Model W write-overlay: resolve open routing before calling the OS.
     std::wstring overlayOpenPath;
     DWORD overlayFailError = ERROR_SUCCESS;
+    bool overlayConstrainMaxAllowed = false;
     const OverlayOpenAction overlayAction =
-        ResolveOverlayOpen(policyResult, dwDesiredAccess, dwCreationDisposition, overlayOpenPath, &overlayFailError);
+        ResolveOverlayOpen(
+            policyResult,
+            dwDesiredAccess,
+            dwCreationDisposition,
+            overlayOpenPath,
+            &overlayFailError,
+            &overlayConstrainMaxAllowed);
     if (overlayAction == OverlayOpenAction::FailAccessDenied)
     {
         AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
@@ -182,6 +189,28 @@ HANDLE WINAPI Detoured_CreateFileW(
         LPCWSTR realOpenPath = (overlayAction == OverlayOpenAction::Redirect)
             ? overlayOpenPath.c_str()
             : lpFileName;
+
+        if ((desiredAccess & MAXIMUM_ALLOWED) != 0)
+        {
+            const bool targetInWritableBacking =
+                !overlayConstrainMaxAllowed &&
+                (overlayAction == OverlayOpenAction::Redirect) &&
+                IsPathInWriteOverlayBacking(overlayOpenPath);
+            if (!targetInWritableBacking)
+            {
+                DWORD savedErr = GetLastError();
+                const bool mustConstrain =
+                    overlayConstrainMaxAllowed ||
+                    (overlayAction == OverlayOpenAction::Redirect) ||
+                    (overlayAction == OverlayOpenAction::PassThrough && ShouldRedirectToOverlay(policyResult)) ||
+                    policyResult.CheckWriteAccess().ShouldDenyAccess();
+                SetLastError(savedErr);
+                if (mustConstrain)
+                {
+                    desiredAccess = ConstrainMaximumAllowedForReadOnlyOpen(desiredAccess);
+                }
+            }
+        }
 
         // Close TOCTOU on read-only paths: if OPEN_ALWAYS skipped CheckWriteAccess()
         // solely because the target existed at probe time, pass OPEN_EXISTING to the
