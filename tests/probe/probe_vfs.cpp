@@ -394,6 +394,39 @@ int DoVfsSpawnApp(const wchar_t* exePath, const wchar_t* arg1, const wchar_t* ar
     return static_cast<int>(exitCode);
 }
 
+int DoVfsSpawnCmdline(const wchar_t* scriptPath, const wchar_t* arg1, const wchar_t* arg2) {
+    auto appendArg = [](std::wstring& out, const wchar_t* a) {
+        if (a == nullptr || *a == L'\0' || wcscmp(a, L"-") == 0) return;
+        if (!out.empty()) out.push_back(L' ');
+        const bool needsQuotes = (wcspbrk(a, L" \t\"") != nullptr);
+        if (needsQuotes) out.push_back(L'"');
+        out += a;
+        if (needsQuotes) out.push_back(L'"');
+    };
+    std::wstring cmd;
+    appendArg(cmd, scriptPath);
+    appendArg(cmd, arg1);
+    appendArg(cmd, arg2);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return MapLastError();
+    }
+    DWORD wr = WaitForSingleObject(pi.hProcess, 30000);
+    if (wr != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 99);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return kOtherError;
+    }
+    DWORD exitCode = 99;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (exitCode == 0) ? kOk : static_cast<int>(exitCode);
+}
+
 int DoVfsChildCwdAndDot(const wchar_t* expectedCwd, const wchar_t* expectedCsv) {
     wchar_t cwdW[2048] = {};
     DWORD nW = GetCurrentDirectoryW(ARRAYSIZE(cwdW), cwdW);
@@ -477,6 +510,8 @@ void RegisterVfsProbes(ProbeRegistry& reg) {
     reg.Register1(L"vfs_mkdir", DoVfsMkdir);
     reg.Register4(L"vfs_spawn_app", DoVfsSpawnApp,
                   L"vfs_spawn_app <exePath> <arg1|-> <arg2|-> <arg3|->");
+    reg.Register3(L"vfs_spawn_cmdline", DoVfsSpawnCmdline,
+                  L"vfs_spawn_cmdline <scriptPath> <arg1|-> <arg2|->");
     reg.Register2(L"vfs_child_cwd_and_dot", DoVfsChildCwdAndDot,
                   L"vfs_child_cwd_and_dot <expectedCwd> <semicolon_csv>");
     reg.Register4(L"vfs_chdir_and_spawn", DoVfsChdirAndSpawn,

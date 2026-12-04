@@ -12,6 +12,7 @@
 #include "StringOperations.h"
 #include "CanonicalizedPath.h"
 #include "PolicyResult.h"
+#include "overlay_engine.h"
 #include "overlay_paths.h"
 #include <list>
 #include <string>
@@ -554,7 +555,26 @@ static bool ExistsImageFile(_In_ CanonicalizedPath& candidatePath)
         return false;
     }
 
-    return ExistsAsFile(candidatePath.GetPathString());
+    if (ExistsAsFile(candidatePath.GetPathString()))
+    {
+        return true;
+    }
+
+    if (ShouldWriteOverlay())
+    {
+        PolicyResult candidatePolicy;
+        if (candidatePolicy.Initialize(candidatePath.GetPathString()))
+        {
+            std::wstring overlayPath =
+                ResolveOverlayOpenPath(candidatePolicy, GENERIC_READ, OPEN_EXISTING);
+            if (!overlayPath.empty() && ExistsAsFile(overlayPath.c_str()))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 static bool TryFindImagePath(_In_ std::wstring& candidatePath, _Out_opt_ CanonicalizedPath& imagePath)
@@ -583,6 +603,21 @@ static CanonicalizedPath GetCanonicalizedApplicationPath(_In_ LPCWSTR lpApplicat
     if (GetRootLength(lpApplicationName) > 0)
     {
         // Path is rooted.
+        return CanonicalizedPath::Canonicalize(lpApplicationName);
+    }
+
+    // A relative path containing a directory separator (e.g. "bazel-out\cfg\bin\tool.exe"
+    // or "gen\tool.exe") is resolved relative to the current directory by CreateProcessW,
+    // never searched across PATH. SearchPathW below runs inside DetouredScope (with VFS
+    // hooks suppressed), which would miss overlay-only and mapped bazel-out\cfg targets.
+    if (wcspbrk(lpApplicationName, L"\\/") != nullptr)
+    {
+        std::wstring candidate(lpApplicationName);
+        CanonicalizedPath imagePath;
+        if (TryFindImagePath(candidate, imagePath))
+        {
+            return imagePath;
+        }
         return CanonicalizedPath::Canonicalize(lpApplicationName);
     }
 

@@ -84,7 +84,8 @@ BOOL WINAPI Detoured_CreateProcessCommonW(
         // action's overlay backing store the file legitimately exists for this action
         // (it just wrote it), so the read is allowed and the OS loads the backing copy.
         overlayImagePath = ResolveOverlayOpenPath(policyResult, GENERIC_READ, OPEN_EXISTING);
-        const bool imageInOverlay = !overlayImagePath.empty();
+        const bool imageInOverlay =
+            !overlayImagePath.empty() && ExistsAsFile(overlayImagePath.c_str());
         if (imageInOverlay)
         {
             // De-prefix the \\?\ backing path before handing it to the child as its

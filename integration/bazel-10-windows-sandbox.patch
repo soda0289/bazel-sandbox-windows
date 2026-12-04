@@ -1,3 +1,41 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+index 91c673bc33..2d201053c6 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+@@ -996,7 +996,19 @@ public class RemoteExecutionService {
+     for (Path realPath : localOutputs) {
+       Path tmpPath = Preconditions.checkNotNull(realToTmpPath.get(realPath));
+       realPath.getParentDirectory().createDirectoryAndParents();
+-      FileSystemUtils.moveFile(tmpPath, realPath);
++      try {
++        FileSystemUtils.moveFile(tmpPath, realPath);
++      } catch (IOException e) {
++        // On Windows, renaming a directory onto a preexisting empty directory (such as a
++        // TreeArtifact directory pre-created before spawn execution when waitForAndReuseOutputs
++        // deduplicates a path-mapped spawn) fails because MoveFileExW does not replace
++        // directories. Delete the empty target directory and retry, matching createSymlinks().
++        if (!tmpPath.isDirectory(Symlinks.NOFOLLOW) || !realPath.isDirectory(Symlinks.NOFOLLOW)) {
++          throw e;
++        }
++        realPath.delete();
++        FileSystemUtils.moveFile(tmpPath, realPath);
++      }
+     }
+   }
+ 
+@@ -1789,10 +1801,10 @@ public class RemoteExecutionService {
+       // All outputs are created locally.
+       moveOutputsToFinalLocation(realToTmpPath.keySet(), realToTmpPath);
+     } catch (InterruptedException | IOException e) {
+-      // Delete any copied output files.
++      // Delete any copied output files or directories.
+       for (Path tmpPath : realToTmpPath.values()) {
+         try {
+-          tmpPath.delete();
++          tmpPath.deleteTree();
+         } catch (IOException ignored) {
+           // Best effort, will be cleaned up at server restart.
+         }
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java
 index c8338e166e..32ea034d4d 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunner.java
@@ -1131,6 +1169,130 @@ index 2b2483aab9..4b594ed088 100644
    }
  
    @Override
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
+index 1bb6948f0c..f6d7e37b97 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
+@@ -955,6 +955,119 @@ public class RemoteSpawnCacheTest {
+     }
+   }
+ 
++  @Test
++  public void pathMappedActionWithTreeArtifactReplacesExistingEmptyDirectory() throws Exception {
++    // Emulate Windows MoveFileExW(..., MOVEFILE_REPLACE_EXISTING), which fails with
++    // AccessDeniedException when renaming a directory onto an existing (pre-created empty)
++    // output directory.
++    fs =
++        new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256) {
++          @Override
++          public void renameTo(PathFragment sourcePath, PathFragment targetPath)
++              throws IOException {
++            if (getPath(sourcePath).isDirectory(com.google.devtools.build.lib.vfs.Symlinks.NOFOLLOW)
++                && getPath(targetPath)
++                    .isDirectory(com.google.devtools.build.lib.vfs.Symlinks.NOFOLLOW)) {
++              throw new IOException("Windows MoveFileExW cannot replace an existing directory");
++            }
++            super.renameTo(sourcePath, targetPath);
++          }
++        };
++    execRoot = fs.getPath("/exec/root");
++    execRoot.createDirectoryAndParents();
++    tempPathGenerator = new TempPathGenerator(fs.getPath("/execroot/_tmp/actions/remote"));
++    remotePathResolver = RemotePathResolver.createDefault(execRoot);
++    RemoteSpawnCache cache = createRemoteSpawnCache();
++
++    ArtifactRoot firstOutRoot =
++        ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-out", "k8-fastbuild", "bin");
++    Artifact firstTree =
++        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
++            firstOutRoot, PathFragment.create("bazel-out/k8-fastbuild/bin/out_dir"));
++    SimpleSpawn firstSpawn =
++        new SimpleSpawn(
++            new FakeOwner("Mnemonic", "Progress Message", "//dummy:label"),
++            ImmutableList.of("tool", "bazel-out/cfg/bin/in", "bazel-out/cfg/bin/out_dir"),
++            ImmutableMap.of(),
++            ImmutableMap.of(ExecutionRequirements.SUPPORTS_PATH_MAPPING, ""),
++            SpawnInputs.of(
++                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
++                ImmutableList.of(ActionInputHelper.fromPath("bazel-out/k8-fastbuild/bin/in"))),
++            NestedSetBuilder.emptySet(Order.STABLE_ORDER),
++            ImmutableSet.of(firstTree),
++            /* mandatoryOutputs= */ null,
++            ResourceSet.ZERO,
++            execPath ->
++                execPath.subFragment(0, 1).getRelative("cfg").getRelative(execPath.subFragment(2)));
++    FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
++    firstFakeFileCache.createScratchInput(
++        Iterables.getOnlyElement(firstSpawn.getInputFiles().flatten()), "xyz");
++    SpawnExecutionContext firstPolicy =
++        createSpawnExecutionContext(firstSpawn, execRoot, firstFakeFileCache, outErr);
++
++    ArtifactRoot secondOutRoot =
++        ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-out", "k8-opt", "bin");
++    Artifact secondTree =
++        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
++            secondOutRoot, PathFragment.create("bazel-out/k8-opt/bin/out_dir"));
++    SimpleSpawn secondSpawn =
++        new SimpleSpawn(
++            new FakeOwner("Mnemonic", "Progress Message", "//dummy:label"),
++            ImmutableList.of("tool", "bazel-out/cfg/bin/in", "bazel-out/cfg/bin/out_dir"),
++            ImmutableMap.of(),
++            ImmutableMap.of(ExecutionRequirements.SUPPORTS_PATH_MAPPING, ""),
++            SpawnInputs.of(
++                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
++                ImmutableList.of(ActionInputHelper.fromPath("bazel-out/k8-opt/bin/in"))),
++            NestedSetBuilder.emptySet(Order.STABLE_ORDER),
++            ImmutableSet.of(secondTree),
++            /* mandatoryOutputs= */ null,
++            ResourceSet.ZERO,
++            execPath ->
++                execPath.subFragment(0, 1).getRelative("cfg").getRelative(execPath.subFragment(2)));
++    FakeActionInputFileCache secondFakeFileCache = new FakeActionInputFileCache(execRoot);
++    secondFakeFileCache.createScratchInput(
++        Iterables.getOnlyElement(secondSpawn.getInputFiles().flatten()), "xyz");
++    SpawnExecutionContext secondPolicy =
++        createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
++
++    // OutputDirectoryHelper pre-creates the empty output TreeArtifact directory before lookup.
++    secondTree.getPath().createDirectoryAndParents();
++
++    RemoteExecutionService remoteExecutionService = cache.getRemoteExecutionService();
++    Mockito.doCallRealMethod().when(remoteExecutionService).waitForAndReuseOutputs(any(), any());
++    AtomicReference<Runnable> onUploadComplete = new AtomicReference<>();
++    Mockito.doAnswer(
++            invocationOnMock -> {
++              onUploadComplete.set(invocationOnMock.getArgument(2));
++              return null;
++            })
++        .when(remoteExecutionService)
++        .uploadOutputs(any(), any(), any(), any());
++
++    try (CacheHandle firstCacheHandle = cache.lookup(firstSpawn, firstPolicy)) {
++      Path subDir = firstTree.getPath().getRelative("nested");
++      subDir.createDirectoryAndParents();
++      FileSystemUtils.writeContent(subDir.getRelative("leaf.txt"), UTF_8, "hello-tree");
++      firstCacheHandle.store(
++          new SpawnResult.Builder()
++              .setExitCode(0)
++              .setStatus(Status.SUCCESS)
++              .setRunnerName("test")
++              .build());
++    }
++
++    CacheHandle secondCacheHandle = cache.lookup(secondSpawn, secondPolicy);
++
++    assertThat(secondCacheHandle.hasResult()).isTrue();
++    assertThat(secondCacheHandle.getResult().getRunnerName()).isEqualTo("deduplicated");
++    assertThat(
++            FileSystemUtils.readContent(
++                secondTree.getPath().getRelative("nested/leaf.txt"), UTF_8))
++        .isEqualTo("hello-tree");
++    onUploadComplete.get().run();
++  }
++
+   @Test
+   public void pathMappedActionWithStdoutIsDeduplicated() throws Exception {
+     // arrange
 diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunnerTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/AbstractSandboxSpawnRunnerTest.java
 new file mode 100644
 index 0000000000..082d137583

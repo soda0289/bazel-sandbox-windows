@@ -634,5 +634,87 @@ TEST_F(EnforceTest, StageOutputsDirectoryMoveAndNoReplaceLowerCollisions) {
     EXPECT_EQ("safe", ReadText(Join(nestedWs, L"keep.txt")));
 }
 
+TEST_F(EnforceTest, MappedBatchScriptRootAndNestedRelativeSpawn) {
+    const auto ws = NewWorkspace();
+    const std::wstring sbxDir = (TempRoot() / L"sbx_bat_vfs").make_preferred().wstring();
+    const std::wstring ovDir = Join(sbxDir, L"overlay");
+    MakeDirs(ovDir);
+    const std::wstring targetCfg = L"x64_windows-fastbuild";
+    const std::wstring execCfg = L"x64_windows-opt-exec-ST-555";
+
+    const std::wstring targetBin = Join(ws, L"bazel-out\\" + targetCfg + L"\\bin");
+    const std::wstring execBin = Join(ws, L"bazel-out\\" + execCfg + L"\\bin");
+    const std::wstring execSub = Join(execBin, L"sub");
+    MakeDirs(targetBin);
+    MakeDirs(execSub);
+
+    const std::wstring realIn = Join(targetBin, L"in.txt");
+    const std::wstring realRootBat = Join(execBin, L"tsc_wrap.bat");
+    const std::wstring realSubCmd = Join(execSub, L"helper.cmd");
+    WriteText(realIn, "ts-input-ok");
+
+    // Nested `.cmd` script invoked via relative `bazel-out\cfg\bin\sub\helper.cmd`
+    // AND an overlay-created `.bat` script invoked via relative `bazel-out\cfg\bin\gen.bat`.
+    WriteText(
+        realSubCmd,
+        "@echo off\r\n"
+        "set /p PAYLOAD=<\"%~1\"\r\n"
+        "echo @echo off>\"bazel-out\\cfg\\bin\\gen.bat\"\r\n"
+        "echo echo %~0:%PAYLOAD%^>\"%~2\">>\"bazel-out\\cfg\\bin\\gen.bat\"\r\n"
+        "call \"bazel-out\\cfg\\bin\\gen.bat\"\r\n");
+
+    // Root `.bat` tool launched by undetoured BazelSandbox.exe at virtual `bazel-out\cfg\...`:
+    // verifies `%~0` preserves virtual `cfg` path (no `execCfg` leak) and spawns nested `.cmd`
+    // via a real detoured child CreateProcessW(nullptr, "bazel-out\\cfg\\bin\\sub\\helper.cmd ...").
+    WriteText(
+        realRootBat,
+        "@echo off\r\n"
+        "set \"SELF=%~0\"\r\n"
+        "if not \"%SELF:x64_windows-opt-exec-ST-555=%\"==\"%SELF%\" exit /b 91\r\n"
+        "\"%~3\" vfs_spawn_cmdline \"bazel-out\\cfg\\bin\\sub\\helper.cmd\" \"%~1\" \"%~2\"\r\n"
+        "if errorlevel 1 exit /b %errorlevel%\r\n");
+
+    const std::wstring relCfgRootBat = L"bazel-out\\cfg\\bin\\tsc_wrap.bat";
+    const std::wstring relCfgIn = L"bazel-out\\cfg\\bin\\in.txt";
+    const std::wstring relCfgOut = L"bazel-out\\cfg\\bin\\out.txt";
+    const std::wstring absCfgGenBat = Join(ws, L"bazel-out\\cfg\\bin\\gen.bat");
+    const std::wstring absCfgOut = Join(ws, relCfgOut);
+
+    wchar_t sysRootBuf[MAX_PATH] = {};
+    const DWORD sysRootLen = GetWindowsDirectoryW(sysRootBuf, MAX_PATH);
+    ASSERT_GT(sysRootLen, 0u);
+    const std::wstring sysRoot(sysRootBuf, sysRootLen);
+
+    const int rc = RunSandbox({
+        L"-H",
+        L"--filter-inputs",
+        L"--write-overlay",
+        L"--stage-outputs",
+        L"--keep-overlay",
+        L"--overlay-dir", ovDir,
+        L"-W", ws,
+        L"--map-config", targetCfg,
+        L"--map-config", execCfg,
+        L"-r", sysRoot,
+        L"-r", ProbePath(),
+        L"-r", realRootBat,
+        L"-r", realSubCmd,
+        L"-r", realIn,
+        L"-w", absCfgGenBat,
+        L"-w", absCfgOut,
+        L"--",
+        relCfgRootBat,
+        relCfgIn,
+        relCfgOut,
+        ProbePath(),
+    });
+    EXPECT_EQ(kOk, rc);
+
+    const std::string stagedOut = ReadText(Join(ovDir, relCfgOut));
+    EXPECT_NE(std::string::npos, stagedOut.find("bazel-out\\cfg\\bin\\sub\\helper.cmd:ts-input-ok"));
+    EXPECT_EQ(std::string::npos, stagedOut.find("x64_windows-opt-exec"));
+    EXPECT_FALSE(std::filesystem::exists(Join(ws, L"bazel-out\\cfg")));
+}
+
 }  // namespace
 }  // namespace bsx

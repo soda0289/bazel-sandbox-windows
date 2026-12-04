@@ -59,6 +59,18 @@ HANDLE PrepareStdHandle(HANDLE h, bool forRead, HANDLE* openedNul) {
     return h;
 }
 
+bool IsBatchScriptPath(std::wstring_view path) {
+    auto endsWithCI = [&](std::wstring_view suffix) {
+        if (path.size() < suffix.size()) return false;
+        const size_t off = path.size() - suffix.size();
+        for (size_t i = 0; i < suffix.size(); ++i) {
+            if (towlower(path[off + i]) != suffix[i]) return false;
+        }
+        return true;
+    };
+    return endsWithCI(L".bat") || endsWithCI(L".cmd");
+}
+
 }  // namespace
 
 int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
@@ -187,9 +199,18 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         }
     }
 
+    const DWORD toolAttrs = spec.toolPath.empty()
+                                ? INVALID_FILE_ATTRIBUTES
+                                : GetFileAttributesW(spec.toolPath.c_str());
+    const bool useExplicitAppName =
+        spec.isPeTool ||
+        (IsBatchScriptPath(spec.toolPath) &&
+         toolAttrs != INVALID_FILE_ATTRIBUTES &&
+         (toolAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+
     PROCESS_INFORMATION pi{};
     BOOL created = DetourCreateProcessWithDllExW(
-        /*lpApplicationName=*/spec.isPeTool ? spec.toolPath.c_str() : nullptr,
+        /*lpApplicationName=*/useExplicitAppName ? spec.toolPath.c_str() : nullptr,
         cmdBuf.data(),
         /*lpProcessAttributes=*/nullptr,
         /*lpThreadAttributes=*/nullptr,

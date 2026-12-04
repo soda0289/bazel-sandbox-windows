@@ -157,8 +157,11 @@ build:sandbox --spawn_strategy=worker,windows-sandbox,local
 
 # Optional: sandbox path-mapped actions (--experimental_output_paths=strip) via per-action VFS
 # mapping and staged overlay outputs for cross-configuration cache hits.
+# Keep 'worker' in --spawn_strategy with --worker_sandboxing if the workspace uses persistent
+# workers (e.g. rules_dotnet compiler workers) alongside targets tagged 'no-sandbox'.
 # build:sandbox --experimental_output_paths=strip
 # build:sandbox --experimental_windows_sandbox_path_mapping
+# build:sandbox --worker_sandboxing
 
 # Optional: strict offline hermeticity (blocks external internet access unless a
 # target or action carries the 'requires-network' tag; loopback remains allowed
@@ -189,7 +192,7 @@ Under `--sandbox_debug`:
 
 ## 6. Summary of Changes in the Bazel Patch
 
-Both `bazel-9-windows-sandbox.patch` and `bazel-10-windows-sandbox.patch` modify only `src/main/java/com/google/devtools/build/lib/sandbox/` (plus unit tests under `src/test/java/.../sandbox/`):
+Both `bazel-9-windows-sandbox.patch` and `bazel-10-windows-sandbox.patch` modify `src/main/java/com/google/devtools/build/lib/sandbox/` and `RemoteExecutionService.java` (plus unit tests under `src/test/java/...`):
 
 | File | Responsibility |
 |------|----------------|
@@ -199,4 +202,5 @@ Both `bazel-9-windows-sandbox.patch` and `bazel-10-windows-sandbox.patch` modify
 | `WindowsSandboxedSpawn.java` | Reports `writesOutputsInPlace() = true` for standard spawns or stages outputs under `<sandboxPath>/overlay` (`writesOutputsInPlace() = false`, moving outputs via `SandboxHelpers.moveOutputs`) for path-mapped spawns; reads `ExecutionStatistics` protos from `stats.out`; and schedules asynchronous cleanup of `<sandboxPath>` via `TreeDeleter` unless `--sandbox_debug` is set. |
 | `SandboxedSpawn.java` & `AbstractSandboxSpawnRunner.java` | Acquires `context.lockOutputFiles(...)` *before* launching an in-place sandbox (`writesOutputsInPlace()`) so dynamic execution (`--internal_spawn_scheduler`) never races a remote branch against in-place local writes. |
 | `SandboxModule.java` | Supplies `sandboxBase` and `treeDeleter` when constructing `WindowsSandboxedSpawnRunner`. |
+| `RemoteExecutionService.java` | Fixes in-flight deduplication of path-mapped `TreeArtifact` outputs on Windows (`waitForAndReuseOutputs` -> `moveOutputsToFinalLocation`) by deleting pre-created empty output directory placeholders before `FileSystemUtils.moveFile`. |
 
