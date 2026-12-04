@@ -29,6 +29,7 @@ cc_library(
     name = "probe_lib",
     testonly = True,
     srcs = [
+        "probe/probe_concurrency.cpp",
         "probe/probe_cwd.cpp",
         "probe/probe_enumeration.cpp",
         "probe/probe_filesystem.cpp",
@@ -235,6 +236,7 @@ _ENFORCE_CATEGORIES = [
     "limitations",
     "modes",
     "overlay",
+    "concurrency",
 ]
 
 [

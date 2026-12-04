@@ -23,5 +23,6 @@ int wmain(int argc, wchar_t** argv) {
     probe::RegisterProcessProbes(reg);
     probe::RegisterCwdProbes(reg);
     probe::RegisterNetworkProbes(reg);
+    probe::RegisterConcurrencyProbes(reg);
     return reg.Dispatch(argc, argv);
 }

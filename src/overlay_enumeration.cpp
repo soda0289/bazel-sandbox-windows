@@ -239,9 +239,10 @@ void ApplyEnumerationFilterNt(
     const PolicyResult& directoryPolicyResult,
     NTSTATUS& result, DWORD& reportedError, DWORD& lastError)
 {
+    const NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
     for (;;)
     {
-        if (!NT_SUCCESS(result))
+        if (!NT_SUCCESS(result) || result == kStatusPending)
         {
             break;
         }
@@ -291,9 +292,10 @@ void ApplyEnumerationFilterNtEx(
     const PolicyResult& directoryPolicyResult,
     NTSTATUS& result, DWORD& reportedError, DWORD& lastError)
 {
+    const NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
     for (;;)
     {
-        if (!NT_SUCCESS(result))
+        if (!NT_SUCCESS(result) || result == kStatusPending)
         {
             break;
         }
@@ -592,8 +594,11 @@ HANDLE TrySynthesizeOverlayFindFirstW(
         FindClose(h);
         return INVALID_HANDLE_VALUE;
     }
-    ov->OverlayEnumFilter = filterExpr;
-    ov->OverlayEnumFilterSet = true;
+    {
+        HandleOverlayEnumLock enumGuard(*ov);
+        ov->OverlayEnumFilter = filterExpr;
+        ov->OverlayEnumFilterSet = true;
+    }
 
     bool haveReal = true;
     while (haveReal && !OverlayNameMatchesFilter(scratch.cFileName, filterExpr))
@@ -607,9 +612,12 @@ HANDLE TrySynthesizeOverlayFindFirstW(
         return h;
     }
 
-    if (NextOverlayFindDataW(base, ov, lpFindFileData))
     {
-        return h;
+        HandleOverlayEnumLock enumGuard(*ov);
+        if (NextOverlayFindDataW(base, ov, lpFindFileData))
+        {
+            return h;
+        }
     }
     FindClose(h);
     return INVALID_HANDLE_VALUE;
@@ -632,6 +640,7 @@ bool TryAppendOverlayFindDataW(HANDLE hFindFile, LPWIN32_FIND_DATAW lpFindFileDa
     }
 
     std::wstring enumDir(ov->Policy.GetTranslatedPathWithoutTypePrefix());
+    HandleOverlayEnumLock enumGuard(*ov);
     if (NextOverlayFindDataW(enumDir, ov, lpFindFileData))
     {
         SetLastError(ERROR_SUCCESS);

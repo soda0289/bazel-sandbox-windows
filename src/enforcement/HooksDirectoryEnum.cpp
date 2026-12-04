@@ -294,6 +294,7 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
                 HandleOverlayRef ov = TryLookupHandleOverlay(searchHandle);
                 if (ov != nullptr && filter != nullptr)
                 {
+                    HandleOverlayEnumLock enumGuard(*ov);
                     ov->OverlayEnumFilter = filter;
                     ov->OverlayEnumFilterSet = true;
                 }
@@ -580,8 +581,7 @@ static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
     }
 
     AccessCheckResult allowCheck(RequestedAccess::Enumerate, ResultAction::Allow, ReportLevel::Ignore);
-    RegisterHandleOverlay(hFile, allowCheck, dirPolicy, HandleType::Directory);
-    overlay = TryLookupHandleOverlay(hFile);
+    overlay = RegisterOrGetHandleOverlayIfAbsent(hFile, allowCheck, dirPolicy, HandleType::Directory);
     SetLastError(savedErr);
     return overlay;
 }
@@ -670,6 +670,7 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
                         (int)fileInformationClass == 20 ||
                         (int)fileInformationClass == 23;
                     IO_STATUS_BLOCK iosb; iosb.Status = st; iosb.Information = 0;
+                    HandleOverlayEnumLock enumGuard(*dirOverlay);
                     InsertOverlayEntries(
                         lpFileInformation, dwBufferSize, &iosb, ntInfoClass,
                         /*ReturnSingleEntry*/ FALSE, (BOOLEAN)restart,
@@ -823,7 +824,7 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
         memcpy_s(FileInformation, Length, buffer, Length);
     }
 
-    if (noDetour)
+    if (noDetour || result == static_cast<NTSTATUS>(0x00000103L) /* STATUS_PENDING */)
     {
         return result;
     }
@@ -869,8 +870,9 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
 
         // Model W write-overlay (experimental): splice in process-private overlay
         // entries after the subtractive filter. Kill-switched by ShouldWriteOverlay().
-        if (ShouldWriteOverlay())
+        if (ShouldWriteOverlay() && result != static_cast<NTSTATUS>(0x00000103L))
         {
+            HandleOverlayEnumLock enumGuard(*overlay);
             CaptureOverlayEnumFilter(overlay, FileName, RestartScan != FALSE);
             InsertOverlayEntries(
                 FileInformation, Length, IoStatusBlock,
@@ -995,7 +997,7 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
         memcpy_s(FileInformation, Length, buffer, Length);
     }
 
-    if (noDetour)
+    if (noDetour || result == static_cast<NTSTATUS>(0x00000103L) /* STATUS_PENDING */)
     {
         return result;
     }
@@ -1023,8 +1025,9 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
         // entries after the subtractive filter. Kill-switched by ShouldWriteOverlay().
         // The Ex signature folds RestartScan/ReturnSingleEntry into QueryFlags
         // (SL_RESTART_SCAN=0x01, SL_RETURN_SINGLE_ENTRY=0x02).
-        if (ShouldWriteOverlay())
+        if (ShouldWriteOverlay() && result != static_cast<NTSTATUS>(0x00000103L))
         {
+            HandleOverlayEnumLock enumGuard(*overlay);
             CaptureOverlayEnumFilter(overlay, FileName, (QueryFlags & 0x01) != 0);
             InsertOverlayEntries(
                 FileInformation, Length, IoStatusBlock,

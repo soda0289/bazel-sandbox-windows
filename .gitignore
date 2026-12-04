@@ -8,6 +8,7 @@
 # (tests/e2e/<tool>/bazel-*); the root-anchored rule above doesn't cover these.
 bazel-*
 !integration/bazel-*.patch
+!.github/workflows/bazel-*.yml
 
 # Upstream sources fetched/cloned for reference or building
 /_upstream/

@@ -46,8 +46,9 @@ jobs:
           path: |
             C:/bazel-repo-cache
             C:/bazel-disk-cache
-          key: bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-${{ hashFiles('BUILD.bazel', 'src/enforcement/BUILD.bazel', 'tests/BUILD.bazel') }}
+          key: bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', '.bazelrc') }}-${{ hashFiles('BUILD.bazel', 'src/enforcement/BUILD.bazel', 'tests/BUILD.bazel') }}
           restore-keys: |
+            bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', '.bazelrc') }}-
             bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-
             bazel-win-
 
@@ -59,19 +60,12 @@ jobs:
             --disk_cache=$env:BAZEL_DISK_CACHE `
             //:BazelSandbox //:DetoursServices.dll
 
-      - name: Run unit and enforcement test suites
-        shell: pwsh
-        run: |
-          bazel --output_user_root=C:/b test `
-            --repository_cache=$env:BAZEL_REPO_CACHE `
-            --disk_cache=$env:BAZEL_DISK_CACHE `
-            --test_output=errors `
-            //...
-
       - name: Stage release binaries
         shell: pwsh
         run: |
-          $binDir = (bazel --output_user_root=C:/b info -c opt bazel-bin).Trim()
+          $binDir = (bazel --output_user_root=C:/b info -c opt bazel-bin)
+          if ($LASTEXITCODE -ne 0 -or -not $binDir) { throw "Failed to query bazel-bin" }
+          $binDir = $binDir.Trim()
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "$binDir\BazelSandbox.exe" dist\
           Copy-Item "$binDir\DetoursServices.dll" dist\
@@ -84,6 +78,36 @@ jobs:
             dist/BazelSandbox.exe
             dist/DetoursServices.dll
           if-no-files-found: error
+
+      - name: Run unit and enforcement test suites
+        shell: pwsh
+        run: |
+          bazel --output_user_root=C:/b test `
+            --repository_cache=$env:BAZEL_REPO_CACHE `
+            --disk_cache=$env:BAZEL_DISK_CACHE `
+            --test_output=errors `
+            //...
+
+      - name: Run ASan unit test suites
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw "No Visual Studio C++ x64 toolset found" }
+          $vs = $vs.Trim()
+          $verFile = Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
+          $ver = (Get-Content -Raw -LiteralPath $verFile).Trim()
+          $runtime = Join-Path $vs "VC\Tools\MSVC\$ver\bin\Hostx64\x64"
+          if (-not (Test-Path -LiteralPath (Join-Path $runtime 'clang_rt.asan_dynamic-x86_64.dll'))) {
+            throw "MSVC x64 ASan runtime DLL missing from $runtime"
+          }
+          $env:PATH = "$runtime;$env:PATH"
+          bazel --output_user_root=C:/b test --config=asan_units `
+            --repository_cache=$env:BAZEL_REPO_CACHE `
+            --disk_cache=$env:BAZEL_DISK_CACHE `
+            --test_output=errors `
+            //...
 
       - name: Run fast hermetic E2E suites (native, coreutils)
         shell: pwsh

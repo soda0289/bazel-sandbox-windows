@@ -291,14 +291,19 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
 
     // Drain any remaining processes in the job BEFORE reading accounting stats
     // or deleting the write-overlay directory.
+    bool jobDrained = false;
+    DWORD remainingActive = 0;
     {
         const ULONGLONG deadline = GetTickCount64() + 5000ULL;
         while (true) {
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION basicAcct{};
             if (QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
-                                          &basicAcct, sizeof(basicAcct), nullptr) &&
-                basicAcct.ActiveProcesses == 0) {
-                break;
+                                          &basicAcct, sizeof(basicAcct), nullptr)) {
+                remainingActive = basicAcct.ActiveProcesses;
+                if (basicAcct.ActiveProcesses == 0) {
+                    jobDrained = true;
+                    break;
+                }
             }
             const ULONGLONG now = GetTickCount64();
             if (now >= deadline) break;
@@ -306,11 +311,10 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
                 DWORD bytes = 0;
                 ULONG_PTR key = 0;
                 LPOVERLAPPED ov = nullptr;
-                if (GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov,
-                                              static_cast<DWORD>(deadline - now)) &&
-                    bytes == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
-                    break;
-                }
+                // Treat JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO as a wake-up hint and loop
+                // back to re-verify ActiveProcesses == 0 via QueryInformationJobObject.
+                GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov,
+                                          static_cast<DWORD>(deadline - now));
             } else {
                 Sleep(10);
             }
@@ -329,7 +333,16 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
     // Read cumulative Job Object accounting BEFORE closing hJob.
     WriteStats(o.statsPath, hJob);
 
-    cleanupOverlayIfNeeded();
+    if (jobDrained) {
+        cleanupOverlayIfNeeded();
+    } else {
+        dline(L"job drain timed out with " + std::to_wstring(remainingActive) +
+              L" active process(es); skipping overlay cleanup");
+        fwprintf(stderr,
+                 L"BazelSandbox: warning: job drain timed out (%lu active process(es)); "
+                 L"skipping overlay cleanup\n",
+                 remainingActive);
+    }
 
     if (hThread) CloseHandle(hThread);
     if (hProcess) CloseHandle(hProcess);

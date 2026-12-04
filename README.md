@@ -211,7 +211,7 @@ denied accesses (2 unique, 3 total):
 ## Testing
 
 ```powershell
-# Run fast unit + GoogleTest enforcement suites (13 test targets, /W4 /WX clean):
+# Run fast unit + GoogleTest enforcement suites (14 test targets, /W4 /WX clean):
 bazel test //...
 
 # Run pure Detours-free unit suites under MSVC AddressSanitizer:

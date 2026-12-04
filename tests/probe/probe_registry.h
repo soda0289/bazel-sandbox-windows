@@ -43,5 +43,6 @@ void RegisterNativeProbes(ProbeRegistry& reg);
 void RegisterProcessProbes(ProbeRegistry& reg);
 void RegisterCwdProbes(ProbeRegistry& reg);
 void RegisterNetworkProbes(ProbeRegistry& reg);
+void RegisterConcurrencyProbes(ProbeRegistry& reg);
 
 }  // namespace probe

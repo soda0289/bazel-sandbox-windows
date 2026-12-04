@@ -425,20 +425,34 @@ DWORD WINAPI Detoured_GetCurrentDirectoryW(
         return Real_GetCurrentDirectoryW(nBufferLength, lpBuffer);
     }
 
-    // Query the real (possibly overlay-backing) current directory into our own buffer.
-    const DWORD realNeeded = Real_GetCurrentDirectoryW(0, nullptr);  // size incl null
-    if (realNeeded == 0)
+    // Query the real (possibly overlay-backing) current directory into our own buffer,
+    // retrying if another thread switches to a longer path between sizing and read so
+    // we never fall back to an unmapped backing path.
+    std::wstring real;
+    for (int attempt = 0; ; ++attempt)
     {
-        return 0;  // preserve GetLastError from the real API
+        const DWORD realNeeded = Real_GetCurrentDirectoryW(0, nullptr);  // size incl null
+        if (realNeeded == 0)
+        {
+            return 0;  // preserve GetLastError from the real API
+        }
+        real.assign(realNeeded, L'\0');
+        const DWORD got = Real_GetCurrentDirectoryW(realNeeded, &real[0]);
+        if (got == 0)
+        {
+            return 0;
+        }
+        if (got < realNeeded)
+        {
+            real.resize(got);
+            break;
+        }
+        if (attempt >= 7)
+        {
+            SetLastError(ERROR_GEN_FAILURE);
+            return 0;
+        }
     }
-    std::wstring real(realNeeded, L'\0');
-    const DWORD got = Real_GetCurrentDirectoryW(realNeeded, &real[0]);
-    if (got == 0 || got >= realNeeded)
-    {
-        // Raced/unexpected: defer to the real API's own semantics.
-        return Real_GetCurrentDirectoryW(nBufferLength, lpBuffer);
-    }
-    real.resize(got);
 
     // If the current directory lives in this action's overlay backing store, report the
     // logical execroot (virtual) path instead, so raw Win32 cwd reads (GetCurrentDirectory,

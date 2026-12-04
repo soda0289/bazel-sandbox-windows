@@ -33,6 +33,7 @@ enum class OverlayOpenAction {
     FailFileNotFound, // Fail immediately with ERROR_FILE_NOT_FOUND / STATUS_OBJECT_NAME_NOT_FOUND.
     FailPathNotFound, // Fail immediately with ERROR_PATH_NOT_FOUND / STATUS_OBJECT_PATH_NOT_FOUND.
     FailAccessDenied, // Fail immediately with ERROR_ACCESS_DENIED / STATUS_ACCESS_DENIED.
+    FailWithError,    // Fail immediately with `*failErrorOut` (e.g. ERROR_SHARING_VIOLATION on failed copy-up).
 };
 
 // Model W write-overlay redirect + input-filter helpers. All policy/reporting runs
@@ -54,7 +55,8 @@ OverlayOpenAction ResolveOverlayOpen(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,
     DWORD dwCreationDisposition,
-    std::wstring& backingOut);
+    std::wstring& backingOut,
+    DWORD* failErrorOut = nullptr);
 std::wstring ResolveOverlayOpenPath(const PolicyResult& policyResult, DWORD dwDesiredAccess, DWORD dwCreationDisposition);
 // Strips a leading \\?\ extended-length prefix from an overlay backing path so it can be
 // handed to a CHILD process (as its image path or working directory). The \\?\ form is

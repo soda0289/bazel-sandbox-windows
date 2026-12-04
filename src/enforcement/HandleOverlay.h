@@ -11,6 +11,9 @@
 //
 // Instead, we define a process-global HANDLE -> overlay map and return all HANDLEs unmodified.
 
+#pragma once
+
+#include <atomic>
 #include "FileAccessHelpers.h"
 #include "PolicyResult.h"
 
@@ -27,19 +30,26 @@ struct HandleOverlay {
     // The policy represents what operations should be allowed via operations on this handle.
     HandleOverlay(AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type)
         : Policy(policy), AccessCheck(accessCheck), Type(type), EnumerationHasBeenReported(false),
-          OverlayEnumStarted(false), OverlayEnumCursor(0), OverlayEnumFilterSet(false) { }
+          OverlayEnumStarted(false), OverlayEnumCursor(0), OverlayEnumFilterSet(false) {
+        InitializeSRWLock(&EnumLock);
+    }
 
-    HandleOverlay(const HandleOverlay& other) = default;
-    HandleOverlay& operator=(const HandleOverlay&) = default;
+    HandleOverlay(const HandleOverlay& other) = delete;
+    HandleOverlay& operator=(const HandleOverlay&) = delete;
 
     PolicyResult Policy;
     AccessCheckResult AccessCheck;
     HandleType Type;
 
+    // Synchronizes per-handle OverlayEnum* mutable fields when multiple threads
+    // share the same directory or find HANDLE. Never acquired while holding
+    // g_handleOverlayLock.
+    SRWLOCK EnumLock;
+
     // This flag is set when a directory handle enumeration is reported to BuildXL
     // by NtQueryDirectoryFile. It prevents multiple reports for the same directory
     // (some big enumerations require multiple calls to NtQueryDirectoryFile).
-    bool EnumerationHasBeenReported;
+    std::atomic<bool> EnumerationHasBeenReported;
 
     // Model W write-overlay (experimental): per-handle enumeration insertion state.
     // A directory enumeration is a POINT-IN-TIME snapshot spanning one or more
@@ -75,6 +85,18 @@ struct HandleOverlay {
     bool OverlayEnumFilterSet;
 };
 
+struct HandleOverlayEnumLock {
+    SRWLOCK* lock;
+    explicit HandleOverlayEnumLock(HandleOverlay& ov) : lock(&ov.EnumLock) {
+        AcquireSRWLockExclusive(lock);
+    }
+    ~HandleOverlayEnumLock() {
+        ReleaseSRWLockExclusive(lock);
+    }
+    HandleOverlayEnumLock(const HandleOverlayEnumLock&) = delete;
+    HandleOverlayEnumLock& operator=(const HandleOverlayEnumLock&) = delete;
+};
+
 // Sets up structures for recording handle overlays.
 // This function is suitable for DllMain - it does not assume that CRT memory allocation is available.
 void InitializeHandleOverlay();
@@ -89,6 +111,9 @@ typedef std::shared_ptr<HandleOverlay> HandleOverlayRef;
 // The new overlays wraps the policy / access check determined for the handle so far.
 // The policy represents what operations should be allowed via operations on this handle.
 void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type);
+
+// Registers a new overlay only if `handle` does not currently have one, returning the active overlay ref.
+HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type);
 
 // Tries to look up an existing overlay for the given handle. The returned ref may wrap nullptr in the event that there was no overlay found.
 HandleOverlayRef TryLookupHandleOverlay(HANDLE handle);

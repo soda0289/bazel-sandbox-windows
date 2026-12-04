@@ -15,7 +15,7 @@ Run the entire Tier 1 suite from the repository root:
 bazel test //...
 ```
 
-All 13 test targets compile cleanly under MSVC `/W4 /WX` (with the 4 Detours-free unit suites also runnable under MSVC AddressSanitizer via `--config=asan_units`), and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
+All 14 test targets compile cleanly under MSVC `/W4 /WX` (with the 4 Detours-free unit suites also executed under MSVC AddressSanitizer via `--config=asan_units` in `.github/workflows/ci.yml`), and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
 
 | Target | Coverage Focus |
 |--------|----------------|
@@ -26,7 +26,8 @@ All 13 test targets compile cleanly under MSVC `/W4 /WX` (with the 4 Detours-fre
 | `//tests:enforce_scopes_cc` | Read-only outside-`-W` baseline, blocked `-W`, nested `-r`/`-w`/`-b` overrides, single-file vs directory cones, case-insensitivity, and 3-level child/grandchild propagation. |
 | `//tests:enforce_filesystem_cc` | Win32 + NT native (`NtCreateFile`, `NtOpenFile`, `NtSetInformationFile` with `RootDirectory` handles), ANSI `*A` wrappers, pre-op compound checks (`CopyFileEx`, `CopyFile2`, `ReplaceFile`, `MoveFileWithProgress`, `CreateHardLink`), `FILE_DISPOSITION_INFO`, and `DELETE_ON_CLOSE`. |
 | `//tests:enforce_modes_cc` | Default `--filter-inputs` + `--write-overlay` matrix, `NOT_FOUND` masking, directory enumeration compaction (including entry-0 removal & multi-batch refill), CoW copy-up, whiteouts, CWD virtualization, `-S` protobuf stats, and `-D` human-readable denial summaries. |
-| `//tests:enforce_overlay_cc` | Concurrent overlay creation, copy-up, rename-over-existing, directory-enumeration splicing, and scratch isolation stress tests. |
+| `//tests:enforce_overlay_cc` | Overlay creation, copy-up, rename-over-existing, directory-enumeration splicing, and scratch isolation tests. |
+| `//tests:enforce_concurrency_cc` | Barrier-synchronized multi-thread & cross-process CoW copy-up, sharing-violation non-truncation, zero-alloc-under-lock `HandleOverlay` churn, shared-handle `NtQueryDirectoryFile` splicing, concurrent CWD switching, atomic UTF-16LE `-D`/`--trace` reporting, Winsock `ConnectEx` concurrency, and `-T` Job Object fork-tree drain. |
 | `//tests:enforce_network_cc` | `-N` (loopback IPv4/IPv6/`localhost` allowed, external TCP/UDP/DNS blocked) and `-n` (total Winsock + raw `\Device\Afd` socket block), including child inheritance. |
 | `//tests:enforce_launcher_cc` | `-l`/`-L` stdio redirection, null-stdin repair (`stdio_launcher`), `-T` timeout + `-t` kill-delay grace period, orphan grandchild Job termination, `@response` files, and x86 WoW64 fail-closed exit code `3`. |
 | `//tests:enforce_pathforms_cc` | Forward slashes, `.`/`..` segments, `\\?\` extended prefixes, `\??\` NT prefixes, UNC/volume GUID fail-closed paths, NTFS alternate data streams (`::$DATA`), `NUL` device passthrough, and non-ASCII UTF-16 paths. |
@@ -59,7 +60,7 @@ bazel test //... --test_output=errors
 Pop-Location
 ```
 
-> In GitHub Actions (`.github/workflows/ci.yml`), `native` and `coreutils` run automatically on every push/PR, and all 8 E2E workspaces run when triggered via `workflow_dispatch` (`full_e2e = true`).
+> In GitHub Actions, `.github/workflows/ci.yml` runs all 14 Tier 1 targets, the 4 ASan unit targets (`--config=asan_units`), and the `native` + `coreutils` E2E workspaces on every push/PR (with all 8 E2E workspaces available via `workflow_dispatch` `full_e2e = true`), while `.github/workflows/bazel-smoke.yml` builds/caches a patched Bazel `9.2.0` binary and runs `sandbox-strategy-smoke.ps1` + pinned `abseil` differential `smoke.ps1`.
 
 ---
 

@@ -90,6 +90,11 @@
 .PARAMETER KeepArtifacts
     Keep the clone and output bases instead of cleaning them up.
 
+.PARAMETER MinLocalPassing
+    Minimum number of targets that must pass in the local baseline build. Guards
+    CI smoke runs against false-green passes when both phases fail identically on
+    all targets due to upstream repo or toolchain breakage. Default: 0.
+
 .EXAMPLE
     pwsh tests/integration/smoke.ps1 -Bazel C:\tmp\bazel-dev.exe -Preset rules_js
 
@@ -119,6 +124,7 @@ param(
     [bool]$WindowsSymlinks = $true,
     [bool]$EnableRunfiles = $true,
     [bool]$Submodules = $false,
+    [int]$MinLocalPassing = 0,
     [switch]$KeepArtifacts,
     # Run the sandbox phase BEFORE the local phase. Default is local-first. Order
     # does not affect the differential (both phases run against fresh output bases);
@@ -188,14 +194,34 @@ if ($RepoPath) {
     # so -Submodules / a preset 'Submodules=$true' recurses them (shallow).
     $subArgs = if ($Submodules) { @('--recurse-submodules', '--shallow-submodules') } else { @() }
     if ($Ref) {
-        git clone --depth 1 @subArgs --branch $Ref $RepoUrl $checkout 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            # Ref may be a raw commit; fall back to full clone + checkout.
-            git clone @subArgs $RepoUrl $checkout 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed"; exit 3 }
-            git -C $checkout checkout $Ref 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Error "git checkout $Ref failed"; exit 3 }
-            if ($Submodules) { git -C $checkout submodule update --init --recursive --depth 1 2>&1 | Out-Null }
+        $cloned = $false
+        if ($Ref -notmatch '^[0-9a-fA-F]{40}$') {
+            git clone --depth 1 @subArgs --branch $Ref $RepoUrl $checkout 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $cloned = $true }
+        }
+        if (-not $cloned) {
+            # Raw commit SHA or unadvertised ref: try a shallow single-commit fetch
+            # before falling back to a full unshallow clone.
+            Remove-Item -LiteralPath $checkout -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $checkout | Out-Null
+            git -C $checkout init 2>&1 | Out-Null
+            git -C $checkout remote add origin $RepoUrl 2>&1 | Out-Null
+            git -C $checkout fetch --depth 1 origin $Ref 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                git -C $checkout checkout FETCH_HEAD 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { $cloned = $true }
+            }
+            if (-not $cloned) {
+                Remove-Item -LiteralPath $checkout -Recurse -Force -ErrorAction SilentlyContinue
+                git clone @subArgs $RepoUrl $checkout 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed"; exit 3 }
+                git -C $checkout checkout $Ref 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Error "git checkout $Ref failed"; exit 3 }
+            }
+            if ($Submodules) {
+                git -C $checkout submodule update --init --recursive --depth 1 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Error "git submodule update failed"; exit 3 }
+            }
         }
     } else {
         git clone --depth 1 @subArgs $RepoUrl $checkout 2>&1 | Out-Null
@@ -385,8 +411,11 @@ try {
         else { $sbxOnlyPass.Add($label) }
     }
 
+    $localPassed = @($localStatus.Values | Where-Object { $_ }).Count
+
     Info ''
     Info "== differential result =="
+    Info ("   local pass:           {0}" -f $localPassed)
     Info ("   both pass:            {0}" -f $bothPass)
     Info ("   both fail (not ours): {0}" -f $bothFail.Count)
     Info ("   sandbox-only pass:    {0}" -f $sbxOnlyPass.Count)
@@ -445,6 +474,12 @@ try {
         # A regression is exactly when the artifacts (BEP + build logs + output bases)
         # are worth keeping for diagnosis, so preserve them even without -KeepArtifacts.
         $keepForDebug = $true
+    } elseif ($MinLocalPassing -gt 0 -and $localPassed -lt $MinLocalPassing) {
+        Info ''
+        Warn "local baseline passed only $localPassed target(s), fewer than -MinLocalPassing $MinLocalPassing."
+        Info "== FAILED: insufficient local baseline passes ($localPassed < $MinLocalPassing) =="
+        $exitCode = 1
+        $keepForDebug = $true
     } else {
         Info ''
         Info "== OK: no sandbox regressions =="
@@ -458,8 +493,15 @@ try {
     }
 }
 finally {
-    & $Bazel "--output_user_root=$localBase" shutdown 2>&1 | Out-Null
-    & $Bazel "--output_user_root=$sbxBase"   shutdown 2>&1 | Out-Null
+    if ($wsDir -and (Test-Path -LiteralPath $wsDir)) {
+        Push-Location $wsDir
+        try {
+            & $Bazel "--output_user_root=$localBase" shutdown 2>&1 | Out-Null
+            & $Bazel "--output_user_root=$sbxBase"   shutdown 2>&1 | Out-Null
+        } finally {
+            Pop-Location
+        }
+    }
     if (-not $KeepArtifacts -and -not $keepForDebug) {
         Start-Sleep -Seconds 2
         Remove-Item -LiteralPath $WorkRoot -Recurse -Force -ErrorAction SilentlyContinue

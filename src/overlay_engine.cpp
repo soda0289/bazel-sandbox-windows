@@ -358,6 +358,11 @@ bool StageOverlayCopyFromReal(
         return false;
     }
 
+    if (!allowReplace && OverlayPathExists(destBacking) && !OverlayIsDirectory(destBacking))
+    {
+        return true;
+    }
+
     EnsureBackingParentDirs(destBacking);
 
     std::wstring extSrc;
@@ -385,12 +390,29 @@ bool StageOverlayCopyFromReal(
                GetCurrentProcessId(), GetCurrentThreadId(), seq);
     std::wstring tmpStage = stageDir + leaf;
 
-    if (!CopyFileW(extSrc.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/))
+    BOOL copied = FALSE;
+    DWORD copyErr = ERROR_SUCCESS;
+    const DWORD kRetryDelaysMs[] = { 5, 10 };
+    for (size_t attempt = 0; ; ++attempt)
     {
-        DWORD err = GetLastError();
+        copied = CopyFileW(extSrc.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/);
+        if (copied)
+        {
+            break;
+        }
+        copyErr = GetLastError();
         DeleteFileW(tmpStage.c_str());
-        SetLastError(err);
-        return false;
+        if (!allowReplace && OverlayPathExists(destBacking) && !OverlayIsDirectory(destBacking))
+        {
+            return true;
+        }
+        if (attempt >= (sizeof(kRetryDelaysMs) / sizeof(kRetryDelaysMs[0])) ||
+            (copyErr != ERROR_SHARING_VIOLATION && copyErr != ERROR_ACCESS_DENIED))
+        {
+            SetLastError(copyErr);
+            return false;
+        }
+        Sleep(kRetryDelaysMs[attempt]);
     }
 
     // Bazel marks bazel-out artifacts read-only on disk; strip READONLY on the
@@ -402,23 +424,55 @@ bool StageOverlayCopyFromReal(
     }
 
     DWORD moveFlags = allowReplace ? MOVEFILE_REPLACE_EXISTING : 0;
-    if (!MoveFileExW(tmpStage.c_str(), destBacking.c_str(), moveFlags))
+    const DWORD kMoveRetryDelaysMs[] = { 5, 10, 20 };
+    for (size_t attempt = 0; ; ++attempt)
     {
+        if (MoveFileExW(tmpStage.c_str(), destBacking.c_str(), moveFlags))
+        {
+            return true;
+        }
         DWORD err = GetLastError();
-        DeleteFileW(tmpStage.c_str());
-        SetLastError(err);
-        return false;
+        if (!allowReplace)
+        {
+            // First-writer-wins: if a concurrent thread or sibling process already
+            // published destBacking (which on NTFS yields ERROR_ALREADY_EXISTS,
+            // ERROR_FILE_EXISTS, or ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION when
+            // the winner holds an open handle), discard our private stage and treat
+            // publication as satisfied.
+            if ((err == ERROR_ALREADY_EXISTS ||
+                 err == ERROR_FILE_EXISTS ||
+                 err == ERROR_ACCESS_DENIED ||
+                 err == ERROR_SHARING_VIOLATION) &&
+                OverlayPathExists(destBacking) &&
+                !OverlayIsDirectory(destBacking))
+            {
+                DeleteFileW(tmpStage.c_str());
+                return true;
+            }
+        }
+        if (attempt >= (sizeof(kMoveRetryDelaysMs) / sizeof(kMoveRetryDelaysMs[0])) ||
+            (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED))
+        {
+            DeleteFileW(tmpStage.c_str());
+            SetLastError(err);
+            return false;
+        }
+        Sleep(kMoveRetryDelaysMs[attempt]);
     }
-    return true;
 }
 
 OverlayOpenAction ResolveOverlayOpen(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,
     DWORD dwCreationDisposition,
-    std::wstring& backingOut)
+    std::wstring& backingOut,
+    DWORD* failErrorOut)
 {
     backingOut.clear();
+    if (failErrorOut != nullptr)
+    {
+        *failErrorOut = ERROR_SUCCESS;
+    }
     if (!ShouldRedirectToOverlay(policyResult))
     {
         return OverlayOpenAction::PassThrough;
@@ -567,6 +621,20 @@ OverlayOpenAction ResolveOverlayOpen(
                 {
                     CloseHandle(hSeed);
                 }
+                else
+                {
+                    DWORD seedErr = GetLastError();
+                    if (seedErr != ERROR_FILE_EXISTS &&
+                        seedErr != ERROR_ALREADY_EXISTS &&
+                        !OverlayPathExists(baseBacking))
+                    {
+                        if (failErrorOut != nullptr)
+                        {
+                            *failErrorOut = (seedErr != ERROR_SUCCESS) ? seedErr : ERROR_ACCESS_DENIED;
+                        }
+                        return OverlayOpenAction::FailWithError;
+                    }
+                }
             }
             else if (isAlternateNamedStream ||
                      (dwCreationDisposition != CREATE_ALWAYS &&
@@ -575,7 +643,15 @@ OverlayOpenAction ResolveOverlayOpen(
                 // Copy original bytes + attributes so a rejected TRUNCATE_EXISTING
                 // (e.g. missing GENERIC_WRITE or FILE_ATTRIBUTE_READONLY) fails with
                 // the authentic OS error while preserving the file's original content.
-                StageOverlayCopyFromReal(realWidePath, baseBacking, false);
+                if (!StageOverlayCopyFromReal(realWidePath, baseBacking, false))
+                {
+                    DWORD stageErr = GetLastError();
+                    if (failErrorOut != nullptr)
+                    {
+                        *failErrorOut = (stageErr != ERROR_SUCCESS) ? stageErr : ERROR_ACCESS_DENIED;
+                    }
+                    return OverlayOpenAction::FailWithError;
+                }
             }
         }
 
@@ -658,18 +734,30 @@ static std::wstring InheritedOverlayWorkingDirectory()
         return std::wstring();
     }
 
-    const DWORD len = GetCurrentDirectoryW(0, nullptr);
-    if (len == 0)
+    std::wstring cwd;
+    for (int attempt = 0; attempt < 4; ++attempt)
     {
-        return std::wstring();
+        const DWORD len = GetCurrentDirectoryW(0, nullptr);
+        if (len == 0)
+        {
+            return std::wstring();
+        }
+        cwd.assign(len, L'\0');
+        const DWORD got = GetCurrentDirectoryW(len, &cwd[0]);
+        if (got == 0)
+        {
+            return std::wstring();
+        }
+        if (got < len)
+        {
+            cwd.resize(got);
+            break;
+        }
+        if (attempt == 3)
+        {
+            return std::wstring();
+        }
     }
-    std::wstring cwd(len, L'\0');
-    const DWORD got = GetCurrentDirectoryW(len, &cwd[0]);
-    if (got == 0 || got >= len)
-    {
-        return std::wstring();
-    }
-    cwd.resize(got);
 
     if (!bazelsandbox::IsPathUnderRootOrdinalCi(cwd, g_bazelWriteOverlayRoot))
     {

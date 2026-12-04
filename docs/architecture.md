@@ -228,13 +228,14 @@ Build actions frequently spawn deep process trees (`cmd.exe` -> `bash.exe` -> `p
 
 ## 8. Critical Build & Runtime Invariants
 
- Maintainers modifying `src/` or `src/enforcement/` must preserve four non-negotiable invariants:
+ Maintainers modifying `src/` or `src/enforcement/` must preserve five non-negotiable invariants:
 
 1. **Static CRT Linkage (`/MT`, No `_DLL`):**
    * `DetoursServices.dll` is injected into arbitrary binaries (which may load incompatible `vcruntime` / `msvcp` DLL versions or run before CRT initialization stabilizes). Linking `/MT` (`--features=static_link_msvcrt` in `.bazelrc`, enforced by `#ifdef _DLL` `#error` in `DetoursServices.cpp`) embeds a self-contained static CRT in the DLL.
 2. **TLS Recursion Guard (`TlsContext`):** Inside any detoured hook, internal helper calls (`GetFileAttributesW`, `CreateFileW`, overlay copy-up, report file writes) must run under recursion suppression or call saved `Real_*` trampolines directly so hooks never re-enter themselves infinitely.
-3. **Pre-Operation Checks on Compound Win32 Routines:** High-level Win32 APIs (`CopyFileExW`, `MoveFileWithProgressW`, `ReplaceFileW`, `CreateHardLinkW`) perform multiple internal NT calls and can create partial destination files or truncate targets before failing. Hooks must validate *both* source read policy and destination write policy **before** invoking any underlying trampoline.
-4. **Warning-Clean Core Targets (`/W4 /WX`):** All root and enforcement targets (`//:manifest_builder`, `//:network_detours`, `//:BazelSandbox`, `//tests:*`, `//tests/e2e:e2e_harness`) build with `/W4 /WX`.
+3. **Zero Heap Allocation Inside `g_handleOverlayLock` & First-Writer-Wins Copy-Up:** `HandleOverlayMap` uses C++17 `std::map::node_type` (`extract`/`insert`) so all heap allocations and `HandleOverlay` destructions occur *outside* `g_handleOverlayLock` (avoiding `HeapLock -> NtClose -> g_handleOverlayLock` lock-order inversion), per-handle `SRWLOCK EnumLock` serializes shared-handle `NtQueryDirectoryFile` state, and CoW staging publishes via first-writer-wins `MoveFileExW(..., /*dwFlags=*/0)` while propagating genuine copy-up read errors instead of truncating upper files.
+4. **Pre-Operation Checks on Compound Win32 Routines:** High-level Win32 APIs (`CopyFileExW`, `MoveFileWithProgressW`, `ReplaceFileW`, `CreateHardLinkW`) perform multiple internal NT calls and can create partial destination files or truncate targets before failing. Hooks must validate *both* source read policy and destination write policy **before** invoking any underlying trampoline.
+5. **Warning-Clean Core Targets (`/W4 /WX`):** All root and enforcement targets (`//:manifest_builder`, `//:network_detours`, `//:BazelSandbox`, `//tests:*`, `//tests/e2e:e2e_harness`) build with `/W4 /WX`.
 
 ---
 

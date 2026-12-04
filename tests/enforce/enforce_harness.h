@@ -71,19 +71,33 @@ class EnforceTest : public ::testing::Test {
     int RunProbe(const std::vector<std::wstring>& sandboxArgs,
                  const std::vector<std::wstring>& probeArgs);
 
+    // Same as RunProbe, with an explicit timeout in milliseconds; terminates and
+    // fails the test with kHarnessError if the child hangs.
+    int RunProbeTimed(const std::vector<std::wstring>& sandboxArgs,
+                      const std::vector<std::wstring>& probeArgs,
+                      DWORD timeoutMs);
+
     // Like RunProbe but passes NO implicit -H (caller controls the read mode).
     int RunProbeRaw(const std::vector<std::wstring>& sandboxArgs,
                     const std::vector<std::wstring>& probeArgs);
+    int RunProbeRawTimed(const std::vector<std::wstring>& sandboxArgs,
+                         const std::vector<std::wstring>& probeArgs,
+                         DWORD timeoutMs);
 
     // Runs "BazelSandbox <sandboxArgs>" directly: no implicit -H, no "--", and
     // no probe appended. The caller supplies the entire tail (including its own
     // "--" and target). Used by the launcher CLI-contract and cross-bitness
     // cases, which target the launcher itself rather than the probe.
     int RunSandbox(const std::vector<std::wstring>& sandboxArgs);
+    int RunSandboxTimed(const std::vector<std::wstring>& sandboxArgs, DWORD timeoutMs);
 
     // Runs an arbitrary executable with the given args and returns its exit
     // code. Std handles go to NUL. Used to drive stdio_launcher and mklink.
-    int RunExe(const std::wstring& exe, const std::vector<std::wstring>& args);
+    int RunExe(const std::wstring& exe, const std::vector<std::wstring>& args,
+               DWORD timeoutMs = 60000);
+
+    // Generates a unique Local\ named kernel object identifier for barriers.
+    static std::wstring UniqueEventName();
 
     // Sets the working directory used for subsequently launched children (the
     // launcher resolves relative scope paths against its own cwd). Empty = inherit
@@ -126,8 +140,9 @@ class EnforceTest : public ::testing::Test {
    private:
     int RunProbeImpl(bool hermetic,
                      const std::vector<std::wstring>& sandboxArgs,
-                     const std::vector<std::wstring>& probeArgs);
-    int RunCommandLine(const std::wstring& cmd);
+                     const std::vector<std::wstring>& probeArgs,
+                     DWORD timeoutMs = 60000);
+    int RunCommandLine(const std::wstring& cmd, DWORD timeoutMs = 60000);
 
     std::filesystem::path tempRoot_;
     std::wstring launchDir_;

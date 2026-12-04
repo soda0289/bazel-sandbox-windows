@@ -13,12 +13,22 @@ HandleOverlayMap* g_handleOverlayMap;
 
 class HandleOverlayMap {
 public:
-    void MapRegisterHandleOverlay(HANDLE handle, HandleOverlayRef& newRef) {
+    using MapType = std::map<HANDLE, HandleOverlayRef>;
+    using NodeType = MapType::node_type;
 
-        // Now, insert (move-assign to empty) or replace (destruct then move-assign). Note that despite perhaps
-        // holding g_handleOverlayLock, we require here that shared_ptr is thread safe for refcount changes (as documented).
-        // When destructing, we need to atomically decrement the ref-count ; some other routine may still be using another ref to the same overlay.
-        m_map[handle] = std::move(newRef);
+    NodeType ReplaceHandleOverlayNode(HANDLE handle, NodeType&& newNode) {
+        NodeType oldNode = m_map.extract(handle);
+        m_map.insert(std::move(newNode));
+        return oldNode;
+    }
+
+    HandleOverlayRef InsertIfAbsentNode(HANDLE handle, NodeType& newNode) {
+        auto iter = m_map.find(handle);
+        if (iter != m_map.end()) {
+            return HandleOverlayRef(iter->second);
+        }
+        auto ins = m_map.insert(std::move(newNode));
+        return ins.position != m_map.end() ? HandleOverlayRef(ins.position->second) : HandleOverlayRef();
     }
 
     HandleOverlayRef TryLookupHandleOverlay(HANDLE handle) {
@@ -32,12 +42,12 @@ public:
         }
     }
 
-    void CloseHandleOverlay(HANDLE handle) {
-        m_map.erase(handle);
+    NodeType ExtractHandleOverlayNode(HANDLE handle) {
+        return m_map.extract(handle);
     }
 
 private:
-    std::map<HANDLE, HandleOverlayRef> m_map;
+    MapType m_map;
 };
 
 // Holds g_handleOverlayLock
@@ -70,20 +80,36 @@ void InitializeHandleOverlay() {
 }
 
 void RegisterHandleOverlay(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type) {
-    // First we create a shared_ptr for a new HandleOverlay (ref count 1).
-    // Note: This must be created outside of the HandleOverlayLockGuard lock below,
-    //       because otherwise we will get a deadlock - the HandleMap lock and the RtlAllocHeap in the OS heap allocator lock.
+    // Allocate both the HandleOverlay object AND its std::map tree node OUTSIDE
+    // g_handleOverlayLock, and release any displaced node/ref OUTSIDE the lock.
+    // RtlAllocateHeap can call NtClose while holding the OS heap lock, so zero
+    // heap allocations or frees may occur while holding g_handleOverlayLock.
     HandleOverlayRef newRef = std::make_shared<HandleOverlay>(accessCheck, policy, type);
-
-    // Get an extra reference to the handle. This way the shared_ptr is not deleted when removed from the map.
-    // (See CloseHandleOverlay for the full deadlock-avoidance rationale.)
-    HandleOverlayRef overlay = TryLookupHandleOverlay(handle);
+    HandleOverlayMap::MapType staging;
+    staging.emplace(handle, std::move(newRef));
+    HandleOverlayMap::NodeType newNode = staging.extract(staging.begin());
+    HandleOverlayMap::NodeType oldNode;
 
     {
         HandleOverlayLockGuard lock;
         HandleOverlayMap* map = lock.GetGlobalOverlayMap();
-        map->MapRegisterHandleOverlay(handle, newRef);
+        oldNode = map->ReplaceHandleOverlayNode(handle, std::move(newNode));
     }
+}
+
+HandleOverlayRef RegisterOrGetHandleOverlayIfAbsent(HANDLE handle, AccessCheckResult const& accessCheck, PolicyResult const& policy, HandleType type) {
+    HandleOverlayRef newRef = std::make_shared<HandleOverlay>(accessCheck, policy, type);
+    HandleOverlayMap::MapType staging;
+    staging.emplace(handle, std::move(newRef));
+    HandleOverlayMap::NodeType newNode = staging.extract(staging.begin());
+
+    HandleOverlayRef active;
+    {
+        HandleOverlayLockGuard lock;
+        HandleOverlayMap* map = lock.GetGlobalOverlayMap();
+        active = map->InsertIfAbsentNode(handle, newNode);
+    }
+    return active;
 }
 
 HandleOverlayRef TryLookupHandleOverlay(HANDLE handle) {
@@ -93,20 +119,13 @@ HandleOverlayRef TryLookupHandleOverlay(HANDLE handle) {
 }
 
 void CloseHandleOverlay(HANDLE handle) {
-    // Get an extra reference to the handle. This way the shared_ptr is not deleted when removed from the
-    // map. The removal from the map happens while holding the HandleOverlayLockGuard lock (see below).
-    // If the map holds the last ref to the shared_ptr, when removing it, the destructor of the object will be called,
-    // thus triggering deletion of the object from the OS heap - RtlFreeHeap. The freeing of memory happens
-    // while a heap lock is held - so if destruction happens, the order of lock aquisition is HandleMapLock--> HeapLock.
-    // RtlAllocateHeap also calls NtClose, while holding the heap lock, so it is possible to try to get the locks in
-    // order HeapLock-->HandleMapLock. These two clearly point to a deadlock due to inverted lock aquisition.
-    HandleOverlayRef overlay = TryLookupHandleOverlay(handle);
-
+    // Extract the std::map node in a single lock acquisition and let both the
+    // tree node and its HandleOverlayRef destruct OUTSIDE g_handleOverlayLock,
+    // avoiding both HeapLock <-> HandleMapLock inversion and two-step TOCTOU.
+    HandleOverlayMap::NodeType removedNode;
     {
-        // Extra scope here to make sure the lock is destroyed before the overlay above goes out of scope
-        // and releases the last ref to the object pointer.
         HandleOverlayLockGuard lock;
         HandleOverlayMap* map = lock.GetGlobalOverlayMap();
-        map->CloseHandleOverlay(handle);
+        removedNode = map->ExtractHandleOverlayNode(handle);
     }
 }

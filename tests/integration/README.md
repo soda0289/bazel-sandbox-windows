@@ -143,7 +143,14 @@ pwsh tests/integration/smoke.ps1 -Bazel C:\tmp\bazel-dev.exe `
 
 Key flags: `-Preset <name>`, `-RepoUrl`/`-Ref`/`-RepoPath`, `-Subdir` (workspace is
 a sub-dir of the repo), `-Targets` (default `//...`), `-Sandbox`,
-`-RepositoryCache`, `-ExtraBuildArgs`, `-HostJvmArgs`, `-KeepArtifacts`.
+`-RepositoryCache`, `-ExtraBuildArgs`, `-HostJvmArgs`, `-MinLocalPassing <N>` (guards
+CI runs against false-green passes when `local` passes fewer than `N` targets),
+`-KeepArtifacts`.
+
+In GitHub Actions, [`.github/workflows/bazel-smoke.yml`](../../.github/workflows/bazel-smoke.yml)
+compiles and caches a patched Bazel `9.2.0` binary (`integration/bazel-9-windows-sandbox.patch`)
+and runs both `sandbox-strategy-smoke.ps1` and `smoke.ps1 -Preset abseil -MinLocalPassing 3`
+on patch/harness PRs, manual dispatch, and a twice-weekly schedule.
 
 Exit codes: `0` no sandbox regressions, `1` one or more regressions, `2` missing
 prerequisite, `3` environment could not resolve modules / clone.

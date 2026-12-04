@@ -443,8 +443,9 @@ static NTSTATUS DetoursNtCreateFileCommon(
     UNICODE_STRING overlayNtName;
     OBJECT_ATTRIBUTES overlayObjectAttributes;
     std::wstring overlayBackingNt;
+    DWORD overlayFailError = ERROR_SUCCESS;
     const OverlayOpenAction overlayAction =
-        ResolveOverlayOpen(policyResult, DesiredAccess, win32Disposition, overlayBackingNt);
+        ResolveOverlayOpen(policyResult, DesiredAccess, win32Disposition, overlayBackingNt, &overlayFailError);
     if (overlayAction == OverlayOpenAction::FailAccessDenied)
     {
         AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
@@ -456,12 +457,44 @@ static NTSTATUS DetoursNtCreateFileCommon(
     NTSTATUS result = static_cast<NTSTATUS>(0);
     bool downgradedOpenIf = false;
     if (overlayAction == OverlayOpenAction::FailFileNotFound ||
-        overlayAction == OverlayOpenAction::FailPathNotFound)
+        overlayAction == OverlayOpenAction::FailPathNotFound ||
+        overlayAction == OverlayOpenAction::FailWithError)
     {
         if (FileHandle != nullptr) *FileHandle = INVALID_HANDLE_VALUE;
-        result = (overlayAction == OverlayOpenAction::FailFileNotFound)
-            ? static_cast<NTSTATUS>(0xC0000034L)  // STATUS_OBJECT_NAME_NOT_FOUND
-            : static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
+        if (overlayAction == OverlayOpenAction::FailWithError)
+        {
+            error = (overlayFailError != ERROR_SUCCESS)
+                ? overlayFailError
+                : static_cast<DWORD>(ERROR_ACCESS_DENIED);
+            switch (error)
+            {
+            case ERROR_SHARING_VIOLATION:
+                result = static_cast<NTSTATUS>(0xC0000043L); // STATUS_SHARING_VIOLATION
+                break;
+            case ERROR_LOCK_VIOLATION:
+                result = static_cast<NTSTATUS>(0xC0000054L); // STATUS_FILE_LOCK_CONFLICT
+                break;
+            case ERROR_FILE_NOT_FOUND:
+                result = static_cast<NTSTATUS>(0xC0000034L); // STATUS_OBJECT_NAME_NOT_FOUND
+                break;
+            case ERROR_PATH_NOT_FOUND:
+                result = static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
+                break;
+            case ERROR_DISK_FULL:
+            case ERROR_HANDLE_DISK_FULL:
+                result = static_cast<NTSTATUS>(0xC000007FL); // STATUS_DISK_FULL
+                break;
+            default:
+                result = DETOURS_STATUS_ACCESS_DENIED;
+                break;
+            }
+        }
+        else
+        {
+            result = (overlayAction == OverlayOpenAction::FailFileNotFound)
+                ? static_cast<NTSTATUS>(0xC0000034L)  // STATUS_OBJECT_NAME_NOT_FOUND
+                : static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
+        }
     }
     else
     {

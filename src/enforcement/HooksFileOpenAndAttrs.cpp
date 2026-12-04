@@ -133,8 +133,9 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     // Model W write-overlay: resolve open routing before calling the OS.
     std::wstring overlayOpenPath;
+    DWORD overlayFailError = ERROR_SUCCESS;
     const OverlayOpenAction overlayAction =
-        ResolveOverlayOpen(policyResult, dwDesiredAccess, dwCreationDisposition, overlayOpenPath);
+        ResolveOverlayOpen(policyResult, dwDesiredAccess, dwCreationDisposition, overlayOpenPath, &overlayFailError);
     if (overlayAction == OverlayOpenAction::FailAccessDenied)
     {
         AccessCheckResult overlayDeny = AccessCheckResult::DenyOrWarn(RequestedAccess::Write);
@@ -146,11 +147,21 @@ HANDLE WINAPI Detoured_CreateFileW(
     HANDLE handle = INVALID_HANDLE_VALUE;
     bool downgradedOpenAlways = false;
     if (overlayAction == OverlayOpenAction::FailFileNotFound ||
-        overlayAction == OverlayOpenAction::FailPathNotFound)
+        overlayAction == OverlayOpenAction::FailPathNotFound ||
+        overlayAction == OverlayOpenAction::FailWithError)
     {
-        error = (overlayAction == OverlayOpenAction::FailFileNotFound)
-            ? static_cast<DWORD>(ERROR_FILE_NOT_FOUND)
-            : static_cast<DWORD>(ERROR_PATH_NOT_FOUND);
+        if (overlayAction == OverlayOpenAction::FailWithError)
+        {
+            error = (overlayFailError != ERROR_SUCCESS)
+                ? overlayFailError
+                : static_cast<DWORD>(ERROR_ACCESS_DENIED);
+        }
+        else
+        {
+            error = (overlayAction == OverlayOpenAction::FailFileNotFound)
+                ? static_cast<DWORD>(ERROR_FILE_NOT_FOUND)
+                : static_cast<DWORD>(ERROR_PATH_NOT_FOUND);
+        }
     }
     else
     {

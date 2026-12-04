@@ -1065,7 +1065,14 @@ BOOL WINAPI Detoured_ReplaceFileW(
                         : (L"\\\\?\\" + vpath);
                     if (OverlayPathExists(realWide.c_str()))
                     {
-                        StageOverlayCopyFromReal(realWide, ovReplaced, false);
+                        if (!StageOverlayCopyFromReal(realWide, ovReplaced, false))
+                        {
+                            DWORD stageErr = GetLastError();
+                            if (stageErr == ERROR_SUCCESS) stageErr = ERROR_ACCESS_DENIED;
+                            ReportIfNeeded(replacedAccess, replacedOpContext, replacedPolicy, stageErr, stageErr);
+                            SetLastError(stageErr);
+                            return FALSE;
+                        }
                     }
                 }
                 effReplaced = ovReplaced.c_str();

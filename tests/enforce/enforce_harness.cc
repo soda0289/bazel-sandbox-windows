@@ -132,17 +132,30 @@ std::wstring EnforceTest::Join(const std::wstring& dir, const std::wstring& name
 
 int EnforceTest::RunProbe(const std::vector<std::wstring>& sandboxArgs,
                           const std::vector<std::wstring>& probeArgs) {
-    return RunProbeImpl(true, sandboxArgs, probeArgs);
+    return RunProbeImpl(true, sandboxArgs, probeArgs, 60000);
+}
+
+int EnforceTest::RunProbeTimed(const std::vector<std::wstring>& sandboxArgs,
+                               const std::vector<std::wstring>& probeArgs,
+                               DWORD timeoutMs) {
+    return RunProbeImpl(true, sandboxArgs, probeArgs, timeoutMs);
 }
 
 int EnforceTest::RunProbeRaw(const std::vector<std::wstring>& sandboxArgs,
                              const std::vector<std::wstring>& probeArgs) {
-    return RunProbeImpl(false, sandboxArgs, probeArgs);
+    return RunProbeImpl(false, sandboxArgs, probeArgs, 60000);
+}
+
+int EnforceTest::RunProbeRawTimed(const std::vector<std::wstring>& sandboxArgs,
+                                  const std::vector<std::wstring>& probeArgs,
+                                  DWORD timeoutMs) {
+    return RunProbeImpl(false, sandboxArgs, probeArgs, timeoutMs);
 }
 
 int EnforceTest::RunProbeImpl(bool hermetic,
                               const std::vector<std::wstring>& sandboxArgs,
-                              const std::vector<std::wstring>& probeArgs) {
+                              const std::vector<std::wstring>& probeArgs,
+                              DWORD timeoutMs) {
     const Tools& t = GetTools();
 
     std::vector<std::wstring> args;
@@ -161,24 +174,38 @@ int EnforceTest::RunProbeImpl(bool hermetic,
     args.push_back(L"--");
     args.push_back(t.probe);
     for (const auto& a : probeArgs) args.push_back(a);
-    return RunExe(t.sandbox, args);
+    return RunExe(t.sandbox, args, timeoutMs);
 }
 
 int EnforceTest::RunSandbox(const std::vector<std::wstring>& sandboxArgs) {
-    return RunExe(GetTools().sandbox, sandboxArgs);
+    return RunExe(GetTools().sandbox, sandboxArgs, 60000);
+}
+
+int EnforceTest::RunSandboxTimed(const std::vector<std::wstring>& sandboxArgs,
+                                 DWORD timeoutMs) {
+    return RunExe(GetTools().sandbox, sandboxArgs, timeoutMs);
 }
 
 int EnforceTest::RunExe(const std::wstring& exe,
-                        const std::vector<std::wstring>& args) {
+                        const std::vector<std::wstring>& args,
+                        DWORD timeoutMs) {
     std::wstring cmd = EscapeArg(exe);
     for (const auto& a : args) {
         cmd.push_back(L' ');
         cmd += EscapeArg(a);
     }
-    return RunCommandLine(cmd);
+    return RunCommandLine(cmd, timeoutMs);
 }
 
-int EnforceTest::RunCommandLine(const std::wstring& cmd) {
+std::wstring EnforceTest::UniqueEventName() {
+    static volatile LONG s_seq = 0;
+    const LONG seq = InterlockedIncrement(&s_seq);
+    return L"Local\\bzlsbx_ev_" + std::to_wstring(GetCurrentProcessId()) +
+           L"_" + std::to_wstring(GetTickCount64()) + L"_" +
+           std::to_wstring(seq);
+}
+
+int EnforceTest::RunCommandLine(const std::wstring& cmd, DWORD timeoutMs) {
     // Send the child's std handles to NUL so the probe's (rare) output does not
     // pollute the test log. All three must be valid inheritable handles.
     SECURITY_ATTRIBUTES sa{};
@@ -207,7 +234,15 @@ int EnforceTest::RunCommandLine(const std::wstring& cmd) {
         ADD_FAILURE() << "CreateProcess failed (" << GetLastError() << ")";
         return kHarnessError;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD wr = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, kHarnessError);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        ADD_FAILURE() << "Child process timed out after " << timeoutMs << " ms";
+        return kHarnessError;
+    }
     DWORD code = kHarnessError;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);

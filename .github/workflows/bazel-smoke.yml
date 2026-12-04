@@ -1,0 +1,197 @@
+name: Patched Bazel 9 Smoke
+
+on:
+  pull_request:
+    paths:
+      - "integration/**"
+      - "tests/integration/**"
+      - ".github/workflows/bazel-smoke.yml"
+  schedule:
+    # Twice weekly (Mon & Thu 07:00 UTC) keeps the 7-day GitHub Actions cache
+    # for the patched Bazel 9.2.0 binary warm on the default branch.
+    - cron: "0 7 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Preset from tests/integration/smoke-repos.psd1"
+        type: string
+        default: "abseil"
+      ref:
+        description: "Optional git ref/SHA override for the selected preset"
+        type: string
+        default: ""
+      min_local_passing:
+        description: "Minimum targets that must pass in local baseline"
+        type: number
+        default: 3
+
+concurrency:
+  group: bazel-smoke-${{ github.ref }}
+  # Do not cancel an in-flight cold Bazel bootstrap build before it saves C:/pb.
+  cancel-in-progress: false
+
+env:
+  BAZEL_REPO_CACHE: C:/bazel-repo-cache
+  BAZEL_DISK_CACHE: C:/bazel-disk-cache
+  UPSTREAM_BAZEL_TAG: "9.2.0"
+  UPSTREAM_BAZEL_SHA: "8220c6198837d5c13d53fea211cf3282aa12408a"
+  BOOTSTRAP_BAZEL_VERSION: "9.1.1"
+  DEFAULT_ABSEIL_SHA: "485cb766bb42c250bb0f66dbffff7b39f1c477d3"
+
+jobs:
+  patched-bazel-smoke:
+    name: Patched Bazel 9 Strategy & Differential Smoke
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Bazelisk and MSYS2 tools
+        shell: pwsh
+        run: |
+          if (-not (Get-Command bazel -ErrorAction SilentlyContinue)) {
+            $dest = Join-Path $env:RUNNER_TEMP "bazelbin"
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Invoke-WebRequest -Uri "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-windows-amd64.exe" -OutFile "$dest\bazel.exe"
+            $env:PATH = "$dest;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $dest
+          }
+          if (Test-Path -LiteralPath 'C:\msys64\usr\bin\bash.exe') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\msys64\usr\bin'
+            Add-Content -Path $env:GITHUB_ENV -Value 'BAZEL_SH=C:\msys64\usr\bin\bash.exe'
+          }
+          bazel --version
+
+      - name: Cache Bazel repository and disk caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:/bazel-repo-cache
+            C:/bazel-disk-cache
+          key: bazel-smoke-deps-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', '.bazelrc') }}
+          restore-keys: |
+            bazel-smoke-deps-
+            bazel-win-
+
+      - name: Build and stage BazelSandbox release binaries
+        shell: pwsh
+        run: |
+          try {
+            bazel --output_user_root=C:/b build -c opt `
+              --repository_cache=$env:BAZEL_REPO_CACHE `
+              --disk_cache=$env:BAZEL_DISK_CACHE `
+              //:BazelSandbox //:DetoursServices.dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $binDir = (bazel --output_user_root=C:/b info -c opt bazel-bin).Trim()
+            New-Item -ItemType Directory -Force -Path 'C:\sbx' | Out-Null
+            Copy-Item "$binDir\BazelSandbox.exe" 'C:\sbx\BazelSandbox.exe' -Force
+            Copy-Item "$binDir\DetoursServices.dll" 'C:\sbx\DetoursServices.dll' -Force
+          } finally {
+            bazel --output_user_root=C:/b shutdown
+          }
+
+      - name: Restore cached patched Bazel 9.2.0 binary
+        id: pb-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/pb
+          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
+
+      - name: Build patched Bazel 9.2.0 on cache miss
+        if: steps.pb-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $srcDir = 'C:\src\bazel'
+          $patchFile = Join-Path $env:GITHUB_WORKSPACE 'integration\bazel-9-windows-sandbox.patch'
+          New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+          git -C $srcDir init
+          git -C $srcDir remote add origin https://github.com/bazelbuild/bazel.git
+          git -C $srcDir fetch --depth 1 origin $env:UPSTREAM_BAZEL_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $srcDir checkout FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git -C $srcDir apply --verbose $patchFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Push-Location $srcDir
+          try {
+            $env:USE_BAZEL_VERSION = $env:BOOTSTRAP_BAZEL_VERSION
+            bazel --output_user_root=C:/b_pb build //src:bazel `
+              --repository_cache=$env:BAZEL_REPO_CACHE `
+              --local_resources=memory=HOST_RAM*.6 `
+              "--embed_label=$($env:UPSTREAM_BAZEL_TAG)-windows-sandbox"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            New-Item -ItemType Directory -Force -Path 'C:\pb' | Out-Null
+            Copy-Item 'C:\src\bazel\bazel-bin\src\bazel.exe' 'C:\pb\bazel.exe' -Force
+          } finally {
+            bazel --output_user_root=C:/b_pb shutdown
+            Pop-Location
+            Remove-Item Env:USE_BAZEL_VERSION -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Remove-Item -LiteralPath $srcDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath 'C:\b_pb' -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Save patched Bazel 9.2.0 binary to cache
+        if: steps.pb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/pb
+          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
+
+      - name: Verify patched Bazel binary
+        shell: pwsh
+        run: |
+          $ver = (& 'C:\pb\bazel.exe' --version | Out-String).Trim()
+          Write-Host "Patched Bazel version: $ver"
+          if ($ver -notmatch 'windows-sandbox') {
+            throw "Expected stamped patched Bazel binary, got: $ver"
+          }
+
+      - name: Run windows-sandbox strategy engagement smoke test
+        shell: pwsh
+        run: |
+          pwsh tests/integration/sandbox-strategy-smoke.ps1 `
+            -Bazel 'C:\pb\bazel.exe' `
+            -Sandbox 'C:\sbx\BazelSandbox.exe' `
+            -OutputUserRoot 'C:\smk_strat' `
+            -HostJvmArgs ''
+
+      - name: Run real-repo differential smoke test
+        shell: pwsh
+        run: |
+          $preset = "${{ inputs.preset }}"
+          if (-not $preset) { $preset = 'abseil' }
+          $ref = "${{ inputs.ref }}"
+          if (-not $ref -and $preset -eq 'abseil') {
+            $ref = $env:DEFAULT_ABSEIL_SHA
+          }
+          $minPass = if ("${{ inputs.min_local_passing }}") { [int]"${{ inputs.min_local_passing }}" } else { 3 }
+
+          $smokeArgs = @(
+            '-Bazel', 'C:\pb\bazel.exe',
+            '-Sandbox', 'C:\sbx\BazelSandbox.exe',
+            '-Preset', $preset,
+            '-RepositoryCache', $env:BAZEL_REPO_CACHE,
+            '-WorkRoot', 'C:\smk',
+            '-HostJvmArgs', '',
+            '-MinLocalPassing', $minPass
+          )
+          if ($ref) {
+            $smokeArgs += @('-Ref', $ref)
+          }
+          pwsh tests/integration/smoke.ps1 @smokeArgs
+
+      - name: Upload differential smoke logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bazel-smoke-failure-logs
+          path: |
+            C:/smk/*.build.log
+            C:/smk/*.bep.json
+          if-no-files-found: ignore
