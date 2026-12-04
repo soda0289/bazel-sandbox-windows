@@ -113,6 +113,25 @@ BOOL WINAPI Detoured_CreateProcessCommonW(
             return FALSE;
         }
 
+        // Phase 7 sibling DLL staging: if the target PE executable lives inside the
+        // sandboxed execroot and either spans mapped configs (`bazel-out\cfg\...`) or
+        // shares a directory with undeclared `.dll`s, stage the executable + visible
+        // sibling files into `<exeStageDir>\<pid>-<seq>\<relDir>` so ntdll's pre-DllMain
+        // static PE import loader finds cross-config `.dll`s and cannot load undeclared
+        // `.dll`s.
+        bool childStageFailed = false;
+        std::wstring stagedChildExe =
+            MaybeStageChildExecutableWithSiblings(policyResult, overlayImagePath, &childStageFailed);
+        if (childStageFailed)
+        {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        if (!stagedChildExe.empty())
+        {
+            overlayImagePath = std::move(stagedChildExe);
+            effectiveApplicationName = overlayImagePath.c_str();
+        }
     }
 
     // Model W (write-overlay): resolve the child's working directory through the
@@ -677,13 +696,13 @@ DWORD WINAPI Detoured_GetFinalPathNameByHandleW(
         nonNormalizedPath.assign(buffer.get());
     }
 
-    // Model W (write-overlay): if this handle was redirected into the backing store,
-    // GetFinalPathNameByHandle honestly reports the physical backing path. Map it back
-    // to the virtual (real cone) path so canonicalization-based tools (e.g. the JVM's
-    // class loader) see the logical execroot location. Done before path-translation
-    // tuples and independent of them.
+    // Model W + Path Mapping: canonicalize overlay-backing, exe-stage, and mapped
+    // `bazel-out\<C_i>\...` physical paths back to their virtual execroot paths so
+    // canonicalization-based tools (JVM classloader, fs.realpathSync, clang `.d`
+    // depfiles, std::filesystem::canonical) never leak private overlay or config-hash
+    // segments.
     wstring overlayVirtual;
-    if (ReverseOverlayFinalPath(nonNormalizedPath, overlayVirtual))
+    if (CanonicalizeVirtualHandleFinalPath(nonNormalizedPath, overlayVirtual))
     {
         nonNormalizedPath.swap(overlayVirtual);
     }
@@ -708,6 +727,162 @@ DWORD WINAPI Detoured_GetFinalPathNameByHandleW(
 
     // This value includes the size of the terminating null character.
     return copyPathLength;
+}
+
+static bool QueryCanonicalModuleFileNameW(HMODULE hModule, wstring& outPath, DWORD& outRawErr)
+{
+    wchar_t stackBuf[MAX_PATH + 1];
+    SetLastError(ERROR_SUCCESS);
+    DWORD got = Real_GetModuleFileNameW(hModule, stackBuf, ARRAYSIZE(stackBuf));
+    DWORD err = GetLastError();
+    if (got == 0)
+    {
+        outRawErr = err;
+        return false;
+    }
+    wstring raw;
+    if (got < ARRAYSIZE(stackBuf) && err != ERROR_INSUFFICIENT_BUFFER)
+    {
+        raw.assign(stackBuf, got);
+    }
+    else
+    {
+        DWORD cap = 1024;
+        while (cap <= 65536)
+        {
+            raw.assign(cap, L'\0');
+            SetLastError(ERROR_SUCCESS);
+            got = Real_GetModuleFileNameW(hModule, &raw[0], cap);
+            err = GetLastError();
+            if (got == 0)
+            {
+                outRawErr = err;
+                return false;
+            }
+            if (got < cap && err != ERROR_INSUFFICIENT_BUFFER)
+            {
+                raw.resize(got);
+                break;
+            }
+            cap *= 2;
+        }
+        if (got >= raw.size())
+        {
+            raw.resize(got);
+        }
+    }
+
+    wstring virt;
+    if (CanonicalizeVirtualHandleFinalPath(raw, virt))
+    {
+        if (raw.rfind(L"\\\\?\\", 0) != 0)
+        {
+            if (virt.rfind(L"\\\\?\\", 0) == 0)
+            {
+                virt.erase(0, 4);
+            }
+        }
+        else
+        {
+            virt = PlainOverlayChildPath(virt);
+        }
+        outPath = std::move(virt);
+    }
+    else
+    {
+        outPath = std::move(raw);
+    }
+    outRawErr = ERROR_SUCCESS;
+    return true;
+}
+
+IMPLEMENTED(Detoured_GetModuleFileNameW)
+DWORD WINAPI Detoured_GetModuleFileNameW(
+    _In_opt_ HMODULE hModule,
+    _Out_    LPWSTR  lpFilename,
+    _In_     DWORD   nSize)
+{
+    DetouredScope scope;
+    if (scope.Detoured_IsDisabled() || !ShouldWriteOverlay())
+    {
+        return Real_GetModuleFileNameW(hModule, lpFilename, nSize);
+    }
+    if (nSize == 0 || lpFilename == nullptr)
+    {
+        return Real_GetModuleFileNameW(hModule, lpFilename, nSize);
+    }
+
+    wstring path;
+    DWORD rawErr = ERROR_SUCCESS;
+    if (!QueryCanonicalModuleFileNameW(hModule, path, rawErr))
+    {
+        SetLastError(rawErr);
+        return 0;
+    }
+
+    if (path.size() < nSize)
+    {
+        memcpy(lpFilename, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        SetLastError(ERROR_SUCCESS);
+        return static_cast<DWORD>(path.size());
+    }
+
+    memcpy(lpFilename, path.c_str(), (nSize - 1) * sizeof(wchar_t));
+    lpFilename[nSize - 1] = L'\0';
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return nSize;
+}
+
+IMPLEMENTED(Detoured_GetModuleFileNameA)
+DWORD WINAPI Detoured_GetModuleFileNameA(
+    _In_opt_ HMODULE hModule,
+    _Out_    LPSTR   lpFilename,
+    _In_     DWORD   nSize)
+{
+    DetouredScope scope;
+    if (scope.Detoured_IsDisabled() || !ShouldWriteOverlay())
+    {
+        return Real_GetModuleFileNameA(hModule, lpFilename, nSize);
+    }
+    if (nSize == 0 || lpFilename == nullptr)
+    {
+        return Real_GetModuleFileNameA(hModule, lpFilename, nSize);
+    }
+
+    wstring widePath;
+    DWORD rawErr = ERROR_SUCCESS;
+    if (!QueryCanonicalModuleFileNameW(hModule, widePath, rawErr))
+    {
+        SetLastError(rawErr);
+        return 0;
+    }
+
+    int neededWithNull = WideCharToMultiByte(
+        CP_ACP, 0, widePath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (neededWithNull <= 0)
+    {
+        return Real_GetModuleFileNameA(hModule, lpFilename, nSize);
+    }
+
+    if (static_cast<DWORD>(neededWithNull) <= nSize)
+    {
+        int written = WideCharToMultiByte(
+            CP_ACP, 0, widePath.c_str(), -1, lpFilename, static_cast<int>(nSize), nullptr, nullptr);
+        if (written <= 0)
+        {
+            return 0;
+        }
+        SetLastError(ERROR_SUCCESS);
+        return static_cast<DWORD>(written - 1);
+    }
+
+    std::string fullAnsi(static_cast<size_t>(neededWithNull), '\0');
+    WideCharToMultiByte(
+        CP_ACP, 0, widePath.c_str(), -1, &fullAnsi[0], neededWithNull, nullptr, nullptr);
+    memcpy(lpFilename, fullAnsi.data(), nSize - 1);
+    lpFilename[nSize - 1] = '\0';
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return nSize;
 }
 
 IMPLEMENTED(Detoured_NtClose)

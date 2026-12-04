@@ -64,13 +64,27 @@ HANDLE WINAPI Detoured_CreateFileW(
 
     // We start with allow / ignore (no access requested) and then restrict based on read / write (maybe both, maybe neither!)
     AccessCheckResult accessCheck(RequestedAccess::None, ResultAction::Allow, ReportLevel::Ignore);
+    bool openAlwaysTargetVisible = false;
+    if (dwCreationDisposition == OPEN_ALWAYS)
+    {
+        if (ShouldWriteOverlay() &&
+            (policyResult.HasOverlayBackingShadow() ||
+             OverlayVisibleLowerExists(policyResult)))
+        {
+            openAlwaysTargetVisible = true;
+        }
+        else
+        {
+            openAlwaysTargetVisible =
+                GetFileAttributesW(lpFileName) != INVALID_FILE_ATTRIBUTES &&
+                !OverlayRealFileHiddenByFilter(policyResult);
+        }
+    }
     const bool createFileImpliesCreateOrTruncate =
         dwCreationDisposition == CREATE_NEW ||
         dwCreationDisposition == CREATE_ALWAYS ||
         dwCreationDisposition == TRUNCATE_EXISTING ||
-        (dwCreationDisposition == OPEN_ALWAYS &&
-         (GetFileAttributesW(lpFileName) == INVALID_FILE_ATTRIBUTES ||
-          OverlayRealFileHiddenByFilter(policyResult)));
+        (dwCreationDisposition == OPEN_ALWAYS && !openAlwaysTargetVisible);
     const bool createFileDeleteOnClose = (dwFlagsAndAttributes & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     if (WantsWriteAccess(dwDesiredAccess) || createFileImpliesCreateOrTruncate || createFileDeleteOnClose)
     {
@@ -174,7 +188,6 @@ HANDLE WINAPI Detoured_CreateFileW(
         // kernel so concurrent deletion cannot create an unauthorized file.
         DWORD effectiveDisposition = dwCreationDisposition;
         if (dwCreationDisposition == OPEN_ALWAYS &&
-            overlayAction != OverlayOpenAction::Redirect &&
             !WantsWriteAccess(dwDesiredAccess))
         {
             DWORD savedErr = GetLastError();
@@ -612,6 +625,12 @@ BOOL WINAPI Detoured_GetFileInformationByName(
         return Real_GetFileInformationByName(FileName, FileInformationClass, FileInfoBuffer, FileInfoBufferSize);
     }
 
+    std::wstring revInfoByNameW;
+    if (ReverseMapWin32Path(FileName, revInfoByNameW))
+    {
+        FileName = revInfoByNameW.c_str();
+    }
+
     FileOperationContext fileOperationContext = FileOperationContext::CreateForProbe(L"GetFileInformationByName", FileName);
 
     PolicyResult policyResult;
@@ -675,7 +694,8 @@ BOOL WINAPI Detoured_GetFileInformationByName(
     // and stays denied, so hermeticity is preserved.
     if (accessCheck.ShouldDenyAccess() && querySucceeded)
     {
-        TryRescueProbeViaDeclaredTarget(FileName, policyResult, fileReadContext, accessCheck);
+        const wchar_t* rescuePath = !overlayProbe.empty() ? overlayProbe.c_str() : FileName;
+        TryRescueProbeViaDeclaredTarget(rescuePath, policyResult, fileReadContext, accessCheck);
     }
 
     const DWORD rawError = reportedError;

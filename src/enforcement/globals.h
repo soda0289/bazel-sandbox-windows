@@ -56,6 +56,13 @@ extern wchar_t* g_bazelWriteOverlayRoot;
 // --write-overlay was passed. CODESYNC: ManifestBuilder::SetOverlaySourceRoot.
 extern wchar_t* g_bazelOverlaySourceRoot;
 
+// Bazel fork (Path Mapping): immutable list of Bazel configuration segment names
+// (from repeatable --map-config <cfg>), allocated once during ParseFileAccessManifest
+// and never destroyed at process exit so background threads never race a C++ static
+// destructor. Null when no --map-config flags were passed. CODESYNC:
+// ManifestBuilder::SetMappedConfigsPayload.
+extern const std::vector<std::wstring>* g_bazelMappedConfigs;
+
 // ----------------------------------------------------------------------------
 // Real Windows API function pointers
 // ----------------------------------------------------------------------------
@@ -117,6 +124,8 @@ extern RemoveDirectoryW_t Real_RemoveDirectoryW;
 extern RemoveDirectoryA_t Real_RemoveDirectoryA;
 extern GetFinalPathNameByHandleW_t Real_GetFinalPathNameByHandleW;
 extern GetFinalPathNameByHandleA_t Real_GetFinalPathNameByHandleA;
+extern GetModuleFileNameW_t Real_GetModuleFileNameW;
+extern GetModuleFileNameA_t Real_GetModuleFileNameA;
 
 extern NtClose_t Real_NtClose;
 extern NtCreateFile_t Real_NtCreateFile;

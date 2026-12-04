@@ -69,14 +69,14 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
             fputwc(L'\n', spec.dbgFp);
         }
     };
-    auto cleanupOverlayIfNeeded = [&]() {
+    auto cleanupOverlayIfNeeded = [&](bool forceDeleteAll = false) {
         if (o.writeOverlay && o.debugPath.empty()) {
-            CleanupWriteOverlay(spec.writeOverlayCleanupWrapper);
+            CleanupWriteOverlayStore(spec.overlayStore, !forceDeleteAll && o.keepOverlay);
         }
     };
 
     if (!SetCurrentDirectoryW(o.workingDir.c_str())) {
-        cleanupOverlayIfNeeded();
+        cleanupOverlayIfNeeded(/*forceDeleteAll=*/true);
         LauncherDie(L"cannot enter working directory: " + o.workingDir);
     }
 
@@ -348,20 +348,23 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         const std::wstring activeDesc = acctKnown
             ? (std::to_wstring(remainingActive) + L" active process(es)")
             : L"active process count unavailable";
+        const std::wstring probeCleanupDir = !spec.overlayStore.cleanupWrapper.empty()
+            ? spec.overlayStore.cleanupWrapper
+            : spec.overlayStore.stageDir;
         // Closing `hJob` enforces `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in the kernel;
         // pause briefly for handle/section rundown and make one final cleanup pass.
-        if (o.writeOverlay && o.debugPath.empty() && !spec.writeOverlayCleanupWrapper.empty()) {
+        if (o.writeOverlay && o.debugPath.empty() && !probeCleanupDir.empty()) {
             Sleep(100);
             cleanupOverlayIfNeeded();
-            const DWORD remAttrs = GetFileAttributesW(spec.writeOverlayCleanupWrapper.c_str());
+            const DWORD remAttrs = GetFileAttributesW(probeCleanupDir.c_str());
             if (remAttrs != INVALID_FILE_ATTRIBUTES) {
                 dline(L"job drain timed out (" + activeDesc +
-                      L"); overlay retained at " + spec.writeOverlayCleanupWrapper);
+                      L"); overlay retained at " + probeCleanupDir);
                 fwprintf(stderr,
                          L"BazelSandbox: warning: job drain timed out (%ls); "
                          L"overlay retained at %ls\n",
                          activeDesc.c_str(),
-                         spec.writeOverlayCleanupWrapper.c_str());
+                         probeCleanupDir.c_str());
             } else {
                 dline(L"job drain timed out (" + activeDesc +
                       L"); overlay cleaned after job close");

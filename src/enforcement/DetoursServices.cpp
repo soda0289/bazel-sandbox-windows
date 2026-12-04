@@ -161,6 +161,8 @@ HANDLE g_hPrivateHeap = nullptr;
 wchar_t* g_bazelWriteOverlayRoot = nullptr;
 // Bazel fork (Model W): overlay source root, stripped to map virtual->backing.
 wchar_t* g_bazelOverlaySourceRoot = nullptr;
+// Bazel fork (Path Mapping): heap-allocated list of mapped config segments.
+const std::vector<std::wstring>* g_bazelMappedConfigs = nullptr;
 
 //
 // Real Windows API function pointers
@@ -222,6 +224,8 @@ RemoveDirectoryW_t Real_RemoveDirectoryW;
 RemoveDirectoryA_t Real_RemoveDirectoryA;
 GetFinalPathNameByHandleW_t Real_GetFinalPathNameByHandleW;
 GetFinalPathNameByHandleA_t Real_GetFinalPathNameByHandleA;
+GetModuleFileNameW_t Real_GetModuleFileNameW;
+GetModuleFileNameA_t Real_GetModuleFileNameA;
 
 NtClose_t Real_NtClose;
 NtCreateFile_t Real_NtCreateFile;
@@ -678,6 +682,8 @@ static bool DllProcessAttach()
 
             ATTACH(GetFinalPathNameByHandleW);
             ATTACH(GetFinalPathNameByHandleA);
+            ATTACH(GetModuleFileNameW);
+            ATTACH(GetModuleFileNameA);
 
             ATTACH(DeviceIoControl);
 #pragma warning( pop )

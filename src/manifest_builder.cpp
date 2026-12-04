@@ -146,6 +146,10 @@ void ManifestBuilder::SetOverlaySourceRoot(std::wstring root) {
     overlaySourceRoot_ = std::move(root);
 }
 
+void ManifestBuilder::SetMappedConfigsPayload(std::wstring payload) {
+    mappedConfigsPayload_ = std::move(payload);
+}
+
 void ManifestBuilder::AddRootScope(uint32_t mask, uint32_t values) {
     // ApplyConeFileAccess on the root node: composing ((p & m1) | v1) followed
     // by ((. & m2) | v2) yields mask = m1 & m2, values = (v1 & m2) | v2 so a
@@ -363,6 +367,21 @@ std::vector<uint8_t> ManifestBuilder::Build() {
         const uint32_t paddedBytes = (rawBytes + 3u) & ~3u;
         PutU32(out, paddedBytes);
         const auto* pb = reinterpret_cast<const uint8_t*>(overlaySourceRoot_.c_str());
+        out.insert(out.end(), pb, pb + rawBytes);
+        out.insert(out.end(), paddedBytes - rawBytes, 0u);
+    }
+    // 11.7 Bazel path-mapping configuration segments (--map-config <cfg>).
+    // Semicolon-delimited WCHAR block padded to 4 bytes right before the manifest
+    // tree; 0 when no configs are mapped. CODESYNC: g_bazelMappedConfigs /
+    // ParseFileAccessManifest in the DLL.
+    if (mappedConfigsPayload_.empty()) {
+        PutU32(out, 0);
+    } else {
+        const uint32_t rawBytes =
+            static_cast<uint32_t>((mappedConfigsPayload_.size() + 1) * sizeof(wchar_t));
+        const uint32_t paddedBytes = (rawBytes + 3u) & ~3u;
+        PutU32(out, paddedBytes);
+        const auto* pb = reinterpret_cast<const uint8_t*>(mappedConfigsPayload_.c_str());
         out.insert(out.end(), pb, pb + rawBytes);
         out.insert(out.end(), paddedBytes - rawBytes, 0u);
     }

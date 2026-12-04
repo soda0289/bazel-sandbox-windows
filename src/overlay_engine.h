@@ -41,14 +41,31 @@ enum class OverlayOpenAction {
 // filter-visibility of a real file. Everything is gated by ShouldWriteOverlay() /
 // ShouldDeniedReadsAsNotFound(). (OverlayBackingExists is declared in PolicyResult.h.)
 bool ShouldRedirectToOverlay(const PolicyResult& pr);
+bool IsPathInWriteOverlayBacking(const std::wstring& path);
+bool IsBazelCfgVirtualPath(const std::wstring& virtualPathNoPrefix, std::wstring* subPathOut = nullptr);
+bool IsMappedBazelOutRoot(const PolicyResult& directoryPolicyResult);
 std::wstring OverlayBackingPath(const std::wstring& virtualPath);
 bool ReverseOverlayFinalPath(const std::wstring& finalPath, std::wstring& out);
+bool CanonicalizeVirtualHandleFinalPath(const std::wstring& finalPath, std::wstring& out);
 bool ReverseMapOverlayBackingOpen(const wchar_t* incoming, std::wstring& outNt);
 bool ReverseMapWin32Path(const wchar_t* lpFileName, std::wstring& out);
 void EnsureBackingParentDirs(const std::wstring& backingPath);
 bool OverlayPathExists(const std::wstring& p);
 bool OverlayIsDirectory(const std::wstring& p);
+bool ResolveLowerMappedPath(
+    const std::wstring& baseVirtual,
+    std::wstring& lowerExtOut,
+    bool* outIsDirectory = nullptr,
+    bool* outHiddenOnly = nullptr);
+bool ResolveVirtualOnlyDirectoryToBacking(const std::wstring& dirVirtual, std::wstring& backingDirOut);
+bool OverlayVisibleLowerExists(const PolicyResult& policyResult, bool* outIsDirectory = nullptr);
 void ListBackingChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
+void ListLowerMappedChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
+std::wstring ResolveOverlayEnumEntryPath(const std::wstring& enumDir, const std::wstring& childName);
+std::wstring MaybeStageChildExecutableWithSiblings(
+    const PolicyResult& imagePolicy,
+    const std::wstring& resolvedOverlayOrLowerImage,
+    bool* outStageFailed = nullptr);
 bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult);
 bool StageOverlayCopyFromReal(
     const std::wstring& realSourcePath,

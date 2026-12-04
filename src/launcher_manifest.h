@@ -41,6 +41,7 @@ bool BuildSandboxManifest(
     ScopeDebugLogFn debugFn,
     void* debugContext,
     std::vector<uint8_t>& manifestOut,
-    std::wstring& errorOut);
+    std::wstring& errorOut,
+    const std::wstring& physicalToolPath = std::wstring());
 
 }  // namespace bazelsandbox

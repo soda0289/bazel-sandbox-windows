@@ -5,6 +5,7 @@
 #pragma once
 
 #include "cli_options.h"
+#include "overlay_store.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +21,7 @@ struct ChildLaunchSpec {
     std::string dllAnsi;
     const std::vector<uint8_t>* payload = nullptr;
     std::wstring reportPath;
-    std::wstring writeOverlayCleanupWrapper;
+    WriteOverlayStore overlayStore;
     FILE* dbgFp = nullptr;
 };
 

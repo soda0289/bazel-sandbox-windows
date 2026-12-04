@@ -44,6 +44,8 @@ struct Tools {
     std::wstring probe;      // probe.exe
     std::wstring probeLpa;   // probe_lpa.exe (long-path aware)
     std::wstring stdioLauncher;  // stdio_launcher.exe (may be empty)
+    std::wstring vfsStaticApp;   // vfs_static_app.exe (may be empty)
+    std::wstring vfsStaticDll;   // vfs_static_dll.dll (may be empty)
 };
 
 // Resolves the tool paths from runfiles once and returns the shared instance.
@@ -109,6 +111,8 @@ class EnforceTest : public ::testing::Test {
     static const std::wstring& ProbePath();
     static const std::wstring& ProbeLpaPath();
     static const std::wstring& StdioPath();
+    static const std::wstring& VfsStaticAppPath();
+    static const std::wstring& VfsStaticDllPath();
 
     // The per-test temp root (parent of the workspaces); for scratch that must
     // live outside any workspace, e.g. a custom --overlay-dir.

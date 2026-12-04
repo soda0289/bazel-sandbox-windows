@@ -2,7 +2,7 @@
 
 `BazelSandbox.exe` implements Bazel's `windows-sandbox` execution protocol. Because upstream Bazel's built-in `WindowsSandboxedSpawnRunner` is still an experimental stub from 2019 (it rejects runfiles trees, leaks temp directories into `execRoot`, omits `-W` / `-N` / `-n` / `-S`, and lacks response-file spilling above Win32's 32 KiB command-line limit), driving `BazelSandbox.exe` from Bazel requires compiling Bazel with one of the Java-only patches in this directory.
 
-Both patches are **100% backend-agnostic** — they emit only standard `windows-sandbox` flags (`-W`, `-r`, `-w`, `-b`, `-N`, `-n`, `-T`, `-t`, `-D`, `-S`, `@argfile`, `--`) with zero Detours-specific flags or filename special-cases.
+Both patches emit standard `windows-sandbox` flags (`-W`, `-r`, `-w`, `-b`, `-N`, `-n`, `-T`, `-t`, `-D`, `-S`, `@argfile`, `--`) for default in-place execution, and add optional per-action VFS path-mapping support (`--experimental_windows_sandbox_path_mapping` emitting `--overlay-dir`, `--stage-outputs`, `--keep-overlay`, and `--map-config <cfg>`) for `--experimental_output_paths=strip`.
 
 ---
 
@@ -155,6 +155,11 @@ build:sandbox --experimental_windows_sandbox_path=C:/tools/bazel-sandbox/BazelSa
 #     through one-shot sandboxes as well (strict CI hermeticity checks).
 build:sandbox --spawn_strategy=worker,windows-sandbox,local
 
+# Optional: sandbox path-mapped actions (--experimental_output_paths=strip) via per-action VFS
+# mapping and staged overlay outputs for cross-configuration cache hits.
+# build:sandbox --experimental_output_paths=strip
+# build:sandbox --experimental_windows_sandbox_path_mapping
+
 # Optional: strict offline hermeticity (blocks external internet access unless a
 # target or action carries the 'requires-network' tag; loopback remains allowed
 # unless --nosandbox_enable_loopback_device is also passed).
@@ -188,9 +193,10 @@ Both `bazel-9-windows-sandbox.patch` and `bazel-10-windows-sandbox.patch` modify
 
 | File | Responsibility |
 |------|----------------|
-| `WindowsSandboxUtil.java` | Adds `NetworkPolicy` (`-N` loopback-only / `-n` block-all), `Set<Path>` readable grants, `-D <debugPath>`, `-S <statsPath>`, Windows path normalization, and exact `CommandLineToArgvW` length estimation. |
-| `WindowsSandboxedSpawnRunner.java` | Allocates per-action scratch under `<sandboxBase>/windows-sandbox/<id>`, isolates `TMP`/`TEMP`/`TMPDIR` to `<sandboxPath>/work`, materializes `RunfilesTree` inputs via `RunfilesTreeUpdater`, grants declared inputs + symlink targets + `Artifact.getPath()` + runfiles manifests (`MANIFEST`, `_manifest`, `.symlink_tree_manifest`), spills long option lists to `@sandbox_args.txt`, declines path-mapped spawns (`canExec`), and wires network/debug/stats flags. |
-| `WindowsSandboxedSpawn.java` | Reports `writesOutputsInPlace() = true`, reads `ExecutionStatistics` protos from `stats.out`, and schedules asynchronous cleanup of `<sandboxPath>` via `TreeDeleter` unless `--sandbox_debug` is set. |
+| `SandboxOptions.java` | Adds `--experimental_windows_sandbox_path_mapping` (default `false`) to opt path-mapped spawns into `windows-sandbox`. |
+| `WindowsSandboxUtil.java` | Adds `NetworkPolicy` (`-N` loopback-only / `-n` block-all), `Set<Path>` readable grants, `-D <debugPath>`, `-S <statsPath>`, path-mapping overlay flags (`--overlay-dir`, `--stage-outputs`, `--keep-overlay`, `--map-config`), Windows path normalization, and exact `CommandLineToArgvW` length estimation. |
+| `WindowsSandboxedSpawnRunner.java` | Allocates per-action scratch under `<sandboxBase>/windows-sandbox/<id>`, isolates `TMP`/`TEMP`/`TMPDIR` to `<sandboxPath>/work`, materializes `RunfilesTree` inputs via `RunfilesTreeUpdater`, grants declared inputs + symlink targets + `Artifact.getPath()` + runfiles manifests (`MANIFEST`, `_manifest`, `.symlink_tree_manifest`), extracts ordered `--map-config` segments when `--experimental_windows_sandbox_path_mapping` is enabled, spills long option lists to `@sandbox_args.txt`, and wires network/debug/stats flags. |
+| `WindowsSandboxedSpawn.java` | Reports `writesOutputsInPlace() = true` for standard spawns or stages outputs under `<sandboxPath>/overlay` (`writesOutputsInPlace() = false`, moving outputs via `SandboxHelpers.moveOutputs`) for path-mapped spawns; reads `ExecutionStatistics` protos from `stats.out`; and schedules asynchronous cleanup of `<sandboxPath>` via `TreeDeleter` unless `--sandbox_debug` is set. |
 | `SandboxedSpawn.java` & `AbstractSandboxSpawnRunner.java` | Acquires `context.lockOutputFiles(...)` *before* launching an in-place sandbox (`writesOutputsInPlace()`) so dynamic execution (`--internal_spawn_scheduler`) never races a remote branch against in-place local writes. |
 | `SandboxModule.java` | Supplies `sandboxBase` and `treeDeleter` when constructing `WindowsSandboxedSpawnRunner`. |
 

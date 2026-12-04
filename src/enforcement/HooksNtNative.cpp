@@ -48,7 +48,7 @@ static bool PathFromObjectAttributesViaId(POBJECT_ATTRIBUTES objectAttributes, U
     }
 
     wstring virtualFullPath;
-    if (ReverseOverlayFinalPath(fullPath, virtualFullPath))
+    if (CanonicalizeVirtualHandleFinalPath(fullPath, virtualFullPath))
     {
         fullPath = std::move(virtualFullPath);
     }
@@ -156,7 +156,7 @@ static bool PathFromObjectAttributes(POBJECT_ATTRIBUTES objectAttributes, ULONG 
                 !rootPath.empty())
             {
                 wstring virtualRoot;
-                if (ReverseOverlayFinalPath(rootPath, virtualRoot))
+                if (CanonicalizeVirtualHandleFinalPath(rootPath, virtualRoot))
                 {
                     rootPath = std::move(virtualRoot);
                 }
@@ -350,11 +350,26 @@ static NTSTATUS DetoursNtCreateFileCommon(
     // (consider FILE_DELETE_ON_CLOSE, FILE_CREATE, FILE_OPEN_IF, and FILE_OVERWRITE).
     const bool ntDeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0;
     const bool ntDirectoryFile = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+    LPCWSTR probeTargetPath = path.GetPathString();
+    std::wstring ntProbeBacking;
+    if (ShouldWriteOverlay())
+    {
+        ntProbeBacking = ResolveOverlayProbePath(policyResult);
+        if (!ntProbeBacking.empty())
+        {
+            probeTargetPath = ntProbeBacking.c_str();
+        }
+    }
+    const bool probeTargetInOverlay =
+        !ntProbeBacking.empty() && IsPathInWriteOverlayBacking(ntProbeBacking);
     const bool existingDirOnDisk = IsHandleOrPathToDirectory(
-        INVALID_HANDLE_VALUE, path.GetPathString(), /*treatReparsePointAsFile*/ false,
+        INVALID_HANDLE_VALUE, probeTargetPath, /*treatReparsePointAsFile*/ false,
         /*ref*/ opContext.OpenedFileOrDirectoryAttributes);
     const bool existingAnyOnDisk = opContext.OpenedFileOrDirectoryAttributes != INVALID_FILE_ATTRIBUTES;
-    const bool hiddenRealTarget = OverlayRealFileHiddenByFilter(policyResult);
+    const bool hiddenRealTarget =
+        !probeTargetInOverlay &&
+        ntProbeBacking.empty() &&
+        OverlayRealFileHiddenByFilter(policyResult);
     const bool visibleExistingDir = existingDirOnDisk && !hiddenRealTarget;
     const bool visibleExistingAny = existingAnyOnDisk && !hiddenRealTarget;
 
@@ -536,7 +551,6 @@ static NTSTATUS DetoursNtCreateFileCommon(
         // solely because the target existed at probe time, pass FILE_OPEN to the kernel.
         ULONG effectiveCreateDisposition = CreateDisposition;
         if (CreateDisposition == FILE_OPEN_IF &&
-            overlayAction != OverlayOpenAction::Redirect &&
             !WantsWriteAccess(opContext.DesiredAccess))
         {
             DWORD savedErr = GetLastError();

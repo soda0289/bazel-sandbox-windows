@@ -102,9 +102,8 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
         const std::wstring dirVirtual(directoryPolicyResult.GetTranslatedPathWithoutTypePrefix());
         if (!dirVirtual.empty())
         {
-            const std::wstring realWideDir = L"\\\\?\\" + dirVirtual;
-            const std::wstring backingDir = OverlayBackingPath(dirVirtual);
-            if (!backingDir.empty() && !OverlayIsDirectory(realWideDir) && OverlayIsDirectory(backingDir))
+            std::wstring backingDir;
+            if (ResolveVirtualOnlyDirectoryToBacking(dirVirtual, backingDir))
             {
                 wchar_t const* lastComp = canonicalizedPathIncludingFilter.GetLastComponent();
                 overlayDirSearch = JoinDirAndName(backingDir, (lastComp != nullptr && *lastComp) ? lastComp : L"*");
@@ -155,7 +154,8 @@ static HANDLE WINAPI ReportFindFirstFileExWAccesses(
     // match a wildcard filter, so enumerating an existing directory keeps at least
     // those entries; a narrower filter matching only hidden entries collapses to
     // "no matches" (ERROR_FILE_NOT_FOUND), just like an empty directory.
-    if (ShouldFilterDirectoryEnumeration() && success && isEnumeration)
+    if ((ShouldFilterDirectoryEnumeration() || IsMappedBazelOutRoot(directoryPolicyResult)) &&
+        success && isEnumeration)
     {
         while (!IsEnumChildVisible(directoryPolicyResult, findFileDataAtLevel->cFileName))
         {
@@ -458,7 +458,7 @@ BOOL WINAPI Detoured_FindNextFileW(
     if (overlay != nullptr)
     {
         // Bazel input filtering: skip undeclared entries so they are invisible.
-        if (ShouldFilterDirectoryEnumeration())
+        if (ShouldFilterDirectoryEnumeration() || IsMappedBazelOutRoot(overlay->Policy))
         {
             while (!IsEnumChildVisible(overlay->Policy, lpFindFileData->cFileName))
             {
@@ -568,7 +568,7 @@ static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
     }
 
     wstring virtualDirPath;
-    if (ReverseOverlayFinalPath(dirPath, virtualDirPath))
+    if (CanonicalizeVirtualHandleFinalPath(dirPath, virtualDirPath))
     {
         dirPath = std::move(virtualDirPath);
     }
@@ -663,8 +663,8 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
     // classes, operating on the identical packed NT record buffer.
     if (isDirEnumClass && dirOverlay != nullptr && dirOverlay->Type == HandleType::Directory)
     {
-        const bool doFilter = result && filterCfg;
         PolicyResult directoryPolicyResult = dirOverlay->Policy;
+        const bool doFilter = result && (filterCfg || IsMappedBazelOutRoot(directoryPolicyResult));
 
         // Bazel input filtering: drop undeclared entries, advancing across a
         // fully-hidden batch so the caller never sees success-with-zero-visible.
@@ -700,8 +700,9 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
             const NTSTATUS kNoMoreFiles = (NTSTATUS)0x80000006;
             NTSTATUS st = result
                 ? kSuccess
-                : (error == ERROR_NO_MORE_FILES ? kNoMoreFiles
-                                                : (NTSTATUS)0xC0000001 /* generic */);
+                : ((error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND)
+                       ? kNoMoreFiles
+                       : (NTSTATUS)0xC0000001 /* generic */);
             const bool restart =
                 (int)fileInformationClass == 11 ||
                 (int)fileInformationClass == 15 ||
@@ -899,7 +900,7 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
         fileOperationContext.OpenedFileOrDirectoryAttributes = FILE_ATTRIBUTE_DIRECTORY;
 
         // Bazel input filtering: hide undeclared entries from the returned buffer.
-        if (ShouldFilterDirectoryEnumeration())
+        if (ShouldFilterDirectoryEnumeration() || IsMappedBazelOutRoot(directoryPolicyResult))
         {
             ApplyEnumerationFilterNt(
                 Real_NtQueryDirectoryFile,
@@ -1057,7 +1058,7 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
         fileOperationContext.OpenedFileOrDirectoryAttributes = FILE_ATTRIBUTE_DIRECTORY;
 
         // Bazel input filtering: hide undeclared entries from the returned buffer.
-        if (ShouldFilterDirectoryEnumeration())
+        if (ShouldFilterDirectoryEnumeration() || IsMappedBazelOutRoot(directoryPolicyResult))
         {
             ApplyEnumerationFilterNtEx(
                 Real_NtQueryDirectoryFileEx,

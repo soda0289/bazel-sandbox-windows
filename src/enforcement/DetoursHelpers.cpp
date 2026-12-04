@@ -12,6 +12,7 @@
 #include "StringOperations.h"
 #include "CanonicalizedPath.h"
 #include "PolicyResult.h"
+#include "overlay_paths.h"
 #include <list>
 #include <string>
 #include <stdio.h>
@@ -309,6 +310,21 @@ bool ParseFileAccessManifest(
         if (rootBytes != 0) {
             g_bazelOverlaySourceRoot = _wcsdup(reinterpret_cast<const wchar_t*>(&payloadBytes[offset]));
             offset += rootBytes;
+        }
+    }
+
+    // Bazel fork (Path Mapping): semicolon-delimited --map-config segment names.
+    // Same 4-byte padded WCHAR block layout; 0 means no mapped configs.
+    // CODESYNC: ManifestBuilder::SetMappedConfigsPayload.
+    {
+        uint32_t cfgBytes = ParseUint32(payloadBytes, offset);
+        if (cfgBytes != 0) {
+            const wchar_t* rawPayload = reinterpret_cast<const wchar_t*>(&payloadBytes[offset]);
+            std::vector<std::wstring> parsed = bazelsandbox::ParseMappedConfigsPayload(rawPayload);
+            if (!parsed.empty()) {
+                g_bazelMappedConfigs = new std::vector<std::wstring>(std::move(parsed));
+            }
+            offset += cfgBytes;
         }
     }
 

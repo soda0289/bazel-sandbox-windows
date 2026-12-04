@@ -84,6 +84,8 @@ const Tools& GetTools() {
         t->probe = ResolveFromEnv(rf.get(), "ENFORCE_PROBE");
         t->probeLpa = ResolveFromEnv(rf.get(), "ENFORCE_PROBE_LPA");
         t->stdioLauncher = ResolveFromEnv(rf.get(), "ENFORCE_STDIO");
+        t->vfsStaticApp = ResolveFromEnv(rf.get(), "ENFORCE_VFS_STATIC_APP");
+        t->vfsStaticDll = ResolveFromEnv(rf.get(), "ENFORCE_VFS_STATIC_DLL");
         return t;
     }();
     return *tools;
@@ -278,6 +280,8 @@ bool EnforceTest::HasSymlinkPrivilege() {
 const std::wstring& EnforceTest::SandboxPath() { return GetTools().sandbox; }
 const std::wstring& EnforceTest::ProbePath() { return GetTools().probe; }
 const std::wstring& EnforceTest::ProbeLpaPath() { return GetTools().probeLpa; }
+const std::wstring& EnforceTest::VfsStaticAppPath() { return GetTools().vfsStaticApp; }
+const std::wstring& EnforceTest::VfsStaticDllPath() { return GetTools().vfsStaticDll; }
 const std::wstring& EnforceTest::StdioPath() { return GetTools().stdioLauncher; }
 
 bool EnforceTest::Exists(const std::wstring& p) {

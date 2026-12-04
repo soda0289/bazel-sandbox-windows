@@ -155,8 +155,8 @@ NTSTATUS HandleFileRenameInformation(
         if (!ValidateMoveDirectory(
             L"ZwSetRenameInformationFile_Source",
             L"ZwSetRenameInformationFile_Dest",
-            sourcePath.c_str(),
-            targetPath.c_str()))
+            sourcePolicyResult.GetCanonicalizedPath().GetPathString(),
+            destPolicyResult.GetCanonicalizedPath().GetPathString()))
         {
             return DETOURS_STATUS_ACCESS_DENIED;
         }
@@ -182,6 +182,31 @@ NTSTATUS HandleFileRenameInformation(
         std::wstring backing = ResolveOverlayRenameDest(destPolicyResult);
         if (!backing.empty())
         {
+            const bool isExRename =
+                fiExtra == FILE_INFORMATION_CLASS_EXTRA::FileRenameInformationEx ||
+                fiExtra == FILE_INFORMATION_CLASS_EXTRA::FileRenameInformationExBypassAccessCheck;
+            const bool replaceIfExists = isExRename
+                ? ((pRenameInfo->Flags & 0x00000001u) != 0)
+                : (pRenameInfo->ReplaceIfExists != FALSE);
+            bool lowerDestIsDir = false;
+            if (!OverlayPathExists(backing) &&
+                OverlayVisibleLowerExists(destPolicyResult, &lowerDestIsDir))
+            {
+                if (!replaceIfExists)
+                {
+                    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ALREADY_EXISTS, lastError);
+                    ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ERROR_ALREADY_EXISTS, lastError);
+                    SetLastError(ERROR_ALREADY_EXISTS);
+                    return static_cast<NTSTATUS>(0xC0000035L); // STATUS_OBJECT_NAME_COLLISION
+                }
+                if (renameDirectory || lowerDestIsDir)
+                {
+                    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, ERROR_ACCESS_DENIED, lastError);
+                    ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ERROR_ACCESS_DENIED, lastError);
+                    SetLastError(ERROR_ACCESS_DENIED);
+                    return DETOURS_STATUS_ACCESS_DENIED;
+                }
+            }
             std::wstring nt = (backing.rfind(L"\\\\?\\", 0) == 0)
                 ? (L"\\??\\" + backing.substr(4))
                 : backing;
@@ -362,7 +387,8 @@ NTSTATUS HandleFileLinkInformation(
                 const bool replaceIfExists = IsExtendedFileInformation
                     ? ((((const FILE_LINK_INFORMATION_EX*)FileInformation)->Flags & 0x00000001u) != 0)
                     : (((const FILE_LINK_INFORMATION*)FileInformation)->ReplaceIfExists != FALSE);
-                if (!replaceIfExists && OverlayPathExists(backing))
+                if (!replaceIfExists &&
+                    (OverlayPathExists(backing) || OverlayVisibleLowerExists(targetPolicyResult)))
                 {
                     ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, ERROR_ALREADY_EXISTS, ERROR_ALREADY_EXISTS);
                     SetLastError(ERROR_ALREADY_EXISTS);
@@ -409,6 +435,18 @@ NTSTATUS HandleFileLinkInformation(
                 default:
                     return DETOURS_STATUS_ACCESS_DENIED;
                 }
+            }
+
+            const bool replaceIfExists = IsExtendedFileInformation
+                ? ((((const FILE_LINK_INFORMATION_EX*)FileInformation)->Flags & 0x00000001u) != 0)
+                : (((const FILE_LINK_INFORMATION*)FileInformation)->ReplaceIfExists != FALSE);
+            if (!replaceIfExists &&
+                !OverlayPathExists(backing) &&
+                OverlayVisibleLowerExists(targetPolicyResult))
+            {
+                ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, ERROR_ALREADY_EXISTS, lastError);
+                SetLastError(ERROR_ALREADY_EXISTS);
+                return static_cast<NTSTATUS>(0xC0000035L); // STATUS_OBJECT_NAME_COLLISION
             }
 
             std::wstring nt = (backing.rfind(L"\\\\?\\", 0) == 0)
@@ -1041,8 +1079,8 @@ static BOOL RenameUsingSetFileInformationByHandle(
         if (!ValidateMoveDirectory(
             L"SetFileInformationByHandle_Source",
             L"SetFileInformationByHandle_Dest",
-            fullPath.c_str(),
-            targetFileName.c_str()))
+            sourcePolicyResult.GetCanonicalizedPath().GetPathString(),
+            destPolicyResult.GetCanonicalizedPath().GetPathString()))
         {
             return FALSE;
         }
@@ -1063,6 +1101,25 @@ static BOOL RenameUsingSetFileInformationByHandle(
         std::wstring backing = ResolveOverlayRenameDest(destPolicyResult);
         if (!backing.empty())
         {
+            const bool isExRename = (FileInformationClass == FILE_INFO_BY_HANDLE_CLASS::FileRenameInfoEx);
+            const bool replaceIfExists = isExRename
+                ? ((pRenameInfo->Flags & 0x00000001u) != 0)
+                : (pRenameInfo->ReplaceIfExists != FALSE);
+            bool lowerDestIsDir = false;
+            if (!OverlayPathExists(backing) &&
+                OverlayVisibleLowerExists(destPolicyResult, &lowerDestIsDir))
+            {
+                const DWORD collErr = !replaceIfExists
+                    ? ERROR_ALREADY_EXISTS
+                    : ((renameDirectory || lowerDestIsDir) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS);
+                if (collErr != ERROR_SUCCESS)
+                {
+                    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, collErr, collErr);
+                    ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, collErr, collErr);
+                    SetLastError(collErr);
+                    return FALSE;
+                }
+            }
             const ULONG nameBytes = (ULONG)(backing.size() * sizeof(wchar_t));
             const size_t hdr = FIELD_OFFSET(FILE_RENAME_INFO, FileName);
             redirectedRenameBuf.assign(hdr + nameBytes + sizeof(wchar_t), 0);

@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -39,6 +39,7 @@ cc_library(
         "probe/probe_process.cpp",
         "probe/probe_registry.cpp",
         "probe/probe_support.cpp",
+        "probe/probe_vfs.cpp",
     ],
     hdrs = [
         "probe/probe_registry.h",
@@ -86,6 +87,45 @@ cc_binary(
     srcs = ["stdio_launcher.cpp"],
     copts = _STRICT_COPTS,
     local_defines = _HELPER_DEFINES,
+)
+
+# Helper DLL + EXE with a static PE import table entry (`vfs_static_dll.dll`)
+# used by //tests:enforce_vfs_cc to verify cross-config static DLL resolution,
+# undeclared sibling DLL exclusion, and GetModuleFileNameW/A canonicalization.
+cc_binary(
+    name = "vfs_static_dll.dll",
+    testonly = True,
+    srcs = [
+        "vfs_static_dll.cpp",
+        "vfs_static_dll.h",
+    ],
+    copts = _STRICT_COPTS,
+    linkshared = True,
+    local_defines = _HELPER_DEFINES,
+)
+
+filegroup(
+    name = "vfs_static_dll_if_lib",
+    testonly = True,
+    srcs = [":vfs_static_dll.dll"],
+    output_group = "interface_library",
+)
+
+cc_import(
+    name = "vfs_static_dll_import",
+    testonly = True,
+    hdrs = ["vfs_static_dll.h"],
+    interface_library = ":vfs_static_dll_if_lib",
+    shared_library = ":vfs_static_dll.dll",
+)
+
+cc_binary(
+    name = "vfs_static_app",
+    testonly = True,
+    srcs = ["vfs_static_app.cpp"],
+    copts = _STRICT_COPTS,
+    local_defines = _HELPER_DEFINES,
+    deps = [":vfs_static_dll_import"],
 )
 
 # ---------------------------------------------------------------------------
@@ -140,6 +180,21 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "vfs_config_map_unit",
+    size = "small",
+    srcs = ["vfs_config_map_test.cpp"],
+    copts = _STRICT_COPTS,
+    local_defines = _HELPER_DEFINES,
+    tags = ["unit"],
+    deps = [
+        "//:launcher_core",
+        "//:manifest_builder",
+        "//:overlay_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # ---------------------------------------------------------------------------
 # GoogleTest enforcement suite (pilot). Ports tests/enforce/*.ps1 to cc_test:
 # each case spawns the real launcher (BazelSandbox -- probe <op>) via
@@ -167,12 +222,16 @@ _ENFORCE_ENV = {
     "ENFORCE_PROBE": "$(rlocationpath :probe)",
     "ENFORCE_PROBE_LPA": "$(rlocationpath :probe_lpa)",
     "ENFORCE_STDIO": "$(rlocationpath :stdio_launcher)",
+    "ENFORCE_VFS_STATIC_APP": "$(rlocationpath :vfs_static_app)",
+    "ENFORCE_VFS_STATIC_DLL": "$(rlocationpath :vfs_static_dll.dll)",
 }
 
 _ENFORCE_DATA = [
     ":probe",
     ":probe_lpa",
     ":stdio_launcher",
+    ":vfs_static_app",
+    ":vfs_static_dll.dll",
     "//:BazelSandbox",
 ]
 
@@ -237,6 +296,7 @@ _ENFORCE_CATEGORIES = [
     "modes",
     "overlay",
     "concurrency",
+    "vfs",
 ]
 
 [

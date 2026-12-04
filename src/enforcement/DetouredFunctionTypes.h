@@ -392,6 +392,18 @@ typedef DWORD(WINAPI *GetFinalPathNameByHandleA_t)(
     __in  DWORD dwFlags
     );
 
+typedef DWORD(WINAPI *GetModuleFileNameW_t)(
+    __in_opt HMODULE hModule,
+    __out    LPWSTR  lpFilename,
+    __in     DWORD   nSize
+    );
+
+typedef DWORD(WINAPI *GetModuleFileNameA_t)(
+    __in_opt HMODULE hModule,
+    __out    LPSTR   lpFilename,
+    __in     DWORD   nSize
+    );
+
 typedef NTSTATUS (NTAPI *NtQueryDirectoryFile_t)(
     __in HANDLE FileHandle,
     __in_opt HANDLE Event,

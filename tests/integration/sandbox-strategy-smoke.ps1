@@ -121,6 +121,79 @@ Set-Content -LiteralPath (Join-Path $ws 'cc_bad_hdr.cc') @'
 #include "undeclared_hdr.h"
 int BadFn() { return SecretMagic(); }
 '@
+Set-Content -LiteralPath (Join-Path $ws 'pm_probe_tool.cc') @'
+#include <windows.h>
+#include <cstdio>
+#include <cwchar>
+#include <string>
+
+static bool ContainsConfigHashLeak(const std::wstring& s) {
+  return s.find(L"fastbuild") != std::wstring::npos ||
+         s.find(L"-opt") != std::wstring::npos ||
+         s.find(L"-ST-") != std::wstring::npos;
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc != 3) return 2;
+  wchar_t selfBuf[MAX_PATH * 2] = {};
+  DWORD selfLen = GetModuleFileNameW(nullptr, selfBuf, MAX_PATH * 2);
+  if (selfLen == 0 || ContainsConfigHashLeak(selfBuf) ||
+      std::wstring(selfBuf, selfLen).find(L"bazel-out\\cfg\\") == std::wstring::npos) {
+    fwprintf(stderr, L"bad self path: %ls\n", selfBuf);
+    return 3;
+  }
+
+  HANDLE hIn = CreateFileW(argv[1], GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hIn == INVALID_HANDLE_VALUE) {
+    fwprintf(stderr, L"open input failed: %ls (%lu)\n", argv[1], GetLastError());
+    return 4;
+  }
+  wchar_t finalBuf[MAX_PATH * 2] = {};
+  DWORD finalLen = GetFinalPathNameByHandleW(hIn, finalBuf, MAX_PATH * 2, FILE_NAME_NORMALIZED);
+  char data[128] = {};
+  DWORD bytesRead = 0;
+  ReadFile(hIn, data, sizeof(data) - 1, &bytesRead, nullptr);
+  CloseHandle(hIn);
+  if (finalLen == 0 || ContainsConfigHashLeak(finalBuf) ||
+      std::wstring(finalBuf, finalLen).find(L"\\bazel-out\\cfg\\") == std::wstring::npos) {
+    fwprintf(stderr, L"bad input final path: %ls\n", finalBuf);
+    return 5;
+  }
+
+  WIN32_FIND_DATAW fd = {};
+  HANDLE hFind = FindFirstFileW(L"bazel-out\\*", &fd);
+  if (hFind == INVALID_HANDLE_VALUE) {
+    fwprintf(stderr, L"FindFirstFileW(bazel-out\\*) failed: %lu\n", GetLastError());
+    return 6;
+  }
+  bool sawCfg = false;
+  do {
+    std::wstring name(fd.cFileName);
+    if (name == L"." || name == L"..") continue;
+    if (name == L"cfg") sawCfg = true;
+    else {
+      FindClose(hFind);
+      fwprintf(stderr, L"unexpected bazel-out entry: %ls\n", name.c_str());
+      return 7;
+    }
+  } while (FindNextFileW(hFind, &fd));
+  FindClose(hFind);
+  if (!sawCfg) return 8;
+
+  std::string out = std::string("verified:") + std::string(data, bytesRead);
+  HANDLE hOut = CreateFileW(argv[2], GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hOut == INVALID_HANDLE_VALUE) {
+    fwprintf(stderr, L"open output failed: %ls (%lu)\n", argv[2], GetLastError());
+    return 9;
+  }
+  DWORD written = 0;
+  WriteFile(hOut, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+  CloseHandle(hOut);
+  return written == out.size() ? 0 : 10;
+}
+'@
 @'
 def _symlink_bundle_impl(ctx):
     # Reproduce aspect_rules_js / pnpm virtual-store layout in bazel-out:
@@ -168,6 +241,41 @@ def _symlink_bundle_impl(ctx):
 symlink_runfiles_test = rule(
     implementation = _symlink_bundle_impl,
     test = True,
+)
+
+def _pm_dep_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(output = out, content = "mapped-input-payload")
+    return [DefaultInfo(files = depset([out]))]
+
+pm_dep = rule(implementation = _pm_dep_impl)
+
+def _pm_action_impl(ctx):
+    in_file = ctx.file.src
+    out_file = ctx.actions.declare_file(ctx.label.name + ".out")
+    args = ctx.actions.args()
+    args.add(in_file)
+    args.add(out_file)
+    ctx.actions.run(
+        inputs = [in_file],
+        outputs = [out_file],
+        executable = ctx.executable._tool,
+        arguments = [args],
+        mnemonic = "PathMappedProbe",
+        execution_requirements = {"supports-path-mapping": "1"},
+    )
+    return [DefaultInfo(files = depset([out_file]))]
+
+pm_action = rule(
+    implementation = _pm_action_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True, mandatory = True),
+        "_tool": attr.label(
+            default = Label("//:pm_probe_tool"),
+            executable = True,
+            cfg = "exec",
+        ),
+    },
 )
 '@ | Set-Content -LiteralPath (Join-Path $ws 'defs.bzl')
 @'
@@ -354,7 +462,8 @@ try {
     #    Verify positive control first (unblocked direct host-path read succeeds).
     $escapedWsFile = ($ws + '\a.txt').Replace('\', '\\')
     Add-Content -LiteralPath (Join-Path $ws 'BUILD.bazel') @"
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load(":defs.bzl", "pm_action", "pm_dep")
 
 genrule(
     name = "unblocked_host_src",
@@ -378,6 +487,20 @@ cc_test(
 cc_library(
     name = "cc_bad_hdr",
     srcs = ["cc_bad_hdr.cc"],
+)
+
+cc_binary(
+    name = "pm_probe_tool",
+    srcs = ["pm_probe_tool.cc"],
+)
+
+pm_dep(
+    name = "pm_input",
+)
+
+pm_action(
+    name = "pm_verified",
+    src = ":pm_input",
 )
 "@
     Write-Host "-- //:unblocked_host_src under windows-sandbox (positive control, expect success)"
@@ -413,6 +536,54 @@ cc_library(
     } else {
         Fail 'real MSVC cl.exe rejects undeclared header under windows-sandbox' "exit $($ccBad.Code)"
         Write-Host $ccBad.Output
+    }
+
+    # 9) Path mapping (--experimental_output_paths=strip +
+    #    --experimental_windows_sandbox_path_mapping):
+    #    - multi-config action (target input + exec cc_binary tool) runs inside
+    #      windows-sandbox with zero config-hash leaks and zero execRoot\bazel-out\cfg
+    #      directory left behind;
+    #    - building the same target under `-c opt` achieves a cross-config disk-cache
+    #      hit for the PathMappedProbe action.
+    $pmDiskCache = Join-Path $ws 'pm_disk_cache'
+    New-Item -ItemType Directory -Force -Path $pmDiskCache | Out-Null
+    $pmFlags = $sbxFlags + @(
+        '--experimental_output_paths=strip',
+        '--experimental_windows_sandbox_path_mapping',
+        "--disk_cache=$pmDiskCache"
+    )
+    Write-Host "-- //:pm_verified (fastbuild) under windows-sandbox + path mapping"
+    $pmFast = Invoke-Bazel (@('build', '//:pm_verified', '--subcommands') + $pmFlags)
+    $pmOutFile = Join-Path $ws 'bazel-bin\pm_verified.out'
+    $pmContent = if (Test-Path -LiteralPath $pmOutFile) { (Get-Content -LiteralPath $pmOutFile -Raw).Trim() } else { '' }
+    Push-Location $ws
+    try {
+        $execRootPath = ([string](& $Bazel @startup info execution_root 2>$null | Select-Object -Last 1)).Trim()
+    } finally { Pop-Location }
+    $cfgLeakOnDisk = ($execRootPath -and (Test-Path -LiteralPath (Join-Path $execRootPath 'bazel-out\cfg')))
+    if ($pmFast.Code -eq 0 -and
+        $pmFast.Output -match 'windows-sandbox' -and
+        $pmContent -eq 'verified:mapped-input-payload' -and
+        -not $cfgLeakOnDisk) {
+        Pass 'path-mapped multi-config action executes hermetically under windows-sandbox'
+    } else {
+        Fail 'path-mapped multi-config action executes hermetically under windows-sandbox' "exit=$($pmFast.Code) content='$pmContent' cfgLeakOnDisk=$cfgLeakOnDisk`n$($pmFast.Output)"
+    }
+
+    Write-Host "-- //:pm_verified (-c opt) under windows-sandbox + path mapping (expect cross-config disk cache hit)"
+    $pmOpt = Invoke-Bazel (@('build', '-c', 'opt', '//:pm_verified') + $pmFlags)
+    Push-Location $ws
+    try {
+        $optBinDir = ([string](& $Bazel @startup info -c opt bazel-bin 2>$null | Select-Object -Last 1)).Trim()
+    } finally { Pop-Location }
+    $pmOptFull = if ($optBinDir) { Join-Path $optBinDir 'pm_verified.out' } else { '' }
+    $pmOptContent = if ($pmOptFull -and (Test-Path -LiteralPath $pmOptFull)) { (Get-Content -LiteralPath $pmOptFull -Raw).Trim() } else { '' }
+    if ($pmOpt.Code -eq 0 -and
+        $pmOpt.Output -match '(remote|disk) cache hit' -and
+        $pmOptContent -eq 'verified:mapped-input-payload') {
+        Pass 'path-mapped action achieves cross-configuration (-c opt) disk cache hit'
+    } else {
+        Fail 'path-mapped action achieves cross-configuration (-c opt) disk cache hit' "exit=$($pmOpt.Code) content='$pmOptContent'`n$($pmOpt.Output)"
     }
 
     $summary = "$script:Passed passed, $script:Failed failed"

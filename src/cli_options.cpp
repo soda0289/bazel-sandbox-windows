@@ -5,6 +5,7 @@
 #include "cli_options.h"
 
 #include "launcher_paths.h"
+#include "overlay_paths.h"
 
 #include <cerrno>
 #include <climits>
@@ -40,6 +41,12 @@ namespace {
         L"  --permissive        allow undeclared reads inside -W (implies --no-filter-inputs)\n"
         L"  --overlay-dir <dir> location for the write-overlay backing store (default:\n"
         L"                      parent of -S when outside -W, else %%TMP%%)\n"
+        L"  --map-config <cfg>  map virtual bazel-out\\cfg\\... reads onto real\n"
+        L"                      bazel-out\\<cfg>\\... (repeatable; order sets precedence)\n"
+        L"  --stage-outputs     route declared -w outputs inside -W into --overlay-dir\n"
+        L"                      instead of mutating the shared working directory\n"
+        L"  --keep-overlay      preserve --overlay-dir on exit so the caller can move\n"
+        L"                      staged outputs (uses --overlay-dir directly when given)\n"
         L"  -D <file>  write launcher diagnostics to a file\n"
         L"  --trace <file>  write a per-access report (from the sandbox DLL) to a file\n"
         L"  -S <file>  write child resource-usage statistics (protobuf) to a file\n"
@@ -232,6 +239,26 @@ ParseResult TryParseOptions(const std::vector<std::wstring>& rawArgs) {
                 o.writeOverlay = false;
             } else if (name == L"-overlay-dir") {
                 if (!nextAbs(o.overlayDir)) return res;
+            } else if (name == L"-map-config") {
+                std::wstring cfg;
+                if (!nextVal(cfg)) return res;
+                if (!IsValidMappedConfigName(cfg)) {
+                    return fail(L"invalid --map-config name: " + cfg);
+                }
+                bool dup = false;
+                for (const std::wstring& existing : o.mappedConfigs) {
+                    if (PathEqualsOrdinalIgnoreCase(existing, cfg)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    o.mappedConfigs.push_back(std::move(cfg));
+                }
+            } else if (name == L"-stage-outputs") {
+                o.stageOutputs = true;
+            } else if (name == L"-keep-overlay") {
+                o.keepOverlay = true;
             } else if (name == L"D") {
                 if (!nextAbs(o.debugPath)) return res;
             } else if (name == L"-trace") {
@@ -254,6 +281,17 @@ ParseResult TryParseOptions(const std::vector<std::wstring>& rawArgs) {
     }
     if (o.args.empty()) {
         return fail(L"no command specified after --");
+    }
+    if (!o.writeOverlay) {
+        if (o.stageOutputs) {
+            return fail(L"--stage-outputs requires --write-overlay");
+        }
+        if (!o.mappedConfigs.empty()) {
+            return fail(L"--map-config requires --write-overlay");
+        }
+        if (o.keepOverlay) {
+            return fail(L"--keep-overlay requires --write-overlay");
+        }
     }
     if (o.workingDir.empty()) {
         DWORD needed = GetCurrentDirectoryW(0, nullptr);

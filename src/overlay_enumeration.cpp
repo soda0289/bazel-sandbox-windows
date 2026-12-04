@@ -43,6 +43,21 @@ bool IsEnumChildVisible(const PolicyResult& directoryPolicyResult, const wchar_t
     }
 
     std::wstring childName(name, nameChars);
+    if (IsMappedBazelOutRoot(directoryPolicyResult))
+    {
+        for (const std::wstring& cfg : *g_bazelMappedConfigs)
+        {
+            if (CompareStringOrdinal(childName.c_str(), -1, cfg.c_str(), -1, TRUE) == CSTR_EQUAL)
+            {
+                return false;
+            }
+        }
+        if (!ShouldFilterDirectoryEnumeration())
+        {
+            return true;
+        }
+    }
+
     PolicyResult childPolicy = directoryPolicyResult.GetPolicyForSubpath(childName.c_str());
 
     if (childPolicy.IsIndeterminate())
@@ -199,7 +214,7 @@ void QueryBackingEntryMetadataCallback(
     bazelsandbox::SyntheticDirEntryMetadata& outMeta)
 {
     const std::wstring* enumDir = static_cast<const std::wstring*>(context);
-    const std::wstring backingFullPath = OverlayBackingPath(JoinDirAndName(*enumDir, name));
+    const std::wstring backingFullPath = ResolveOverlayEnumEntryPath(*enumDir, name);
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(backingFullPath.c_str(), GetFileExInfoStandard, &fad))
     {
@@ -340,23 +355,55 @@ std::wstring JoinDirAndName(const std::wstring& dir, const std::wstring& name)
     return bazelsandbox::JoinDirectoryAndName(dir, name);
 }
 
-void EnsureOverlayEnumSnapshot(const std::wstring& enumDir, HandleOverlayRef& overlay)
+static std::wstring NormalizeVirtualEnumDir(const std::wstring& enumDir)
+{
+    if (enumDir.empty())
+    {
+        return enumDir;
+    }
+    std::wstring virt;
+    if (ReverseOverlayFinalPath(enumDir, virt))
+    {
+        if (virt.compare(0, 4, L"\\\\?\\") == 0 || virt.compare(0, 4, L"\\??\\") == 0)
+        {
+            virt.erase(0, 4);
+        }
+        return virt;
+    }
+    return enumDir;
+}
+
+void EnsureOverlayEnumSnapshot(const std::wstring& rawEnumDir, HandleOverlayRef& overlay)
 {
     if (overlay->OverlayEnumStarted)
     {
         return;
     }
+    const std::wstring enumDir = NormalizeVirtualEnumDir(rawEnumDir);
     std::vector<std::wstring>& names = overlay->OverlayEnumSnapshot;
     names.clear();
-    if (!enumDir.empty() && !OverlayIsDirectory(L"\\\\?\\" + enumDir))
+
+    const bool isCfgVirtualDir = !enumDir.empty() && IsBazelCfgVirtualPath(enumDir);
+    if (!enumDir.empty() && !isCfgVirtualDir && !OverlayIsDirectory(L"\\\\?\\" + enumDir))
     {
         overlay->OverlayEnumStarted = true;
         return;
     }
     if (!enumDir.empty())
     {
-        ListBackingChildren(enumDir, names);
+        if (isCfgVirtualDir)
+        {
+            // For bazel-out\cfg[...], the open OS handle is already enumerating the
+            // Layer 0 backing directory, so splice in visible lower <C_i> entries not
+            // already shadowed in Layer 0.
+            ListLowerMappedChildren(enumDir, names);
+        }
+        else
+        {
+            ListBackingChildren(enumDir, names);
+        }
     }
+    const std::wstring cfgBackingDir = isCfgVirtualDir ? OverlayBackingPath(enumDir) : std::wstring();
     for (const std::wstring& e : GetOverlayTestSyntheticNames())
     {
         bool dup = false;
@@ -368,12 +415,17 @@ void EnsureOverlayEnumSnapshot(const std::wstring& enumDir, HandleOverlayRef& ov
                 break;
             }
         }
+        if (!dup && isCfgVirtualDir && !cfgBackingDir.empty() &&
+            OverlayPathExists(JoinDirAndName(cfgBackingDir, e)))
+        {
+            dup = true;
+        }
         if (!dup)
         {
             names.push_back(e);
         }
     }
-    if (!enumDir.empty())
+    if (!enumDir.empty() && !isCfgVirtualDir)
     {
         std::wstring base = enumDir;
         while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
@@ -394,8 +446,9 @@ void EnsureOverlayEnumSnapshot(const std::wstring& enumDir, HandleOverlayRef& ov
     overlay->OverlayEnumStarted = true;
 }
 
-bool NextOverlayFindDataW(const std::wstring& enumDir, HandleOverlayRef& overlay, LPWIN32_FIND_DATAW data)
+bool NextOverlayFindDataW(const std::wstring& rawEnumDir, HandleOverlayRef& overlay, LPWIN32_FIND_DATAW data)
 {
+    const std::wstring enumDir = NormalizeVirtualEnumDir(rawEnumDir);
     EnsureOverlayEnumSnapshot(enumDir, overlay);
     const std::vector<std::wstring>& names = overlay->OverlayEnumSnapshot;
 
@@ -409,7 +462,7 @@ bool NextOverlayFindDataW(const std::wstring& enumDir, HandleOverlayRef& overlay
         return false;
     }
     const std::wstring& nm = names[overlay->OverlayEnumCursor];
-    const std::wstring backing = OverlayBackingPath(JoinDirAndName(enumDir, nm));
+    const std::wstring backing = ResolveOverlayEnumEntryPath(enumDir, nm);
 
     memset(data, 0, sizeof(*data));
     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -479,10 +532,11 @@ void InsertOverlayEntries(
         return;
     }
 
-    if (!enumDir.empty())
+    const std::wstring effectiveEnumDir = NormalizeVirtualEnumDir(enumDir);
+    if (!effectiveEnumDir.empty())
     {
-        const std::wstring realWideDir = L"\\\\?\\" + enumDir;
-        if (!OverlayIsDirectory(realWideDir))
+        const std::wstring realWideDir = L"\\\\?\\" + effectiveEnumDir;
+        if (!OverlayIsDirectory(realWideDir) && !IsBazelCfgVirtualPath(effectiveEnumDir))
         {
             return;
         }
@@ -495,7 +549,7 @@ void InsertOverlayEntries(
         overlay->OverlayEnumSnapshot.clear();
     }
 
-    EnsureOverlayEnumSnapshot(enumDir, overlay);
+    EnsureOverlayEnumSnapshot(effectiveEnumDir, overlay);
 
     const std::vector<std::wstring>& names = overlay->OverlayEnumSnapshot;
     if (names.empty() || overlay->OverlayEnumCursor >= names.size())
@@ -526,7 +580,7 @@ void InsertOverlayEntries(
         &OverlayFilterCallback,
         &overlay->OverlayEnumFilter,
         &QueryBackingEntryMetadataCallback,
-        const_cast<std::wstring*>(&enumDir));
+        const_cast<std::wstring*>(&effectiveEnumDir));
 
     if (writtenBytes > 0)
     {
@@ -556,15 +610,35 @@ HANDLE TrySynthesizeOverlayFindFirstW(
         return INVALID_HANDLE_VALUE;
     }
 
+    const bool isCfgVirtualDir = IsBazelCfgVirtualPath(base);
+    std::wstring handleOpenDir = base;
+    if (isCfgVirtualDir)
+    {
+        if (!ResolveVirtualOnlyDirectoryToBacking(base, handleOpenDir))
+        {
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+
     std::vector<std::wstring> children;
-    ListBackingChildren(base, children);
+    if (isCfgVirtualDir)
+    {
+        ListLowerMappedChildren(base, children);
+    }
+    else
+    {
+        ListBackingChildren(base, children);
+    }
     bool anyMatch = false;
     for (const std::wstring& nm : children)
     {
-        std::wstring realFull = base + L"\\" + nm;
-        if (GetFileAttributesW(realFull.c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (!isCfgVirtualDir)
         {
-            continue;
+            std::wstring realFull = base + L"\\" + nm;
+            if (GetFileAttributesW(realFull.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                continue;
+            }
         }
         if (OverlayNameMatchesFilter(nm, filterExpr))
         {
@@ -577,7 +651,7 @@ HANDLE TrySynthesizeOverlayFindFirstW(
         return INVALID_HANDLE_VALUE;
     }
 
-    std::wstring wildAll = base + L"\\*";
+    std::wstring wildAll = JoinDirAndName(handleOpenDir, L"*");
     WIN32_FIND_DATAW scratch;
     memset(&scratch, 0, sizeof(scratch));
     HANDLE h = Real_FindFirstFileExW(

@@ -85,6 +85,11 @@ enum FileAccessManifestExtraFlag : uint32_t {
     // FOR_ALL_FAM_EXTRA_FLAGS in src/enforcement/DataTypes.h.
     ExtraFlag_NetworkLoopbackOnly = 0x2000,
     ExtraFlag_NetworkBlockAll = 0x4000,
+    // Bazel path-mapping output staging (--stage-outputs): route declared -w
+    // writes inside g_bazelOverlaySourceRoot into g_bazelWriteOverlayRoot instead
+    // of passing through to the shared execroot. CODESYNC:
+    // FOR_ALL_FAM_EXTRA_FLAGS in src/enforcement/DataTypes.h.
+    ExtraFlag_StageOutputs = 0x8000,
 };
 
 // Builds the FileAccessManifest blob for a single sandboxed process.
@@ -123,6 +128,13 @@ public:
     // (and before the manifest tree). An empty path (the default) emits a size-0
     // block. CODESYNC: g_bazelOverlaySourceRoot / ParseFileAccessManifest in the DLL.
     void SetOverlaySourceRoot(std::wstring root);
+
+    // Sets the semicolon-delimited Bazel configuration segment names (from
+    // repeatable --map-config <cfg>) serialized right after the overlay source
+    // root block so child processes inherit config-prefix VFS resolution.
+    // Empty string (default) emits a size-0 block. CODESYNC:
+    // g_bazelMappedConfigs / ParseFileAccessManifest in the DLL.
+    void SetMappedConfigsPayload(std::wstring payload);
 
     // Applies a cone scope policy at the given absolute path (and its subtree).
     // The path is canonicalized with GetFullPathNameW to match the DLL's runtime
@@ -176,6 +188,7 @@ private:
     std::wstring reportPath_;
     std::wstring writeOverlayRoot_;
     std::wstring overlaySourceRoot_;
+    std::wstring mappedConfigsPayload_;
     Node root_;
 };
 

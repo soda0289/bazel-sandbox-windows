@@ -29,6 +29,19 @@ std::wstring ResolveToolPath(
     const std::wstring& normalizedArg0,
     const std::wstring& workingDir);
 
+struct ResolvedToolPaths {
+    // Logical path in the action's virtual namespace (e.g. `...\bazel-out\cfg\bin\tool.exe`).
+    std::wstring virtualPath;
+    // Physical file path on disk (e.g. `...\bazel-out\x64_windows-fastbuild\bin\tool.exe`).
+    std::wstring physicalPath;
+};
+
+ResolvedToolPaths ResolveToolPaths(
+    const std::wstring& normalizedArg0,
+    const std::wstring& workingDir,
+    const std::vector<std::wstring>& mappedConfigs,
+    const std::wstring& overlayDir = std::wstring());
+
 // Reads IMAGE_FILE_HEADER.Machine from a PE image, returning false for non-PE
 // scripts (.bat/.cmd) or unreadable files.
 bool PeMachine(const std::wstring& path, USHORT* out);

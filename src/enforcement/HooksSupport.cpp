@@ -343,7 +343,7 @@ bool TryGetFileNameFromFileInformation(
         }
 
         wstring virtualDirPath;
-        if (ReverseOverlayFinalPath(dirPath, virtualDirPath))
+        if (CanonicalizeVirtualHandleFinalPath(dirPath, virtualDirPath))
         {
             dirPath = std::move(virtualDirPath);
         }

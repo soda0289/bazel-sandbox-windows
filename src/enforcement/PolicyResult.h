@@ -199,3 +199,4 @@ private:
 // backing store. Returns false when the overlay is inactive.
 bool OverlayBackingExists(const std::wstring& virtualPathNoPrefix);
 bool OverlayCanMapPath(const std::wstring& virtualPathNoPrefix);
+bool OverlayVirtualParentExists(const std::wstring& virtualPathNoPrefix);

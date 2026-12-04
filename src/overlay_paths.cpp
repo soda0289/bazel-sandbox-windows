@@ -84,6 +84,47 @@ void SplitNtfsStreamSuffix(
     }
 }
 
+bool HasDedicatedWrapperParent(std::wstring_view root, size_t sep) noexcept
+{
+    if (sep == std::wstring_view::npos || sep == 0)
+    {
+        return false;
+    }
+    if (!EqualsOrdinalCi(root.substr(sep + 1), L"overlay"))
+    {
+        return false;
+    }
+    std::wstring_view parent = root.substr(0, sep);
+    // Drive root ("C:") has no parent component; require at least "C:\<wrapper>".
+    if (parent.size() == 2 && parent[1] == L':')
+    {
+        return false;
+    }
+    // UNC share root ("\\server\share" or "UNC\server\share") has no wrapper component.
+    std::wstring_view uncRest;
+    if (StartsWithOrdinalCi(parent, L"\\\\"))
+    {
+        uncRest = parent.substr(2);
+    }
+    else if (StartsWithOrdinalCi(parent, L"UNC\\"))
+    {
+        uncRest = parent.substr(4);
+    }
+    if (!uncRest.empty())
+    {
+        const size_t shareSep = uncRest.find(L'\\');
+        if (shareSep == std::wstring_view::npos)
+        {
+            return false;
+        }
+        if (uncRest.find(L'\\', shareSep + 1) == std::wstring_view::npos)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::wstring ComputeOverlayStagePath(std::wstring_view backingRoot)
 {
     std::wstring_view root = TrimTrailingBackslashes(backingRoot);
@@ -91,11 +132,121 @@ std::wstring ComputeOverlayStagePath(std::wstring_view backingRoot)
     {
         return std::wstring();
     }
-    const size_t sep = root.find_last_of(L'\\');
-    std::wstring stage = (sep != std::wstring_view::npos)
-        ? (std::wstring(root.substr(0, sep + 1)) + L"stage")
-        : (std::wstring(root) + L".stage");
+    std::wstring_view unprefixed = root;
+    if (unprefixed.substr(0, 4) == L"\\\\?\\" || unprefixed.substr(0, 4) == L"\\??\\")
+    {
+        unprefixed.remove_prefix(4);
+    }
+    if (unprefixed.empty())
+    {
+        return std::wstring();
+    }
+    const size_t sep = unprefixed.find_last_of(L'\\');
+    std::wstring stage = HasDedicatedWrapperParent(unprefixed, sep)
+        ? (std::wstring(unprefixed.substr(0, sep + 1)) + L"stage")
+        : (std::wstring(unprefixed) + L".bzlsbx_stage");
     return ToExtendedWin32Path(stage);
+}
+
+std::wstring ComputeOverlayExeStageDir(std::wstring_view backingRoot)
+{
+    std::wstring_view root = TrimTrailingBackslashes(backingRoot);
+    if (root.empty() || root.substr(0, 4) == L"\\\\?\\" || root.substr(0, 4) == L"\\??\\")
+    {
+        if (root.substr(0, 4) == L"\\\\?\\" || root.substr(0, 4) == L"\\??\\")
+        {
+            root.remove_prefix(4);
+        }
+        if (root.empty())
+        {
+            return std::wstring();
+        }
+    }
+    const size_t sep = root.find_last_of(L'\\');
+    return HasDedicatedWrapperParent(root, sep)
+        ? (std::wstring(root.substr(0, sep + 1)) + L"exe_stage")
+        : (std::wstring(root) + L".bzlsbx_exe_stage");
+}
+
+bool ReverseMapOverlayExeStageToVirtual(
+    std::wstring_view finalPath,
+    std::wstring_view sourceRoot,
+    std::wstring_view backingRoot,
+    std::wstring& virtualOut)
+{
+    std::wstring_view src = TrimTrailingBackslashes(sourceRoot);
+    std::wstring exeStage = ComputeOverlayExeStageDir(backingRoot);
+    std::wstring_view stageRoot = TrimTrailingBackslashes(exeStage);
+    if (src.empty() || stageRoot.empty())
+    {
+        return false;
+    }
+
+    enum class PrefixKind { None, ExtendedWin32, NtNamespace };
+    PrefixKind prefixKind = PrefixKind::None;
+    std::wstring uncBody;
+    std::wstring_view body = finalPath;
+    if (StartsWithOrdinalCi(body, L"\\\\?\\UNC\\"))
+    {
+        prefixKind = PrefixKind::ExtendedWin32;
+        uncBody = L"\\\\";
+        uncBody.append(body.substr(8));
+        body = uncBody;
+    }
+    else if (StartsWithOrdinalCi(body, L"\\??\\UNC\\"))
+    {
+        prefixKind = PrefixKind::NtNamespace;
+        uncBody = L"\\\\";
+        uncBody.append(body.substr(8));
+        body = uncBody;
+    }
+    else if (body.substr(0, 4) == L"\\\\?\\")
+    {
+        prefixKind = PrefixKind::ExtendedWin32;
+        body.remove_prefix(4);
+    }
+    else if (body.substr(0, 4) == L"\\??\\")
+    {
+        prefixKind = PrefixKind::NtNamespace;
+        body.remove_prefix(4);
+    }
+
+    const size_t n = stageRoot.size();
+    if (body.size() <= n + 1 || !StartsWithOrdinalCi(body, stageRoot) || body[n] != L'\\')
+    {
+        return false;
+    }
+
+    // Strip the "<slot>" directory component immediately under exeStageDir.
+    std::wstring_view afterStage = body.substr(n + 1);
+    const size_t slotSep = afterStage.find(L'\\');
+    std::wstring_view rest =
+        (slotSep == std::wstring_view::npos) ? std::wstring_view() : afterStage.substr(slotSep);
+
+    virtualOut.clear();
+    if (prefixKind == PrefixKind::ExtendedWin32)
+    {
+        virtualOut = ToExtendedWin32Path(src);
+    }
+    else if (prefixKind == PrefixKind::NtNamespace)
+    {
+        if (src.substr(0, 2) == L"\\\\")
+        {
+            virtualOut = L"\\??\\UNC\\";
+            virtualOut.append(src.substr(2));
+        }
+        else
+        {
+            virtualOut = L"\\??\\";
+            virtualOut.append(src);
+        }
+    }
+    else
+    {
+        virtualOut.assign(src);
+    }
+    virtualOut.append(rest);
+    return true;
 }
 
 std::wstring MapVirtualToOverlayBacking(
@@ -320,6 +471,297 @@ std::wstring ToExtendedWin32Path(std::wstring_view path)
         return std::wstring(L"\\\\?\\UNC\\") + std::wstring(path.substr(2));
     }
     return std::wstring(L"\\\\?\\") + std::wstring(path);
+}
+
+namespace {
+
+enum class PathPrefixKind { None, ExtendedWin32, NtNamespace };
+
+std::wstring NormalizeSlashesAndStripPrefix(
+    std::wstring_view raw,
+    PathPrefixKind& prefixKindOut)
+{
+    prefixKindOut = PathPrefixKind::None;
+    std::wstring norm;
+    norm.reserve(raw.size());
+    for (wchar_t ch : raw)
+    {
+        norm.push_back(ch == L'/' ? L'\\' : ch);
+    }
+    std::wstring_view v = norm;
+    if (StartsWithOrdinalCi(v, L"\\\\?\\UNC\\"))
+    {
+        prefixKindOut = PathPrefixKind::ExtendedWin32;
+        std::wstring unc = L"\\\\";
+        unc.append(v.substr(8));
+        return unc;
+    }
+    if (StartsWithOrdinalCi(v, L"\\??\\UNC\\"))
+    {
+        prefixKindOut = PathPrefixKind::NtNamespace;
+        std::wstring unc = L"\\\\";
+        unc.append(v.substr(8));
+        return unc;
+    }
+    if (v.substr(0, 4) == L"\\\\?\\")
+    {
+        prefixKindOut = PathPrefixKind::ExtendedWin32;
+        return std::wstring(v.substr(4));
+    }
+    if (v.substr(0, 4) == L"\\??\\")
+    {
+        prefixKindOut = PathPrefixKind::NtNamespace;
+        return std::wstring(v.substr(4));
+    }
+    if (StartsWithOrdinalCi(v, L"UNC\\"))
+    {
+        std::wstring unc = L"\\\\";
+        unc.append(v.substr(4));
+        return unc;
+    }
+    return norm;
+}
+
+std::wstring RestorePathPrefixKind(PathPrefixKind kind, std::wstring_view plainPath)
+{
+    if (kind == PathPrefixKind::ExtendedWin32)
+    {
+        return ToExtendedWin32Path(plainPath);
+    }
+    if (kind == PathPrefixKind::NtNamespace)
+    {
+        if (plainPath.substr(0, 2) == L"\\\\")
+        {
+            return std::wstring(L"\\??\\UNC\\") + std::wstring(plainPath.substr(2));
+        }
+        return std::wstring(L"\\??\\") + std::wstring(plainPath);
+    }
+    return std::wstring(plainPath);
+}
+
+}  // namespace
+
+bool IsValidMappedConfigName(std::wstring_view name) noexcept
+{
+    if (name.empty() || name == L"." || name == L".." || EqualsOrdinalCi(name, L"cfg"))
+    {
+        return false;
+    }
+    if (name.back() == L' ' || name.back() == L'.')
+    {
+        return false;
+    }
+    for (wchar_t ch : name)
+    {
+        if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':' || ch == L';' ||
+            ch == L'*' || ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsBazelOutRootPath(
+    std::wstring_view virtualPath,
+    std::wstring_view sourceRoot)
+{
+    PathPrefixKind dummySrcKind = PathPrefixKind::None;
+    PathPrefixKind dummyVpKind = PathPrefixKind::None;
+    std::wstring normSrc = NormalizeSlashesAndStripPrefix(sourceRoot, dummySrcKind);
+    std::wstring normVp = NormalizeSlashesAndStripPrefix(virtualPath, dummyVpKind);
+    std::wstring_view src = TrimTrailingBackslashes(normSrc);
+    std::wstring_view vp = TrimTrailingBackslashes(normVp);
+    if (src.empty() || vp.size() != src.size() + 10)
+    {
+        return false;
+    }
+    return StartsWithOrdinalCi(vp, src) &&
+           EqualsOrdinalCi(vp.substr(src.size()), L"\\bazel-out");
+}
+
+bool TryParseBazelOutCfgSubpath(
+    std::wstring_view virtualPath,
+    std::wstring_view sourceRoot,
+    std::wstring& subPathOut)
+{
+    subPathOut.clear();
+    PathPrefixKind dummySrcKind = PathPrefixKind::None;
+    PathPrefixKind dummyVpKind = PathPrefixKind::None;
+    std::wstring normSrc = NormalizeSlashesAndStripPrefix(sourceRoot, dummySrcKind);
+    std::wstring normVp = NormalizeSlashesAndStripPrefix(virtualPath, dummyVpKind);
+    std::wstring_view src = TrimTrailingBackslashes(normSrc);
+    if (src.empty())
+    {
+        return false;
+    }
+
+    constexpr std::wstring_view kCfgSuffix = L"\\bazel-out\\cfg";
+    const size_t prefixLen = src.size() + kCfgSuffix.size();
+    if (normVp.size() < prefixLen ||
+        !StartsWithOrdinalCi(normVp, src) ||
+        !StartsWithOrdinalCi(std::wstring_view(normVp).substr(src.size()), kCfgSuffix))
+    {
+        return false;
+    }
+
+    std::wstring_view tail = std::wstring_view(normVp).substr(prefixLen);
+    if (tail.empty())
+    {
+        return true;
+    }
+    if (tail.front() != L'\\')
+    {
+        // Reject e.g. "<src>\bazel-out\cfg2\..." or "<src>\bazel-out\cfg:ads".
+        return false;
+    }
+    while (!tail.empty() && tail.front() == L'\\')
+    {
+        tail.remove_prefix(1);
+    }
+    tail = TrimTrailingBackslashes(tail);
+    subPathOut.assign(tail);
+    return true;
+}
+
+std::wstring BuildMappedConfigPath(
+    std::wstring_view sourceRoot,
+    std::wstring_view configName,
+    std::wstring_view subPath)
+{
+    PathPrefixKind dummySrcKind = PathPrefixKind::None;
+    std::wstring normSrc = NormalizeSlashesAndStripPrefix(sourceRoot, dummySrcKind);
+    std::wstring_view src = TrimTrailingBackslashes(normSrc);
+    if (src.empty() || configName.empty())
+    {
+        return std::wstring();
+    }
+
+    std::wstring out;
+    out.reserve(src.size() + 11 + configName.size() + (subPath.empty() ? 0 : (1 + subPath.size())));
+    out.append(src);
+    out.append(L"\\bazel-out\\");
+    out.append(configName);
+    if (!subPath.empty())
+    {
+        out.push_back(L'\\');
+        for (wchar_t ch : subPath)
+        {
+            out.push_back(ch == L'/' ? L'\\' : ch);
+        }
+    }
+    return out;
+}
+
+bool TryRewriteRealConfigToCfgVirtual(
+    std::wstring_view realPath,
+    std::wstring_view sourceRoot,
+    const std::vector<std::wstring>& mappedConfigs,
+    std::wstring& virtualOut,
+    std::wstring* matchedConfigOut)
+{
+    if (mappedConfigs.empty())
+    {
+        return false;
+    }
+    PathPrefixKind dummySrcKind = PathPrefixKind::None;
+    PathPrefixKind pathKind = PathPrefixKind::None;
+    std::wstring normSrc = NormalizeSlashesAndStripPrefix(sourceRoot, dummySrcKind);
+    std::wstring normPath = NormalizeSlashesAndStripPrefix(realPath, pathKind);
+    std::wstring_view src = TrimTrailingBackslashes(normSrc);
+    if (src.empty())
+    {
+        return false;
+    }
+
+    constexpr std::wstring_view kBazelOut = L"\\bazel-out\\";
+    const size_t cfgStart = src.size() + kBazelOut.size();
+    if (normPath.size() <= cfgStart ||
+        !StartsWithOrdinalCi(normPath, src) ||
+        !StartsWithOrdinalCi(std::wstring_view(normPath).substr(src.size()), kBazelOut))
+    {
+        return false;
+    }
+
+    std::wstring_view afterBazelOut = std::wstring_view(normPath).substr(cfgStart);
+    const size_t nextSep = afterBazelOut.find(L'\\');
+    std::wstring_view seg =
+        (nextSep == std::wstring_view::npos) ? afterBazelOut : afterBazelOut.substr(0, nextSep);
+    std::wstring_view rest =
+        (nextSep == std::wstring_view::npos) ? std::wstring_view() : afterBazelOut.substr(nextSep);
+
+    for (const std::wstring& cfg : mappedConfigs)
+    {
+        if (!cfg.empty() && EqualsOrdinalCi(seg, cfg))
+        {
+            std::wstring plainVirtual;
+            plainVirtual.reserve(src.size() + 14 + rest.size());
+            plainVirtual.append(src);
+            plainVirtual.append(L"\\bazel-out\\cfg");
+            plainVirtual.append(rest);
+            virtualOut = RestorePathPrefixKind(pathKind, plainVirtual);
+            if (matchedConfigOut != nullptr)
+            {
+                *matchedConfigOut = cfg;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring SerializeMappedConfigsPayload(const std::vector<std::wstring>& mappedConfigs)
+{
+    std::wstring out;
+    for (const std::wstring& cfg : mappedConfigs)
+    {
+        if (cfg.empty())
+        {
+            continue;
+        }
+        if (!out.empty())
+        {
+            out.push_back(L';');
+        }
+        out.append(cfg);
+    }
+    return out;
+}
+
+std::vector<std::wstring> ParseMappedConfigsPayload(std::wstring_view payload)
+{
+    std::vector<std::wstring> result;
+    size_t start = 0;
+    while (start <= payload.size())
+    {
+        const size_t sep = payload.find(L';', start);
+        std::wstring_view token =
+            (sep == std::wstring_view::npos)
+                ? payload.substr(start)
+                : payload.substr(start, sep - start);
+        if (IsValidMappedConfigName(token))
+        {
+            bool dup = false;
+            for (const std::wstring& existing : result)
+            {
+                if (EqualsOrdinalCi(existing, token))
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+            {
+                result.emplace_back(token);
+            }
+        }
+        if (sep == std::wstring_view::npos)
+        {
+            break;
+        }
+        start = sep + 1;
+    }
+    return result;
 }
 
 }  // namespace bazelsandbox

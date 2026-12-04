@@ -51,6 +51,33 @@ TEST(OverlayPathsTest, ComputeOverlayStagePathBuildsSiblingStageDir)
     EXPECT_EQ(
         ComputeOverlayStagePath(L"\\\\filesrv\\share\\bzlsbx-1\\overlay"),
         L"\\\\?\\UNC\\filesrv\\share\\bzlsbx-1\\stage");
+    EXPECT_EQ(
+        ComputeOverlayExeStageDir(L"C:\\Temp\\bzlsbx-123-456\\overlay"),
+        L"C:\\Temp\\bzlsbx-123-456\\exe_stage");
+
+    // Non-"overlay" leaf or bare root uses dedicated .bzlsbx_* suffixes so custom
+    // --overlay-dir paths never collide with pre-existing "stage"/"exe_stage" folders.
+    EXPECT_EQ(
+        ComputeOverlayStagePath(L"C:\\Users\\dev\\my_ov"),
+        L"\\\\?\\C:\\Users\\dev\\my_ov.bzlsbx_stage");
+    EXPECT_EQ(
+        ComputeOverlayExeStageDir(L"C:\\Users\\dev\\my_ov"),
+        L"C:\\Users\\dev\\my_ov.bzlsbx_exe_stage");
+    EXPECT_EQ(
+        ComputeOverlayStagePath(L"C:\\overlay"),
+        L"\\\\?\\C:\\overlay.bzlsbx_stage");
+    EXPECT_EQ(
+        ComputeOverlayExeStageDir(L"C:\\overlay"),
+        L"C:\\overlay.bzlsbx_exe_stage");
+
+    std::wstring virtExe;
+    ASSERT_TRUE(ReverseMapOverlayExeStageToVirtual(
+        L"\\\\?\\C:\\Users\\dev\\my_ov.bzlsbx_exe_stage\\123-1\\bazel-out\\cfg\\bin\\app.exe",
+        L"D:\\ws\\execroot",
+        L"C:\\Users\\dev\\my_ov",
+        virtExe));
+    EXPECT_EQ(virtExe, L"\\\\?\\D:\\ws\\execroot\\bazel-out\\cfg\\bin\\app.exe");
+
     EXPECT_TRUE(ComputeOverlayStagePath(L"").empty());
 }
 

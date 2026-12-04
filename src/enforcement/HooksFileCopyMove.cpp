@@ -198,6 +198,15 @@ static BOOL WINAPI DetoursCopyFileEx(
         overlayCopyDest = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayCopyDest.empty())
         {
+            if ((dwCopyFlags & COPY_FILE_FAIL_IF_EXISTS) != 0 &&
+                !OverlayPathExists(overlayCopyDest.c_str()) &&
+                OverlayVisibleLowerExists(destPolicyResult))
+            {
+                ReportIfNeeded(preSourceCheck, sourceOpContext, sourcePolicyResult, ERROR_FILE_EXISTS, ERROR_FILE_EXISTS);
+                ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ERROR_FILE_EXISTS, ERROR_FILE_EXISTS);
+                SetLastError(ERROR_FILE_EXISTS);
+                return FALSE;
+            }
             effNewFileName = overlayCopyDest.c_str();
         }
     }
@@ -455,6 +464,17 @@ HRESULT WINAPI Detoured_CopyFile2(
         overlayCopyDest = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayCopyDest.empty())
         {
+            const bool copy2FailIfExists = pExtendedParameters != nullptr &&
+                                           (pExtendedParameters->dwCopyFlags & COPY_FILE_FAIL_IF_EXISTS) != 0;
+            if (copy2FailIfExists &&
+                !OverlayPathExists(overlayCopyDest.c_str()) &&
+                OverlayVisibleLowerExists(destPolicyResult))
+            {
+                ReportIfNeeded(preCopy2Check, sourceOpContext, sourcePolicyResult, ERROR_FILE_EXISTS, ERROR_FILE_EXISTS);
+                ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, ERROR_FILE_EXISTS, ERROR_FILE_EXISTS);
+                SetLastError(ERROR_FILE_EXISTS);
+                return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+            }
             effNewFileName = overlayCopyDest.c_str();
         }
     }
@@ -614,9 +634,20 @@ BOOL WINAPI DetoursMoveFileWithProgress(
 
     bool moveDirectory = false;
     DWORD flagsAndAttributes = FILE_ATTRIBUTE_NORMAL;
-    DWORD existingFileOrDirectoryAttribute;
+    DWORD existingFileOrDirectoryAttribute = INVALID_FILE_ATTRIBUTES;
 
-    if (IsHandleOrPathToDirectory(INVALID_HANDLE_VALUE, lpExistingFileName, /*treatReparsePointAsFile*/ true, /*ref*/ existingFileOrDirectoryAttribute))
+    PolicyResult probeSourcePolicy;
+    std::wstring probeSourceOverlay;
+    LPCWSTR probeSourcePath = lpExistingFileName;
+    if (ShouldWriteOverlay() && probeSourcePolicy.Initialize(lpExistingFileName))
+    {
+        probeSourceOverlay = ResolveOverlayProbePath(probeSourcePolicy);
+        if (!probeSourceOverlay.empty())
+        {
+            probeSourcePath = probeSourceOverlay.c_str();
+        }
+    }
+    if (IsHandleOrPathToDirectory(INVALID_HANDLE_VALUE, probeSourcePath, /*treatReparsePointAsFile*/ true, /*ref*/ existingFileOrDirectoryAttribute))
     {
         moveDirectory = true;
         flagsAndAttributes |= FILE_ATTRIBUTE_DIRECTORY;
@@ -722,15 +753,15 @@ BOOL WINAPI DetoursMoveFileWithProgress(
         }
     }
 
-    // Model W (write-overlay): keep the move inside the backing store so the real
-    // execroot is never mutated. Resolve the source (delete-half, §6.3.1) and the
-    // destination (filter-aware create-half, §5.6.2) to their backing paths. Directory
-    // moves are deferred to the enum-classes phase and pass through unchanged.
+    // Model W (write-overlay): keep both file and directory moves inside the backing
+    // store so the real execroot is never mutated. Pure-upper overlay directories
+    // move cleanly within <overlayRoot>; lower-backed directories return DenyAccess
+    // from ResolveOverlayDelete so they fail closed without mutating lower state.
     LPCWSTR moveSource = lpExistingFileName;
     LPCWSTR moveDest = lpNewFileName;
     std::wstring overlaySourceBacking;
     std::wstring overlayDestBacking;
-    if (!moveDirectory && ShouldRedirectToOverlay(sourcePolicyResult))
+    if (ShouldRedirectToOverlay(sourcePolicyResult))
     {
         switch (ResolveOverlayDelete(sourcePolicyResult, overlaySourceBacking))
         {
@@ -751,11 +782,26 @@ BOOL WINAPI DetoursMoveFileWithProgress(
             break;
         }
     }
-    if (!moveDirectory && lpNewFileName != nullptr)
+    if (lpNewFileName != nullptr)
     {
         overlayDestBacking = ResolveOverlayRenameDest(destPolicyResult);
         if (!overlayDestBacking.empty())
         {
+            bool lowerDestIsDir = false;
+            if (!OverlayPathExists(overlayDestBacking.c_str()) &&
+                OverlayVisibleLowerExists(destPolicyResult, &lowerDestIsDir))
+            {
+                const DWORD collErr = ((dwFlags & MOVEFILE_REPLACE_EXISTING) == 0)
+                    ? ERROR_ALREADY_EXISTS
+                    : ((moveDirectory || lowerDestIsDir) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS);
+                if (collErr != ERROR_SUCCESS)
+                {
+                    ReportIfNeeded(sourceAccessCheck, sourceOpContext, sourcePolicyResult, collErr, collErr);
+                    ReportIfNeeded(destAccessCheck, destinationOpContext, destPolicyResult, collErr, collErr);
+                    SetLastError(collErr);
+                    return FALSE;
+                }
+            }
             moveDest = overlayDestBacking.c_str();
         }
     }
@@ -1056,14 +1102,26 @@ BOOL WINAPI Detoured_ReplaceFileW(
             ovReplaced = ResolveOverlayRenameDest(replacedPolicy);
             if (!ovReplaced.empty())
             {
-                if (!OverlayPathExists(ovReplaced.c_str()) &&
-                    !OverlayRealFileHiddenByFilter(replacedPolicy))
+                if (!OverlayPathExists(ovReplaced.c_str()))
                 {
                     const std::wstring vpath(replacedPolicy.GetTranslatedPathWithoutTypePrefix());
-                    const std::wstring realWide = (vpath.compare(0, 2, L"\\\\") == 0)
-                        ? (L"\\\\?\\UNC\\" + vpath.substr(2))
-                        : (L"\\\\?\\" + vpath);
-                    if (OverlayPathExists(realWide.c_str()))
+                    std::wstring realWide;
+                    bool lowerIsDir = false;
+                    if (IsBazelCfgVirtualPath(vpath))
+                    {
+                        std::wstring lowerExt;
+                        if (ResolveLowerMappedPath(vpath, lowerExt, &lowerIsDir) && !lowerIsDir)
+                        {
+                            realWide = std::move(lowerExt);
+                        }
+                    }
+                    else if (!OverlayRealFileHiddenByFilter(replacedPolicy))
+                    {
+                        realWide = (vpath.compare(0, 2, L"\\\\") == 0)
+                            ? (L"\\\\?\\UNC\\" + vpath.substr(2))
+                            : (L"\\\\?\\" + vpath);
+                    }
+                    if (!realWide.empty() && OverlayPathExists(realWide.c_str()))
                     {
                         if (!StageOverlayCopyFromReal(realWide, ovReplaced, false, true))
                         {

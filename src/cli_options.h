@@ -34,6 +34,9 @@ struct LauncherOptions {
     bool hermetic = true;
     bool filterInputs = true;
     bool writeOverlay = true;
+    bool stageOutputs = false;
+    bool keepOverlay = false;
+    std::vector<std::wstring> mappedConfigs;
     std::wstring overlayDir;
     std::vector<std::wstring> args;
 };

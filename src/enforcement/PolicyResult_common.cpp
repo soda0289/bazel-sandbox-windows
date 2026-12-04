@@ -19,6 +19,19 @@ PathValidity ProbePathForValidity(CanonicalizedPathType canonicalizedPath) {
     }
 
     if (error == ERROR_PATH_NOT_FOUND) {
+        LPCWSTR plain = canonicalizedPath.GetPathStringWithoutTypePrefix();
+        if (plain != nullptr && OverlayVirtualParentExists(plain)) {
+            LPCWSTR lastSep = wcsrchr(plain, L'\\');
+            LPCWSTR leaf = (lastSep != nullptr) ? (lastSep + 1) : plain;
+            for (LPCWSTR p = leaf; *p != L'\0'; ++p) {
+                if (*p == L':') break;
+                if (*p < 32 || *p == L'<' || *p == L'>' || *p == L'"' ||
+                    *p == L'/' || *p == L'|' || *p == L'?' || *p == L'*') {
+                    return PathValidity::Invalid;
+                }
+            }
+            return PathValidity::Valid;
+        }
         // Unfortunately this will catch something like C:\foo\bar\"quoted thing" where C:\foo\bar doesn't exist.
         // If it did exist, we'd see ERROR_INVALID_NAME instead. But fortunately ERROR_PATH_NOT_FOUND is fairly
         // well an error condition - even for CreateDirectory - since file operations tend to act on leaves

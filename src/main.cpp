@@ -82,18 +82,24 @@ int wmain(int argc, wchar_t** argv) {
     // tool arguments verbatim.
     std::replace(o.args[0].begin(), o.args[0].end(), L'/', L'\\');
 
-    const std::wstring toolPath = ResolveToolPath(o.args[0], o.workingDir);
+    const ResolvedToolPaths resolvedTool =
+        ResolveToolPaths(o.args[0], o.workingDir, o.mappedConfigs, o.overlayDir);
+    const std::wstring& toolPath = resolvedTool.virtualPath;
+    const std::wstring& physicalToolPath = resolvedTool.physicalPath;
     dline(L"tool: " + toolPath);
+    if (!PathEqualsOrdinalIgnoreCase(physicalToolPath, toolPath)) {
+        dline(L"physical tool: " + physicalToolPath);
+    }
 
     USHORT toolMachine = 0;
-    const bool isPeTool = PeMachine(toolPath, &toolMachine);
+    const bool isPeTool = PeMachine(physicalToolPath, &toolMachine);
     if (isPeTool && toolMachine != IMAGE_FILE_MACHINE_AMD64) {
         dline(L"refused: non-x64 target");
         fwprintf(stderr,
                  L"BazelSandbox: refusing to run non-x64 target '%s' (machine "
                  L"0x%04X). Only x64 children can be sandboxed by the x64 hook "
                  L"DLL; rebuild the tool as x64 or add an x86 DetoursServices.dll.\n",
-                 toolPath.c_str(), toolMachine);
+                 physicalToolPath.c_str(), toolMachine);
         if (dbgFp != nullptr) fclose(dbgFp);
         return 3;
     }
@@ -129,21 +135,38 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring manifestErr;
     if (!BuildSandboxManifest(
             o, toolPath, dllAnsi, reportPath, reportFlags, overlayStore,
-            /*createOutputDirsOnDisk=*/true, &LogScopeLine, dbgFp, manifest, manifestErr)) {
+            /*createOutputDirsOnDisk=*/true, &LogScopeLine, dbgFp, manifest, manifestErr,
+            physicalToolPath)) {
         LauncherDie(manifestErr);
     }
     dline(L"manifest bytes: " + std::to_wstring(manifest.size()));
+
+    std::wstring launchToolPath = physicalToolPath;
+    if (isPeTool && o.writeOverlay) {
+        bool rootStageFailed = false;
+        launchToolPath = MaybeStageRootExecutableWithSiblings(
+            o, overlayStore, toolPath, physicalToolPath, &rootStageFailed);
+        if (rootStageFailed) {
+            CleanupWriteOverlayStore(overlayStore, o.keepOverlay);
+            CleanupTempDenialReport();
+            if (dbgFp != nullptr) fclose(dbgFp);
+            LauncherDie(L"cannot stage sandboxed executable: " + physicalToolPath);
+        }
+        if (!PathEqualsOrdinalIgnoreCase(launchToolPath, physicalToolPath)) {
+            dline(L"staged tool: " + launchToolPath);
+        }
+    }
 
     const std::vector<uint8_t> payload = WrapManifestPayload(manifest);
 
     ChildLaunchSpec launchSpec;
     launchSpec.options = &o;
-    launchSpec.toolPath = toolPath;
+    launchSpec.toolPath = launchToolPath;
     launchSpec.isPeTool = isPeTool;
     launchSpec.dllAnsi = dllAnsi;
     launchSpec.payload = &payload;
     launchSpec.reportPath = reportPath;
-    launchSpec.writeOverlayCleanupWrapper = overlayStore.cleanupWrapper;
+    launchSpec.overlayStore = overlayStore;
     launchSpec.dbgFp = dbgFp;
 
     const int exitCode = LaunchAndWaitSandboxedChild(launchSpec);

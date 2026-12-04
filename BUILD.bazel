@@ -179,6 +179,7 @@ cc_library(
     ] + WIN10_DEFINES,
     deps = [
         ":manifest_builder",
+        ":overlay_paths",
         ":short_path",
     ],
 )

@@ -6,6 +6,7 @@ A zero-admin, user-mode Windows process sandbox for [Bazel](https://bazel.build/
 
 * **Hermetic read isolation (`--filter-inputs`, default on):** Undeclared files in the Bazel `execroot` return `ERROR_FILE_NOT_FOUND` / `STATUS_OBJECT_NAME_NOT_FOUND` and are stripped from directory listings, matching `linux-sandbox` and remote execution.
 * **Copy-on-write scratch isolation (`--write-overlay`, default on):** Undeclared scratch writes inside the working directory are transparently redirected to a private per-action overlay directory and discarded on exit — concurrent actions never collide or pollute `execroot`.
+* **Bazel path mapping (`--map-config` / `--experimental_windows_sandbox_path_mapping`):** Virtualizes `bazel-out/cfg/...` across target and exec configurations without per-action symlink farms, staging path-mapped outputs in the per-action overlay for cross-configuration action cache hits (`--experimental_output_paths=strip`).
 * **Network isolation (`-N` / `-n`):** Enforces Bazel's `block-network` / `--sandbox_default_allow_network=false` policies across Winsock2 (`ws2_32.dll` destination/DNS filtering under `-N`, plus raw `\Device\Afd` socket creation blocking under `-n`).
 * **Process-tree & Job containment:** Automatically propagates Detours hooks and shared overlay state across `CreateProcessW`/`CreateProcessA` child trees, collects tree-wide CPU/RAM/I/O protobuf metrics (`-S`), and terminates lingering descendants via a kill-on-close Job Object.
 * **Actionable diagnostics (`-D` / `--trace`):** Emits a deduplicated, human-readable denial summary under Bazel's `--sandbox_debug` so missing `deps` / `data` declarations are obvious in seconds.
@@ -100,6 +101,10 @@ build:windows --experimental_use_windows_sandbox=yes
 build:windows --experimental_windows_sandbox_path=C:/tools/bazel-sandbox/BazelSandbox.exe
 build:windows --spawn_strategy=worker,windows-sandbox,local
 
+# Optional: enable path-mapped execution (--experimental_output_paths=strip) inside windows-sandbox.
+# build:windows --experimental_output_paths=strip
+# build:windows --experimental_windows_sandbox_path_mapping
+
 # Optional: block external network access by default (allow only targets tagged 'requires-network').
 # build:windows --nosandbox_default_allow_network
 
@@ -179,7 +184,10 @@ Isolation & diagnostic extensions:
   --no-filter-inputs    Return ACCESS_DENIED instead of masking undeclared files
   --write-overlay       Redirect undeclared writes in -W to private overlay (default: ON)
   --no-write-overlay    Fail undeclared writes in -W with ACCESS_DENIED
-  --overlay-dir <dir>   Parent directory for per-run write-overlay backing store
+  --overlay-dir <dir>   Parent directory (or exact root with --keep-overlay) for write-overlay
+  --map-config <cfg>    Map virtual bazel-out\cfg\... reads to bazel-out\<cfg>\... (repeatable)
+  --stage-outputs       Redirect declared -w writes inside -W into the write-overlay
+  --keep-overlay        Use --overlay-dir directly and retain staged outputs on exit
   -H                    Hermetic execroot reads (default: ON; pass -H --no-filter-inputs for ACCESS_DENIED mode)
   --permissive          Allow unconfined reads inside -W (legacy read-only FS mode)
   --trace <file>        Append per-access UTF-16LE ALLOW/DENY trace across child tree
@@ -211,7 +219,7 @@ denied accesses (2 unique, 3 total):
 ## Testing
 
 ```powershell
-# Run fast unit + GoogleTest enforcement suites (14 test targets, /W4 /WX clean):
+# Run fast unit + GoogleTest enforcement suites (16 test targets, /W4 /WX clean):
 bazel test //...
 
 # Run pure Detours-free unit suites under MSVC AddressSanitizer:

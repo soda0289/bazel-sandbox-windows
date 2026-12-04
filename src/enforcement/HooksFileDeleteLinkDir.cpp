@@ -268,7 +268,9 @@ BOOL WINAPI Detoured_CreateHardLinkW(
 
     BOOL result = FALSE;
     DWORD error = ERROR_SUCCESS;
-    if (!overlayLinkDest.empty() && overlayLinkSource.empty())
+    const bool sourceAlreadyInOverlay =
+        !overlayLinkSource.empty() && IsPathInWriteOverlayBacking(overlayLinkSource);
+    if (!overlayLinkDest.empty() && !sourceAlreadyInOverlay)
     {
         // Source is a real lower file while destination is redirected into `\overlay`:
         // stage an independent copy so writes to the scratch link never mutate the real file.
@@ -461,6 +463,12 @@ BOOL WINAPI Detoured_CreateDirectoryW(
         return Real_CreateDirectoryW(lpPathName, lpSecurityAttributes);
     }
 
+    std::wstring revCreateDirW;
+    if (ReverseMapWin32Path(lpPathName, revCreateDirW))
+    {
+        lpPathName = revCreateDirW.c_str();
+    }
+
     FileOperationContext opContext(
         L"CreateDirectory",
         GENERIC_WRITE,
@@ -507,14 +515,23 @@ BOOL WINAPI Detoured_CreateDirectoryW(
     BOOL result;
     if (!overlayDirBacking.empty())
     {
-        EnsureBackingParentDirs(overlayDirBacking);  // create backing ancestors first
-        result = Real_CreateDirectoryW(overlayDirBacking.c_str(), lpSecurityAttributes);
+        if (!OverlayPathExists(overlayDirBacking) && OverlayVisibleLowerExists(policyResult))
+        {
+            result = FALSE;
+            error = ERROR_ALREADY_EXISTS;
+        }
+        else
+        {
+            EnsureBackingParentDirs(overlayDirBacking);  // create backing ancestors first
+            result = Real_CreateDirectoryW(overlayDirBacking.c_str(), lpSecurityAttributes);
+            error = GetLastError();
+        }
     }
     else
     {
         result = Real_CreateDirectoryW(lpPathName, lpSecurityAttributes);
+        error = GetLastError();
     }
-    error = GetLastError();
     // Model W: when the overlay is active, an explicitly-created directory in the
     // redirect cone is created in the BACKING STORE (not the real execroot), mirroring
     // how redirected file writes work (see the redirect above). The backing-only
@@ -606,6 +623,12 @@ BOOL WINAPI Detoured_RemoveDirectoryW(_In_ LPCWSTR lpPathName)
         IsSpecialDeviceName(lpPathName))
     {
         return Real_RemoveDirectoryW(lpPathName);
+    }
+
+    std::wstring revRemoveDirW;
+    if (ReverseMapWin32Path(lpPathName, revRemoveDirW))
+    {
+        lpPathName = revRemoveDirW.c_str();
     }
 
     FileOperationContext opContext(

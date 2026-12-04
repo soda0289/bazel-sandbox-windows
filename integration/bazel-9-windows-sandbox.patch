@@ -75,6 +75,28 @@ index 2fabe0630d..0ec77abba5 100644
        spawnRunners.add(spawnRunner);
        builder.registerStrategy(
            new WindowsSandboxedStrategy(spawnRunner, executionOptions),
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
+index 3797ef0d77..790612cea5 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
+@@ -210,6 +210,17 @@ public class SandboxOptions extends OptionsBase {
+               + " true. If a bare name, use the first binary of that name found in the PATH.")
+   public String windowsSandboxPath;
+ 
++  @Option(
++      name = "experimental_windows_sandbox_path_mapping",
++      defaultValue = "false",
++      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
++      effectTags = {OptionEffectTag.EXECUTION},
++      help =
++          "Allow windows-sandbox to execute path-mapped actions (--experimental_output_paths=strip)"
++              + " by mapping bazel-out/cfg/... inputs and staging outputs in the per-action"
++              + " write-overlay.")
++  public boolean windowsSandboxPathMapping;
++
+   public ImmutableSet<Path> getInaccessiblePaths(FileSystem fs) {
+     List<Path> inaccessiblePaths = new ArrayList<>();
+     for (String path : sandboxBlockPath) {
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java
 index 1610444397..edc280e91e 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxedSpawn.java
@@ -95,10 +117,18 @@ index 1610444397..edc280e91e 100644
    @Nullable
    Path getSandboxDebugPath();
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
-index 4c0d13559e..4337330e56 100644
+index 4c0d13559e..97b12bc91c 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtil.java
-@@ -31,14 +31,71 @@ import java.io.IOException;
+@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableSet;
+ import com.google.common.flogger.GoogleLogger;
++import com.google.common.io.ByteStreams;
+ import com.google.devtools.build.lib.shell.Subprocess;
+ import com.google.devtools.build.lib.shell.SubprocessBuilder;
+ import com.google.devtools.build.lib.shell.SubprocessBuilder.StreamAction;
+@@ -31,14 +32,78 @@ import java.io.IOException;
  import java.nio.charset.StandardCharsets;
  import java.time.Duration;
  import java.util.List;
@@ -133,6 +163,13 @@ index 4c0d13559e..4337330e56 100644
 + *   <li>{@code -S <file>}: Write {@code ExecutionStatistics} protobuf to {@code <file>} (always
 + *       passed by {@link WindowsSandboxedSpawnRunner}; backends that do not collect execution
 + *       statistics may leave {@code <file>} unwritten).
++ *   <li>{@code --overlay-dir <dir>}: Explicit per-action write-overlay root directory.
++ *   <li>{@code --stage-outputs}: Redirect declared output writes into {@code --overlay-dir} so the
++ *       caller can move them to their unmapped {@code execRoot} locations after execution.
++ *   <li>{@code --keep-overlay}: Retain {@code --overlay-dir} after {@code windows-sandbox} exits so
++ *       Bazel can collect staged outputs before deleting the per-spawn scratch directory.
++ *   <li>{@code --map-config <cfg>}: Map virtual {@code bazel-out\cfg\...} reads and probes back to
++ *       {@code bazel-out\<cfg>\...} in {@code execRoot} (repeatable, evaluated in argument order).
 + *   <li>{@code -- <program> [args...]}: End of sandbox flags; remaining tokens are passed
 + *       unmodified from {@code Spawn.getArguments()} as the child command line (so {@code
 + *       <program>} may be relative to {@code -W <dir>} and use forward slashes).
@@ -173,7 +210,7 @@ index 4c0d13559e..4337330e56 100644
    /**
     * Checks if the given Windows sandbox binary is available and is valid.
     *
-@@ -50,7 +107,7 @@ public final class WindowsSandboxUtil {
+@@ -50,7 +115,7 @@ public final class WindowsSandboxUtil {
      try {
        process =
            new SubprocessBuilder(clientEnv)
@@ -182,7 +219,16 @@ index 4c0d13559e..4337330e56 100644
                .setStdout(StreamAction.STREAM)
                .redirectErrorStream(true)
                .setWorkingDirectory(new File("."))
-@@ -76,9 +133,6 @@ public final class WindowsSandboxUtil {
+@@ -63,7 +128,7 @@ public final class WindowsSandboxUtil {
+ 
+     ByteArrayOutputStream outErrBytes = new ByteArrayOutputStream();
+     try {
+-      process.getInputStream().transferTo(outErrBytes);
++      ByteStreams.copy(process.getInputStream(), outErrBytes);
+     } catch (IOException e) {
+       try {
+         outErrBytes.write(("Failed to read stdout: " + e).getBytes(StandardCharsets.UTF_8));
+@@ -76,9 +141,6 @@ public final class WindowsSandboxUtil {
      process.waitForUninterruptibly();
      int exitCode = process.exitValue();
      if (exitCode == 0) {
@@ -192,7 +238,7 @@ index 4c0d13559e..4337330e56 100644
        return true;
      } else {
        logger.atWarning().log(
-@@ -106,9 +160,11 @@ public final class WindowsSandboxUtil {
+@@ -106,9 +168,15 @@ public final class WindowsSandboxUtil {
      private Path stdoutPath;
      private Path stderrPath;
      private Set<Path> writableFilesAndDirectories = ImmutableSet.of();
@@ -203,10 +249,14 @@ index 4c0d13559e..4337330e56 100644
 +    private NetworkPolicy networkPolicy = NetworkPolicy.ALLOW;
 +    @Nullable private Path sandboxDebugPath;
 +    @Nullable private Path statisticsPath;
++    @Nullable private Path overlayDir;
++    private boolean stageOutputs;
++    private boolean keepOverlay;
++    private List<String> mappedConfigs = ImmutableList.of();
      private List<String> commandArguments = ImmutableList.of();
  
      private CommandLineBuilder(PathFragment windowsSandboxPath, List<String> commandArguments) {
-@@ -165,7 +221,7 @@ public final class WindowsSandboxUtil {
+@@ -165,7 +233,7 @@ public final class WindowsSandboxUtil {
      /** Sets the files or directories to make readable for the sandboxed process, if any. */
      @CanIgnoreReturnValue
      public CommandLineBuilder setReadableFilesAndDirectories(
@@ -215,7 +265,7 @@ index 4c0d13559e..4337330e56 100644
        this.readableFilesAndDirectories = readableFilesAndDirectories;
        return this;
      }
-@@ -177,10 +233,24 @@ public final class WindowsSandboxUtil {
+@@ -177,10 +245,52 @@ public final class WindowsSandboxUtil {
        return this;
      }
  
@@ -235,15 +285,43 @@ index 4c0d13559e..4337330e56 100644
 +    }
 +
 +    /** Sets the file path where execution statistics (protobuf) should be written, if any. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setStatisticsPath(@Nullable Path statisticsPath) {
++      this.statisticsPath = statisticsPath;
++      return this;
++    }
++
++    /** Sets the explicit per-action write-overlay directory, if any. */
      @CanIgnoreReturnValue
 -    public CommandLineBuilder setUseDebugMode(boolean useDebugMode) {
 -      this.useDebugMode = useDebugMode;
-+    public CommandLineBuilder setStatisticsPath(@Nullable Path statisticsPath) {
-+      this.statisticsPath = statisticsPath;
++    public CommandLineBuilder setOverlayDir(@Nullable Path overlayDir) {
++      this.overlayDir = overlayDir;
++      return this;
++    }
++
++    /** Sets whether declared output writes should be staged in the write-overlay directory. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setStageOutputs(boolean stageOutputs) {
++      this.stageOutputs = stageOutputs;
++      return this;
++    }
++
++    /** Sets whether {@code windows-sandbox} should leave {@code --overlay-dir} on disk at exit. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setKeepOverlay(boolean keepOverlay) {
++      this.keepOverlay = keepOverlay;
++      return this;
++    }
++
++    /** Sets the ordered configuration segments mapped from {@code bazel-out/cfg/...}. */
++    @CanIgnoreReturnValue
++    public CommandLineBuilder setMappedConfigs(List<String> mappedConfigs) {
++      this.mappedConfigs = ImmutableList.copyOf(Preconditions.checkNotNull(mappedConfigs));
        return this;
      }
  
-@@ -193,9 +263,9 @@ public final class WindowsSandboxUtil {
+@@ -193,9 +303,9 @@ public final class WindowsSandboxUtil {
  
        ImmutableList.Builder<String> commandLineBuilder = ImmutableList.builder();
  
@@ -255,7 +333,7 @@ index 4c0d13559e..4337330e56 100644
        }
        if (timeout != null) {
          commandLineBuilder.add("-T", Long.toString(timeout.toSeconds()));
-@@ -204,22 +274,30 @@ public final class WindowsSandboxUtil {
+@@ -204,22 +314,42 @@ public final class WindowsSandboxUtil {
          commandLineBuilder.add("-t", Long.toString(killDelay.toSeconds()));
        }
        if (stdoutPath != null) {
@@ -275,41 +353,60 @@ index 4c0d13559e..4337330e56 100644
 +      }
 +      for (Path inaccessiblePath : inaccessiblePaths) {
 +        commandLineBuilder.add("-b", toWindowsPath(inaccessiblePath));
-       }
--      for (Path readablePath : readableFilesAndDirectories.values()) {
--        commandLineBuilder.add("-r", readablePath.getPathString());
++      }
 +      switch (networkPolicy) {
 +        case ALLOW -> {}
 +        case LOOPBACK_ONLY -> commandLineBuilder.add("-N");
 +        case BLOCK_ALL -> commandLineBuilder.add("-n");
++      }
++      if (sandboxDebugPath != null) {
++        commandLineBuilder.add("-D", toWindowsPath(sandboxDebugPath));
++      }
++      if (statisticsPath != null) {
++        commandLineBuilder.add("-S", toWindowsPath(statisticsPath));
++      }
++      if (overlayDir != null) {
++        commandLineBuilder.add("--overlay-dir", toWindowsPath(overlayDir));
+       }
+-      for (Path readablePath : readableFilesAndDirectories.values()) {
+-        commandLineBuilder.add("-r", readablePath.getPathString());
++      if (stageOutputs) {
++        commandLineBuilder.add("--stage-outputs");
        }
 -      for (Path writablePath : inaccessiblePaths) {
 -        commandLineBuilder.add("-b", writablePath.getPathString());
-+      if (sandboxDebugPath != null) {
-+        commandLineBuilder.add("-D", toWindowsPath(sandboxDebugPath));
++      if (keepOverlay) {
++        commandLineBuilder.add("--keep-overlay");
        }
 -      if (useDebugMode) {
 -        commandLineBuilder.add("-D");
-+      if (statisticsPath != null) {
-+        commandLineBuilder.add("-S", toWindowsPath(statisticsPath));
++      for (String mappedConfig : mappedConfigs) {
++        commandLineBuilder.add("--map-config", mappedConfig);
        }
        commandLineBuilder.add("--");
        commandLineBuilder.addAll(commandArguments);
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
-index cb67b70886..89d16b86d6 100644
+index cb67b70886..c7d259730d 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawn.java
-@@ -16,26 +16,39 @@ package com.google.devtools.build.lib.sandbox;
+@@ -16,32 +16,89 @@ package com.google.devtools.build.lib.sandbox;
  
  import com.google.common.collect.ImmutableList;
  import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
 +import com.google.devtools.build.lib.exec.TreeDeleter;
++import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
  import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
  import java.io.IOException;
  import javax.annotation.Nullable;
  
 -/** Implements detour-based sandboxed spawn. */
-+/** Implements an in-place sandboxed spawn on Windows. */
++/**
++ * Implements a sandboxed spawn on Windows, writing outputs either in-place in {@code execRoot} or
++ * staged inside a per-spawn write-overlay directory (when path mapping is active).
++ */
  public class WindowsSandboxedSpawn implements SandboxedSpawn {
  
 +  private final Path sandboxPath;
@@ -320,6 +417,9 @@ index cb67b70886..89d16b86d6 100644
 +  @Nullable private final Path sandboxDebugPath;
 +  @Nullable private final Path statisticsPath;
    private final String mnemonic;
++  @Nullable private final Path overlayRoot;
++  private final SandboxOutputs outputs;
++  private final ImmutableSet<PathFragment> emptyInputPaths;
  
    public WindowsSandboxedSpawn(
 +      Path sandboxPath,
@@ -330,6 +430,32 @@ index cb67b70886..89d16b86d6 100644
 +      @Nullable Path sandboxDebugPath,
 +      @Nullable Path statisticsPath,
        String mnemonic) {
++    this(
++        sandboxPath,
++        execRoot,
++        environment,
++        arguments,
++        treeDeleter,
++        sandboxDebugPath,
++        statisticsPath,
++        mnemonic,
++        /* overlayRoot= */ null,
++        SandboxOutputs.getEmptyInstance(),
++        ImmutableSet.of());
++  }
++
++  public WindowsSandboxedSpawn(
++      Path sandboxPath,
++      Path execRoot,
++      ImmutableMap<String, String> environment,
++      ImmutableList<String> arguments,
++      TreeDeleter treeDeleter,
++      @Nullable Path sandboxDebugPath,
++      @Nullable Path statisticsPath,
++      String mnemonic,
++      @Nullable Path overlayRoot,
++      SandboxOutputs outputs,
++      ImmutableSet<PathFragment> emptyInputPaths) {
 +    this.sandboxPath = sandboxPath;
      this.execRoot = execRoot;
      this.environment = environment;
@@ -338,21 +464,24 @@ index cb67b70886..89d16b86d6 100644
 +    this.sandboxDebugPath = sandboxDebugPath;
 +    this.statisticsPath = statisticsPath;
      this.mnemonic = mnemonic;
++    this.overlayRoot = overlayRoot;
++    this.outputs = outputs;
++    this.emptyInputPaths = emptyInputPaths;
    }
  
-@@ -44,6 +57,11 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
-     return execRoot;
-   }
- 
-+  @Override
-+  public boolean writesOutputsInPlace() {
-+    return true;
+   @Override
+   public Path getSandboxExecRoot() {
+-    return execRoot;
++    return overlayRoot != null ? overlayRoot : execRoot;
 +  }
 +
++  @Override
++  public boolean writesOutputsInPlace() {
++    return overlayRoot == null;
+   }
+ 
    @Override
-   public ImmutableList<String> getArguments() {
-     return arguments;
-@@ -57,15 +75,13 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+@@ -57,15 +114,13 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
    @Override
    @Nullable
    public Path getSandboxDebugPath() {
@@ -370,8 +499,39 @@ index cb67b70886..89d16b86d6 100644
    }
  
    @Override
-@@ -80,5 +96,12 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
-   public void copyOutputs(Path execRoot) throws IOException {}
+@@ -74,11 +129,41 @@ public class WindowsSandboxedSpawn implements SandboxedSpawn {
+   }
+ 
+   @Override
+-  public void createFileSystem() throws IOException {}
++  public void createFileSystem() throws IOException {
++    if (overlayRoot == null) {
++      return;
++    }
++    overlayRoot.createDirectoryAndParents();
++    for (PathFragment outputFile : outputs.files().values()) {
++      PathFragment parent = outputFile.getParentDirectory();
++      if (parent != null && !parent.isEmpty()) {
++        overlayRoot.getRelative(parent).createDirectoryAndParents();
++      }
++    }
++    for (PathFragment outputDir : outputs.dirs().values()) {
++      overlayRoot.getRelative(outputDir).createDirectoryAndParents();
++    }
++    for (PathFragment emptyInput : emptyInputPaths) {
++      Path target = overlayRoot.getRelative(emptyInput);
++      target.getParentDirectory().createDirectoryAndParents();
++      FileSystemUtils.createEmptyFile(target);
++    }
++  }
+ 
+   @Override
+-  public void copyOutputs(Path execRoot) throws IOException {}
++  public void copyOutputs(Path execRoot) throws IOException, InterruptedException {
++    if (overlayRoot != null) {
++      SandboxHelpers.moveOutputs(outputs, overlayRoot, execRoot);
++    }
++  }
  
    @Override
 -  public void delete() {}
@@ -385,10 +545,10 @@ index cb67b70886..89d16b86d6 100644
 +  }
  }
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
-index 84559ed9ea..ec6d520cba 100644
+index 84559ed9ea..a608d7174a 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnRunner.java
-@@ -14,92 +14,371 @@
+@@ -14,92 +14,547 @@
  
  package com.google.devtools.build.lib.sandbox;
  
@@ -409,6 +569,7 @@ index 84559ed9ea..ec6d520cba 100644
 +import com.google.devtools.build.lib.exec.TreeDeleter;
  import com.google.devtools.build.lib.runtime.CommandEnvironment;
  import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
++import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 +import com.google.devtools.build.lib.sandbox.WindowsSandboxUtil.NetworkPolicy;
 +import com.google.devtools.build.lib.util.StringEncoding;
 +import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -418,12 +579,15 @@ index 84559ed9ea..ec6d520cba 100644
 +import java.nio.charset.StandardCharsets;
  import java.time.Duration;
 +import java.util.ArrayList;
++import java.util.HashMap;
 +import java.util.HashSet;
++import java.util.LinkedHashSet;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
 +import java.util.SortedMap;
 +import java.util.TreeSet;
++import javax.annotation.Nullable;
  
 -/** Spawn runner that uses BuildXL Sandbox APIs to execute a local subprocess. */
 +/** Spawn runner that uses the {@code windows-sandbox} binary to execute a local subprocess. */
@@ -433,6 +597,14 @@ index 84559ed9ea..ec6d520cba 100644
 +  // the "<windows-sandbox> @<response-file>" prefix.
 +  @VisibleForTesting static final int MAX_INLINE_COMMAND_LINE_LENGTH = 30000;
 +
++  private static final PathFragment BAZEL_OUT = PathFragment.create("bazel-out");
++  private static final PathFragment BAZEL_OUT_CFG = PathFragment.create("bazel-out/cfg");
++  private static final String ARCHIVED_TREE_ARTIFACTS_SEGMENT = ":archived_tree_artifacts";
++  private static final PathFragment BAZEL_OUT_ARCHIVED_TREE_ARTIFACTS =
++      PathFragment.create("bazel-out/:archived_tree_artifacts");
++  private static final PathFragment BAZEL_OUT_ARCHIVED_CFG =
++      PathFragment.create("bazel-out/:archived_tree_artifacts/cfg");
++
    private final Path execRoot;
 +  private final Path sandboxBase;
    private final PathFragment windowsSandbox;
@@ -440,6 +612,7 @@ index 84559ed9ea..ec6d520cba 100644
    private final Duration timeoutKillDelay;
 +  private final TreeDeleter treeDeleter;
 +  private final boolean allowNetwork;
++  private final boolean allowPathMapping;
 +  private final RunfilesTreeUpdater runfilesTreeUpdater;
  
    /**
@@ -466,19 +639,59 @@ index 84559ed9ea..ec6d520cba 100644
 -    this.localEnvProvider = new WindowsLocalEnvProvider(cmdEnv.getClientEnv());
 +    this.treeDeleter = treeDeleter;
 +    this.allowNetwork = SandboxHelpers.shouldAllowNetwork(cmdEnv.getOptions());
++    this.allowPathMapping = getSandboxOptions().windowsSandboxPathMapping;
 +    this.runfilesTreeUpdater = RunfilesTreeUpdater.forCommandEnvironment(cmdEnv);
-+  }
-+
-+  @Override
+   }
+ 
+   @Override
+-  protected SandboxedSpawn prepareSpawn(Spawn spawn, SpawnExecutionContext context)
+-      throws IOException, InterruptedException {
+-    Path tmpDir = createActionTemp(execRoot);
+-    Path commandTmpDir = tmpDir.getRelative("work");
+-    commandTmpDir.createDirectory();
+-    ImmutableMap<String, String> environment =
+-        localEnvProvider.rewriteLocalEnv(
+-            spawn.getEnvironment(), binTools, commandTmpDir.getPathString());
+-
+-    SandboxInputs readablePaths =
+-        SandboxHelpers.processInputFiles(
+-            context.getInputMapping(PathFragment.EMPTY_FRAGMENT, /* willAccessRepeatedly= */ true),
+-            execRoot);
+-
+-    ImmutableSet.Builder<Path> writablePaths = ImmutableSet.builder();
+-    writablePaths.addAll(getWritableDirs(execRoot, environment));
 +  public boolean canExec(Spawn spawn) {
-+    return canExecSpawn(spawn);
++    return canExecSpawn(spawn, allowPathMapping);
 +  }
 +
 +  @VisibleForTesting
 +  static boolean canExecSpawn(Spawn spawn) {
-+    // In-place execution in execRoot cannot remap paths into a separate virtual input tree,
-+    // matching LocalSpawnRunner.canExec.
-+    return Spawns.mayBeSandboxed(spawn) && !Spawns.usesPathMapping(spawn);
++    return canExecSpawn(spawn, /* allowPathMapping= */ false);
++  }
++
++  @VisibleForTesting
++  static boolean canExecSpawn(Spawn spawn, boolean allowPathMapping) {
++    if (!Spawns.mayBeSandboxed(spawn)) {
++      return false;
++    }
++    if (!Spawns.usesPathMapping(spawn)) {
++      return true;
++    }
++    if (!allowPathMapping) {
++      return false;
++    }
+     for (ActionInput output : spawn.getOutputFiles()) {
+-      writablePaths.add(execRoot.getRelative(output.getExecPath()));
++      if (output.getExecPath().startsWith(BAZEL_OUT_ARCHIVED_TREE_ARTIFACTS)) {
++        return false;
++      }
++    }
++    for (ActionInput input : spawn.getInputFiles().toList()) {
++      if (input.getExecPath().startsWith(BAZEL_OUT_ARCHIVED_TREE_ARTIFACTS)) {
++        return false;
++      }
+     }
++    return true;
 +  }
 +
 +  /**
@@ -508,17 +721,10 @@ index 84559ed9ea..ec6d520cba 100644
 +    return key.equalsIgnoreCase("TMP")
 +        || key.equalsIgnoreCase("TEMP")
 +        || key.equalsIgnoreCase("TMPDIR");
-   }
- 
-   @Override
-   protected SandboxedSpawn prepareSpawn(Spawn spawn, SpawnExecutionContext context)
--      throws IOException, InterruptedException {
--    Path tmpDir = createActionTemp(execRoot);
--    Path commandTmpDir = tmpDir.getRelative("work");
--    commandTmpDir.createDirectory();
--    ImmutableMap<String, String> environment =
--        localEnvProvider.rewriteLocalEnv(
--            spawn.getEnvironment(), binTools, commandTmpDir.getPathString());
++  }
++
++  @Override
++  protected SandboxedSpawn prepareSpawn(Spawn spawn, SpawnExecutionContext context)
 +      throws IOException, ExecException, InterruptedException {
 +    Path sandboxPath =
 +        sandboxBase.getRelative(getName()).getRelative(Integer.toString(context.getId()));
@@ -541,16 +747,39 @@ index 84559ed9ea..ec6d520cba 100644
 +      if (!runfilesTrees.isEmpty()) {
 +        runfilesTreeUpdater.updateRunfiles(runfilesTrees);
 +      }
-+
+ 
+-    Duration timeout = context.getTimeout();
 +      SortedMap<PathFragment, ActionInput> inputMap =
 +          context.getInputMapping(PathFragment.EMPTY_FRAGMENT, /* willAccessRepeatedly= */ true);
 +      SandboxInputs readablePaths = SandboxHelpers.processInputFiles(inputMap, execRoot);
+ 
+-    if (!readablePaths.getSymlinks().isEmpty()) {
+-      throw new IOException(
+-          "Windows sandbox does not support unresolved symlinks yet ("
+-              + Joiner.on(", ").join(readablePaths.getSymlinks().keySet())
+-              + ")");
++      boolean usesPathMapping = Spawns.usesPathMapping(spawn);
++      SandboxOutputs outputs =
++          usesPathMapping ? SandboxHelpers.getOutputs(spawn) : SandboxOutputs.getEmptyInstance();
++      Path overlayRoot = usesPathMapping ? sandboxPath.getRelative("overlay") : null;
 +
 +      ImmutableSet.Builder<Path> writablePaths = ImmutableSet.builder();
 +      writablePaths.addAll(getWritableDirs(execRoot, environment));
-+      for (ActionInput output : spawn.getOutputFiles()) {
-+        writablePaths.add(execRoot.getRelative(output.getExecPath()));
++      if (usesPathMapping) {
++        for (PathFragment mappedOutput : outputs.files().values()) {
++          writablePaths.add(execRoot.getRelative(mappedOutput));
++        }
++        for (PathFragment mappedOutputDir : outputs.dirs().values()) {
++          writablePaths.add(execRoot.getRelative(mappedOutputDir));
++        }
++      } else {
++        for (ActionInput output : spawn.getOutputFiles()) {
++          writablePaths.add(execRoot.getRelative(output.getExecPath()));
++        }
 +      }
++
++      ImmutableSet<PathFragment> emptyInputPaths =
++          usesPathMapping ? collectEmptyInputPaths(readablePaths) : ImmutableSet.of();
 +
 +      SandboxOptions sandboxOptions = getSandboxOptions();
 +      Path sandboxDebugPath =
@@ -572,6 +801,15 @@ index 84559ed9ea..ec6d520cba 100644
 +              .setStatisticsPath(statisticsPath)
 +              .setKillDelay(timeoutKillDelay);
 +
++      if (usesPathMapping) {
++        commandLineBuilder
++            .setOverlayDir(overlayRoot)
++            .setStageOutputs(true)
++            .setKeepOverlay(true)
++            .setMappedConfigs(
++                extractMappedConfigs(outputs, inputMap, emptyInputPaths, runfilesTrees));
++      }
++
 +      if (!timeout.isZero()) {
 +        commandLineBuilder.setTimeout(timeout);
 +      }
@@ -585,7 +823,10 @@ index 84559ed9ea..ec6d520cba 100644
 +              treeDeleter,
 +              sandboxDebugPath,
 +              statisticsPath,
-+              spawn.getMnemonic());
++              spawn.getMnemonic(),
++              overlayRoot,
++              outputs,
++              emptyInputPaths);
 +      success = true;
 +      return sandboxedSpawn;
 +    } finally {
@@ -596,16 +837,105 @@ index 84559ed9ea..ec6d520cba 100644
 +          // Best-effort cleanup of partially prepared scratch directory.
 +        }
 +      }
+     }
++  }
+ 
+-    WindowsSandboxUtil.CommandLineBuilder commandLineBuilder =
+-        WindowsSandboxUtil.commandLineBuilder(windowsSandbox, spawn.getArguments())
+-            .setWritableFilesAndDirectories(writablePaths.build())
+-            .setReadableFilesAndDirectories(readablePaths.getFiles())
+-            .setInaccessiblePaths(getInaccessiblePaths())
+-            .setUseDebugMode(getSandboxOptions().sandboxDebug)
+-            .setKillDelay(timeoutKillDelay);
++  private static ImmutableSet<PathFragment> collectEmptyInputPaths(SandboxInputs readablePaths) {
++    ImmutableSet.Builder<PathFragment> emptyInputs = ImmutableSet.builder();
++    for (Map.Entry<PathFragment, Path> entry : readablePaths.getFiles().entrySet()) {
++      if (entry.getValue() == null) {
++        emptyInputs.add(entry.getKey());
++      }
 +    }
++    return emptyInputs.build();
++  }
+ 
+-    if (!timeout.isZero()) {
+-      commandLineBuilder.setTimeout(timeout);
++  /**
++   * Extracts the ordered set of {@code bazel-out/<cfg>} configuration segments referenced by a
++   * path-mapped spawn's outputs, inputs, and runfiles trees (target output configurations first,
++   * followed by input/exec configurations in deterministic input-map order).
++   */
++  @VisibleForTesting
++  static ImmutableList<String> extractMappedConfigs(
++      SandboxOutputs outputs,
++      Map<PathFragment, ActionInput> inputMap,
++      Set<PathFragment> emptyInputPaths,
++      List<RunfilesTree> runfilesTrees) {
++    Set<String> configs = new LinkedHashSet<>();
++    for (Map.Entry<PathFragment, PathFragment> entry : outputs.files().entrySet()) {
++      if (isBazelOutCfgPath(entry.getValue())) {
++        addBazelOutConfig(entry.getKey(), configs);
++      }
++    }
++    for (Map.Entry<PathFragment, PathFragment> entry : outputs.dirs().entrySet()) {
++      if (isBazelOutCfgPath(entry.getValue())) {
++        addBazelOutConfig(entry.getKey(), configs);
++      }
+     }
++    for (Map.Entry<PathFragment, ActionInput> entry : inputMap.entrySet()) {
++      PathFragment key = entry.getKey();
++      if (!isBazelOutCfgPath(key) || emptyInputPaths.contains(key)) {
++        continue;
++      }
++      ActionInput input = entry.getValue();
++      if (input != null) {
++        addBazelOutConfig(input.getExecPath(), configs);
++      }
++    }
++    for (RunfilesTree tree : runfilesTrees) {
++      addBazelOutConfig(tree.getExecPath(), configs);
++    }
++    return ImmutableList.copyOf(configs);
++  }
+ 
+-    return new WindowsSandboxedSpawn(
+-        execRoot, environment, commandLineBuilder.build(), spawn.getMnemonic());
++  private static boolean isBazelOutCfgPath(PathFragment path) {
++    return path.startsWith(BAZEL_OUT_CFG) || path.startsWith(BAZEL_OUT_ARCHIVED_CFG);
+   }
+ 
+-  private static Path createActionTemp(Path execRoot) throws IOException {
+-    return execRoot.createTempDirectory("windows-sandbox.");
++  private static void addBazelOutConfig(PathFragment unmappedExecPath, Set<String> configs) {
++    String cfg = tryExtractBazelOutConfig(unmappedExecPath);
++    if (cfg != null) {
++      configs.add(cfg);
++    }
++  }
++
++  @Nullable
++  private static String tryExtractBazelOutConfig(PathFragment execPath) {
++    if (!execPath.startsWith(BAZEL_OUT) || execPath.segmentCount() < 2) {
++      return null;
++    }
++    int cfgIndex = execPath.getSegment(1).equals(ARCHIVED_TREE_ARTIFACTS_SEGMENT) ? 2 : 1;
++    if (execPath.segmentCount() <= cfgIndex) {
++      return null;
++    }
++    String cfg = execPath.getSegment(cfgIndex);
++    if (cfg.isEmpty() || cfg.equals("cfg") || cfg.startsWith(":")) {
++      return null;
++    }
++    return cfg;
 +  }
 +
 +  /**
 +   * Computes the ordered set of readable paths to grant for a spawn: each declared input's in-place
-+   * execroot path, its {@link SandboxInputs} target path, and its backing {@link Artifact#getPath}
-+   * (covering source/external junction targets, runfiles forests, and {@code declare_symlink}
-+   * artifacts; derived {@code bazel-out/...} paths deduplicate in the returned set), plus runfiles
-+   * and symlink-tree manifests ({@code <bin>.runfiles_manifest}, {@code
-+   * <tree>.symlink_tree_manifest}, and {@code <root>/MANIFEST}).
++   * execroot path (or unmapped {@code bazel-out/<cfg>/...} path when path mapping is active), its
++   * {@link SandboxInputs} target path, and its backing {@link Artifact#getPath} (covering
++   * source/external junction targets, runfiles forests, and {@code declare_symlink} artifacts;
++   * derived {@code bazel-out/...} paths deduplicate in the returned set), plus runfiles and
++   * symlink-tree manifests ({@code <bin>.runfiles_manifest}, {@code <tree>.symlink_tree_manifest},
++   * and {@code <root>/MANIFEST}).
 +   */
 +  @VisibleForTesting
 +  static ImmutableSet<Path> collectReadablePaths(
@@ -615,23 +945,47 @@ index 84559ed9ea..ec6d520cba 100644
 +      List<RunfilesTree> runfilesTrees) {
 +    Set<Path> readableFiles = new TreeSet<>();
 +    Set<PathFragment> runfilesRoots = new HashSet<>();
++    Map<PathFragment, PathFragment> mappedRunfilesRoots = new HashMap<>();
 +    for (RunfilesTree tree : runfilesTrees) {
-+      runfilesRoots.add(tree.getExecPath());
++      PathFragment unmappedRoot = tree.getExecPath();
++      runfilesRoots.add(unmappedRoot);
++      String cfg = tryExtractBazelOutConfig(unmappedRoot);
++      if (cfg != null) {
++        PathFragment mappedRoot = BAZEL_OUT_CFG.getRelative(unmappedRoot.subFragment(2));
++        mappedRunfilesRoots.putIfAbsent(mappedRoot, unmappedRoot);
++      }
 +    }
 +    for (Map.Entry<PathFragment, Path> entry : readablePaths.getFiles().entrySet()) {
 +      PathFragment key = entry.getKey();
-+      readableFiles.add(execRoot.getRelative(key));
 +      Path value = entry.getValue();
++      if (key.startsWith(BAZEL_OUT_CFG)) {
++        PathFragment unmappedRunfile = remapMappedRunfileKey(key, mappedRunfilesRoots);
++        if (unmappedRunfile != null) {
++          readableFiles.add(execRoot.getRelative(unmappedRunfile));
++        } else if (value == null) {
++          readableFiles.add(execRoot.getRelative(key));
++        }
++      } else {
++        readableFiles.add(execRoot.getRelative(key));
++        collectRunfilesRoot(key, runfilesRoots);
++      }
 +      if (value != null) {
 +        readableFiles.add(value);
 +      }
 +      if (inputMap.get(key) instanceof Artifact artifact) {
 +        readableFiles.add(artifact.getPath());
 +      }
-+      collectRunfilesRoot(key, runfilesRoots);
 +    }
 +    for (PathFragment symlink : readablePaths.getSymlinks().keySet()) {
-+      readableFiles.add(execRoot.getRelative(symlink));
++      if (symlink.startsWith(BAZEL_OUT_CFG)) {
++        PathFragment unmappedRunfile = remapMappedRunfileKey(symlink, mappedRunfilesRoots);
++        if (unmappedRunfile != null) {
++          readableFiles.add(execRoot.getRelative(unmappedRunfile));
++        }
++      } else {
++        readableFiles.add(execRoot.getRelative(symlink));
++        collectRunfilesRoot(symlink, runfilesRoots);
++      }
 +      ActionInput backingInput = inputMap.get(symlink);
 +      if (backingInput != null) {
 +        readableFiles.add(execRoot.getRelative(backingInput.getExecPath()));
@@ -639,13 +993,8 @@ index 84559ed9ea..ec6d520cba 100644
 +          readableFiles.add(artifact.getPath());
 +        }
 +      }
-+      collectRunfilesRoot(symlink, runfilesRoots);
 +    }
- 
--    SandboxInputs readablePaths =
--        SandboxHelpers.processInputFiles(
--            context.getInputMapping(PathFragment.EMPTY_FRAGMENT, /* willAccessRepeatedly= */ true),
--            execRoot);
++
 +    for (PathFragment root : runfilesRoots) {
 +      readableFiles.add(execRoot.getRelative(siblingPath(root, ".symlink_tree_manifest")));
 +      if (root.getBaseName().endsWith(".runfiles")) {
@@ -655,11 +1004,19 @@ index 84559ed9ea..ec6d520cba 100644
 +    }
 +    return ImmutableSet.copyOf(readableFiles);
 +  }
- 
--    ImmutableSet.Builder<Path> writablePaths = ImmutableSet.builder();
--    writablePaths.addAll(getWritableDirs(execRoot, environment));
--    for (ActionInput output : spawn.getOutputFiles()) {
--      writablePaths.add(execRoot.getRelative(output.getExecPath()));
++
++  @Nullable
++  private static PathFragment remapMappedRunfileKey(
++      PathFragment key, Map<PathFragment, PathFragment> mappedRunfilesRoots) {
++    for (PathFragment p = key; p != null; p = p.getParentDirectory()) {
++      PathFragment unmappedRoot = mappedRunfilesRoots.get(p);
++      if (unmappedRoot != null) {
++        return unmappedRoot.getRelative(key.relativeTo(p));
++      }
++    }
++    return null;
++  }
++
 +  private static PathFragment siblingPath(PathFragment path, String suffix) {
 +    PathFragment parent = path.getParentDirectory();
 +    String name = path.getBaseName() + suffix;
@@ -674,13 +1031,12 @@ index 84559ed9ea..ec6d520cba 100644
 +            || Spawns.requiresNetwork(spawn, sandboxOptions.defaultSandboxAllowNetwork));
 +    if (!isolateNetwork) {
 +      return NetworkPolicy.ALLOW;
-     }
++    }
 +    return sandboxOptions.sandboxEnableLoopbackDevice
 +        ? NetworkPolicy.LOOPBACK_ONLY
 +        : NetworkPolicy.BLOCK_ALL;
 +  }
- 
--    Duration timeout = context.getTimeout();
++
 +  private static void collectRunfilesRoot(PathFragment key, Set<PathFragment> runfilesRoots) {
 +    for (PathFragment p = key; p != null; p = p.getParentDirectory()) {
 +      if (p.getBaseName().endsWith(".runfiles")) {
@@ -689,12 +1045,7 @@ index 84559ed9ea..ec6d520cba 100644
 +      }
 +    }
 +  }
- 
--    if (!readablePaths.getSymlinks().isEmpty()) {
--      throw new IOException(
--          "Windows sandbox does not support unresolved symlinks yet ("
--              + Joiner.on(", ").join(readablePaths.getSymlinks().keySet())
--              + ")");
++
 +  /**
 +   * Spills sandbox options (everything between {@code argv[0]} and {@code "--"}) into a UTF-8
 +   * {@code @response-file} when the estimated command-line length exceeds {@link
@@ -707,15 +1058,8 @@ index 84559ed9ea..ec6d520cba 100644
 +      ImmutableList<String> arguments, Path sandboxPath) throws IOException {
 +    if (estimateWindowsCommandLineLength(arguments) <= MAX_INLINE_COMMAND_LINE_LENGTH) {
 +      return arguments;
-     }
- 
--    WindowsSandboxUtil.CommandLineBuilder commandLineBuilder =
--        WindowsSandboxUtil.commandLineBuilder(windowsSandbox, spawn.getArguments())
--            .setWritableFilesAndDirectories(writablePaths.build())
--            .setReadableFilesAndDirectories(readablePaths.getFiles())
--            .setInaccessiblePaths(getInaccessiblePaths())
--            .setUseDebugMode(getSandboxOptions().sandboxDebug)
--            .setKillDelay(timeoutKillDelay);
++    }
++
 +    int commandStart = arguments.indexOf("--");
 +    if (commandStart < 0) {
 +      commandStart = arguments.size();
@@ -723,14 +1067,12 @@ index 84559ed9ea..ec6d520cba 100644
 +    if (commandStart <= 1) {
 +      return arguments;
 +    }
- 
--    if (!timeout.isZero()) {
--      commandLineBuilder.setTimeout(timeout);
++
 +    Path argumentFile = sandboxPath.getRelative("sandbox_args.txt");
 +    StringBuilder content = new StringBuilder();
 +    for (String arg : arguments.subList(1, commandStart)) {
 +      content.append(StringEncoding.internalToUnicode(arg)).append('\n');
-     }
++    }
 +    FileSystemUtils.writeContent(argumentFile, StandardCharsets.UTF_8, content.toString());
 +
 +    return ImmutableList.<String>builder()
@@ -739,9 +1081,7 @@ index 84559ed9ea..ec6d520cba 100644
 +        .addAll(arguments.subList(commandStart, arguments.size()))
 +        .build();
 +  }
- 
--    return new WindowsSandboxedSpawn(
--        execRoot, environment, commandLineBuilder.build(), spawn.getMnemonic());
++
 +  /**
 +   * Computes the exact character length of {@code arguments} when serialized into a Windows {@code
 +   * CreateProcessW} command line under {@code CommandLineToArgvW} quoting rules (including doubled
@@ -760,10 +1100,8 @@ index 84559ed9ea..ec6d520cba 100644
 +      total += estimateWindowsArgumentLength(arguments.get(i));
 +    }
 +    return total;
-   }
- 
--  private static Path createActionTemp(Path execRoot) throws IOException {
--    return execRoot.createTempDirectory("windows-sandbox.");
++  }
++
 +  private static int estimateWindowsArgumentLength(String rawArg) {
 +    String arg = StringEncoding.internalToUnicode(rawArg);
 +    if (arg.isEmpty()) {
@@ -1268,10 +1606,10 @@ index a92921415e..65661dac87 100644
          "//src/test/java/com/google/devtools/build/lib/testutil",
 diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java
 new file mode 100644
-index 0000000000..9f6dc17b34
+index 0000000000..0b2ff3eb67
 --- /dev/null
 +++ b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxUtilTest.java
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,612 @@
 +// Copyright 2026 The Bazel Authors. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1305,6 +1643,7 @@ index 0000000000..9f6dc17b34
 +import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 +import com.google.devtools.build.lib.exec.util.SpawnBuilder;
 +import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
++import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 +import com.google.devtools.build.lib.sandbox.WindowsSandboxUtil.NetworkPolicy;
 +import com.google.devtools.build.lib.testutil.TestUtils;
 +import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -1318,6 +1657,7 @@ index 0000000000..9f6dc17b34
 +import java.nio.charset.StandardCharsets;
 +import java.time.Duration;
 +import java.util.HashMap;
++import java.util.LinkedHashMap;
 +import java.util.Map;
 +import org.junit.Before;
 +import org.junit.Test;
@@ -1536,15 +1876,203 @@ index 0000000000..9f6dc17b34
 +  }
 +
 +  @Test
-+  public void canExecSpawn_rejectsNoSandboxAndPathMappedSpawns() {
++  public void canExecSpawn_rejectsNoSandboxAndGatesPathMappedSpawnsOnFlag() {
 +    Spawn normalSpawn = new SpawnBuilder("tool.exe").build();
 +    Spawn noSandboxSpawn = new SpawnBuilder("tool.exe").withExecutionInfo("no-sandbox", "").build();
 +    Spawn pathMappedSpawn =
 +        new SpawnBuilder("tool.exe").setPathMapper(execPath -> execPath).build();
++    Spawn pathMappedNoSandboxSpawn =
++        new SpawnBuilder("tool.exe")
++            .withExecutionInfo("no-sandbox", "")
++            .setPathMapper(execPath -> execPath)
++            .build();
++    Spawn archivedTreeSpawn =
++        new SpawnBuilder("tool.exe")
++            .withOutput("bazel-out/:archived_tree_artifacts/x64_windows-fastbuild/bin/pkg/tree.zip")
++            .setPathMapper(execPath -> execPath)
++            .build();
++    Spawn archivedTreeInputSpawn =
++        new SpawnBuilder("tool.exe")
++            .withInput(
++                ActionInputHelper.fromPath(
++                    "bazel-out/:archived_tree_artifacts/x64_windows-fastbuild/bin/pkg/tree.zip"))
++            .setPathMapper(execPath -> execPath)
++            .build();
 +
 +    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(normalSpawn)).isTrue();
 +    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(noSandboxSpawn)).isFalse();
 +    assertThat(WindowsSandboxedSpawnRunner.canExecSpawn(pathMappedSpawn)).isFalse();
++    assertThat(
++            WindowsSandboxedSpawnRunner.canExecSpawn(
++                pathMappedSpawn, /* allowPathMapping= */ true))
++        .isTrue();
++    assertThat(
++            WindowsSandboxedSpawnRunner.canExecSpawn(
++                pathMappedNoSandboxSpawn, /* allowPathMapping= */ true))
++        .isFalse();
++    assertThat(
++            WindowsSandboxedSpawnRunner.canExecSpawn(
++                archivedTreeSpawn, /* allowPathMapping= */ true))
++        .isFalse();
++    assertThat(
++            WindowsSandboxedSpawnRunner.canExecSpawn(
++                archivedTreeInputSpawn, /* allowPathMapping= */ true))
++        .isFalse();
++  }
++
++  @Test
++  public void commandLineBuilder_emitsPathMappingOverlayFlagsInOrderWithWindowsPaths() {
++    PathFragment sandboxBin = testRoot.getRelative("windows-sandbox.exe").asFragment();
++    Path workDir = testRoot.getRelative("execroot/_main");
++    Path overlayDir = testRoot.getRelative("sandbox/windows-sandbox/9/overlay");
++    ImmutableList<String> command =
++        ImmutableList.of("bazel-out/cfg/bin/tools/tsc.exe", "bazel-out/cfg/bin/pkg/in.ts");
++
++    ImmutableList<String> built =
++        WindowsSandboxUtil.commandLineBuilder(sandboxBin, command)
++            .setWorkingDirectory(workDir)
++            .setOverlayDir(overlayDir)
++            .setStageOutputs(true)
++            .setKeepOverlay(true)
++            .setMappedConfigs(
++                ImmutableList.of("x64_windows-fastbuild", "x64_windows-opt-exec-ST-1234"))
++            .build();
++
++    assertThat(built)
++        .containsExactly(
++            WindowsSandboxUtil.toWindowsPath(sandboxBin),
++            "-W",
++            WindowsSandboxUtil.toWindowsPath(workDir),
++            "--overlay-dir",
++            WindowsSandboxUtil.toWindowsPath(overlayDir),
++            "--stage-outputs",
++            "--keep-overlay",
++            "--map-config",
++            "x64_windows-fastbuild",
++            "--map-config",
++            "x64_windows-opt-exec-ST-1234",
++            "--",
++            "bazel-out/cfg/bin/tools/tsc.exe",
++            "bazel-out/cfg/bin/pkg/in.ts")
++        .inOrder();
++    assertThat(built.get(4)).doesNotContain("/");
++  }
++
++  @Test
++  public void extractMappedConfigs_ordersOutputConfigBeforeExecInputsAndRunfiles() {
++    SandboxOutputs outputs =
++        SandboxOutputs.create(
++            ImmutableMap.of(
++                PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/out.js"),
++                PathFragment.create("bazel-out/cfg/bin/pkg/out.js")),
++            ImmutableMap.of());
++
++    Map<PathFragment, ActionInput> inputMap = new LinkedHashMap<>();
++    inputMap.put(
++        PathFragment.create("bazel-out/cfg/bin/tools/tsc.exe"),
++        ActionInputHelper.fromPath(
++            PathFragment.create("bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe")));
++    inputMap.put(
++        PathFragment.create("bazel-out/cfg/bin/pkg/dep.d.ts"),
++        ActionInputHelper.fromPath(
++            PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/dep.d.ts")));
++    inputMap.put(
++        PathFragment.create("bazel-out/cfg/bin/pkg/empty.txt"),
++        ActionInputHelper.fromPath(
++            PathFragment.create("bazel-out/ignored-empty-cfg/bin/pkg/empty.txt")));
++    inputMap.put(
++        PathFragment.create("bazel-out/:archived_tree_artifacts/cfg/bin/pkg/tree.zip"),
++        ActionInputHelper.fromPath(
++            PathFragment.create(
++                "bazel-out/:archived_tree_artifacts/x64_windows-archived-cfg/bin/pkg/tree.zip")));
++    inputMap.put(
++        PathFragment.create("pkg/src.ts"),
++        ActionInputHelper.fromPath(PathFragment.create("pkg/src.ts")));
++
++    RunfilesTree toolRunfiles = mock(RunfilesTree.class);
++    when(toolRunfiles.getExecPath())
++        .thenReturn(
++            PathFragment.create("bazel-out/x64_windows-opt-exec-ST-ef01/bin/tools/helper.runfiles"));
++
++    assertThat(
++            WindowsSandboxedSpawnRunner.extractMappedConfigs(
++                outputs,
++                inputMap,
++                ImmutableSet.of(PathFragment.create("bazel-out/cfg/bin/pkg/empty.txt")),
++                ImmutableList.of(toolRunfiles)))
++        .containsExactly(
++            "x64_windows-fastbuild",
++            "x64_windows-opt-exec-ST-abcd",
++            "x64_windows-archived-cfg",
++            "x64_windows-opt-exec-ST-ef01")
++        .inOrder();
++  }
++
++  @Test
++  public void collectReadablePaths_pathMappedInputsAvoidRedundantCfgGrantsAndRemapRunfiles() {
++    Path execRoot = testRoot.getRelative("execroot/_main");
++    Path workspaceDir = testRoot.getRelative("workspace");
++    ArtifactRoot sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(workspaceDir));
++    ArtifactRoot derivedRoot =
++        ArtifactRoot.asDerivedRoot(execRoot, ArtifactRoot.RootType.OUTPUT, "bazel-out");
++
++    Artifact sourceRunfile = ActionsTestUtil.createArtifact(sourceRoot, "pkg/data.json");
++    Artifact derivedInput =
++        ActionsTestUtil.createArtifact(derivedRoot, "x64_windows-fastbuild/bin/pkg/dep.d.ts");
++    Artifact execTool =
++        ActionsTestUtil.createArtifact(derivedRoot, "x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe");
++
++    PathFragment mappedDerivedKey = PathFragment.create("bazel-out/cfg/bin/pkg/dep.d.ts");
++    PathFragment mappedToolKey = PathFragment.create("bazel-out/cfg/bin/tools/tsc.exe");
++    PathFragment mappedRunfileKey =
++        PathFragment.create("bazel-out/cfg/bin/tools/tsc.exe.runfiles/_main/pkg/data.json");
++    PathFragment mappedEmptyRunfileKey =
++        PathFragment.create("bazel-out/cfg/bin/tools/tsc.exe.runfiles/_main/__init__.py");
++    PathFragment mappedEmptyParamKey =
++        PathFragment.create("bazel-out/cfg/bin/pkg/out.js-0.params");
++
++    Map<PathFragment, Path> files = new LinkedHashMap<>();
++    files.put(mappedDerivedKey, execRoot.getRelative(derivedInput.getExecPath()));
++    files.put(mappedToolKey, execRoot.getRelative(execTool.getExecPath()));
++    files.put(mappedRunfileKey, execRoot.getRelative(sourceRunfile.getExecPath()));
++    files.put(mappedEmptyRunfileKey, null);
++    files.put(mappedEmptyParamKey, null);
++
++    Map<PathFragment, ActionInput> inputMap = new LinkedHashMap<>();
++    inputMap.put(mappedDerivedKey, derivedInput);
++    inputMap.put(mappedToolKey, execTool);
++    inputMap.put(mappedRunfileKey, sourceRunfile);
++    inputMap.put(mappedEmptyRunfileKey, ActionInputHelper.fromPath(mappedEmptyRunfileKey));
++    inputMap.put(mappedEmptyParamKey, ActionInputHelper.fromPath(mappedEmptyParamKey));
++
++    RunfilesTree toolRunfiles = mock(RunfilesTree.class);
++    when(toolRunfiles.getExecPath())
++        .thenReturn(
++            PathFragment.create(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles"));
++
++    SandboxInputs inputs = new SandboxInputs(files, ImmutableMap.of(), ImmutableMap.of());
++    ImmutableSet<Path> granted =
++        WindowsSandboxedSpawnRunner.collectReadablePaths(
++            execRoot, inputMap, inputs, ImmutableList.of(toolRunfiles));
++
++    assertThat(granted)
++        .containsExactly(
++            execRoot.getRelative(derivedInput.getExecPath()),
++            execRoot.getRelative(execTool.getExecPath()),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles/_main/pkg/data.json"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles/_main/__init__.py"),
++            execRoot.getRelative(mappedEmptyParamKey),
++            execRoot.getRelative(sourceRunfile.getExecPath()),
++            sourceRunfile.getPath(),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles_manifest"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles.symlink_tree_manifest"),
++            execRoot.getRelative(
++                "bazel-out/x64_windows-opt-exec-ST-abcd/bin/tools/tsc.exe.runfiles/MANIFEST"));
 +  }
 +
 +  @Test
@@ -1696,10 +2224,10 @@ index 0000000000..9f6dc17b34
 +}
 diff --git a/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java
 new file mode 100644
-index 0000000000..dc197c7cce
+index 0000000000..c6992a4de4
 --- /dev/null
 +++ b/src/test/java/com/google/devtools/build/lib/sandbox/WindowsSandboxedSpawnTest.java
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,152 @@
 +// Copyright 2026 The Bazel Authors. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1720,12 +2248,16 @@ index 0000000000..dc197c7cce
 +
 +import com.google.common.collect.ImmutableList;
 +import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
++import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 +import com.google.devtools.build.lib.testutil.TestUtils;
 +import com.google.devtools.build.lib.vfs.DigestHashFunction;
 +import com.google.devtools.build.lib.vfs.FileSystem;
 +import com.google.devtools.build.lib.vfs.FileSystemUtils;
 +import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
 +import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import java.nio.charset.StandardCharsets;
 +import org.junit.Before;
 +import org.junit.Test;
 +import org.junit.runner.RunWith;
@@ -1778,5 +2310,73 @@ index 0000000000..dc197c7cce
 +
 +    assertThat(sandboxPath.exists()).isFalse();
 +    assertThat(execRootFile.exists()).isTrue();
++  }
++
++  @Test
++  public void pathMappedSpawnStagesOutputsInOverlayAndMovesToUnmappedExecRoot() throws Exception {
++    Path execRoot = testRoot.getRelative("execroot/_main");
++    execRoot.createDirectoryAndParents();
++
++    Path sandboxPath = testRoot.getRelative("sandbox/windows-sandbox/12");
++    Path overlayRoot = sandboxPath.getRelative("overlay");
++    SandboxOutputs outputs =
++        SandboxOutputs.create(
++            ImmutableMap.of(
++                PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/out.js"),
++                PathFragment.create("bazel-out/cfg/bin/pkg/out.js")),
++            ImmutableMap.of(
++                PathFragment.create("bazel-out/x64_windows-fastbuild/bin/pkg/tree_out"),
++                PathFragment.create("bazel-out/cfg/bin/pkg/tree_out")));
++    PathFragment emptyInput =
++        PathFragment.create("bazel-out/cfg/bin/pkg/tool.runfiles/_main/__init__.py");
++
++    WindowsSandboxedSpawn spawn =
++        new WindowsSandboxedSpawn(
++            sandboxPath,
++            execRoot,
++            ImmutableMap.of(),
++            ImmutableList.of("windows-sandbox.exe", "--", "cmd.exe"),
++            new SynchronousTreeDeleter(),
++            /* sandboxDebugPath= */ null,
++            /* statisticsPath= */ null,
++            "TsProject",
++            overlayRoot,
++            outputs,
++            ImmutableSet.of(emptyInput));
++
++    assertThat(spawn.writesOutputsInPlace()).isFalse();
++    assertThat(spawn.getSandboxExecRoot()).isEqualTo(overlayRoot);
++
++    spawn.createFileSystem();
++
++    assertThat(overlayRoot.getRelative("bazel-out/cfg/bin/pkg").isDirectory()).isTrue();
++    assertThat(overlayRoot.getRelative("bazel-out/cfg/bin/pkg/tree_out").isDirectory()).isTrue();
++    assertThat(overlayRoot.getRelative(emptyInput).isFile()).isTrue();
++    assertThat(execRoot.getRelative("bazel-out/cfg").exists()).isFalse();
++
++    FileSystemUtils.writeContent(
++        overlayRoot.getRelative("bazel-out/cfg/bin/pkg/out.js"),
++        StandardCharsets.UTF_8,
++        "console.log('mapped');");
++    FileSystemUtils.writeContent(
++        overlayRoot.getRelative("bazel-out/cfg/bin/pkg/tree_out/chunk.js"),
++        StandardCharsets.UTF_8,
++        "export const x = 1;");
++
++    spawn.copyOutputs(execRoot);
++    spawn.delete();
++
++    assertThat(sandboxPath.exists()).isFalse();
++    assertThat(execRoot.getRelative("bazel-out/cfg").exists()).isFalse();
++    assertThat(
++            FileSystemUtils.readContent(
++                execRoot.getRelative("bazel-out/x64_windows-fastbuild/bin/pkg/out.js"),
++                StandardCharsets.UTF_8))
++        .isEqualTo("console.log('mapped');");
++    assertThat(
++            FileSystemUtils.readContent(
++                execRoot.getRelative("bazel-out/x64_windows-fastbuild/bin/pkg/tree_out/chunk.js"),
++                StandardCharsets.UTF_8))
++        .isEqualTo("export const x = 1;");
 +  }
 +}

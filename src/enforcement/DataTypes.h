@@ -132,7 +132,10 @@ inline bool CheckReportAnyAccess(FileAccessManifestFlag flags, bool accessDenied
     /* Network sandboxing policy carried immutably in the manifest payload. */ \
     /* CODESYNC: src/manifest_builder.h ExtraFlag_Network*. */ \
     m(NetworkLoopbackOnly,                         0x2000) \
-    m(NetworkBlockAll,                             0x4000)
+    m(NetworkBlockAll,                             0x4000) \
+    /* Bazel path-mapping output staging (--stage-outputs). CODESYNC: */ \
+    /* src/manifest_builder.h ExtraFlag_StageOutputs. */ \
+    m(StageOutputs,                                0x8000)
 
 enum class FileAccessManifestExtraFlag {
     FOR_ALL_FAM_EXTRA_FLAGS(GEN_FAM_FLAG_ENUM_NAME_VALUE)

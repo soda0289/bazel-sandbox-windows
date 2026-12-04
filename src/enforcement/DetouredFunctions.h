@@ -491,6 +491,18 @@ DWORD WINAPI Detoured_GetFinalPathNameByHandleA(
     __in  DWORD dwFlags
     );
 
+DWORD WINAPI Detoured_GetModuleFileNameW(
+    __in_opt HMODULE hModule,
+    __out    LPWSTR  lpFilename,
+    __in     DWORD   nSize
+    );
+
+DWORD WINAPI Detoured_GetModuleFileNameA(
+    __in_opt HMODULE hModule,
+    __out    LPSTR   lpFilename,
+    __in     DWORD   nSize
+    );
+
 // See NtQueryDirectoryFile on MSDN: https://msdn.microsoft.com/en-us/library/windows/hardware/ff556633(v=vs.85).aspx
 NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
     __in HANDLE FileHandle,

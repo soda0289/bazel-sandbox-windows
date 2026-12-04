@@ -5,6 +5,7 @@
 #include "tool_resolver.h"
 
 #include "launcher_paths.h"
+#include "overlay_paths.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -204,6 +205,57 @@ std::wstring ResolveToolPath(
         return ToAbsoluteOrDie(resolved);
     }
     return ToAbsoluteOrDie(workingDir + L"\\" + normalizedArg0);
+}
+
+ResolvedToolPaths ResolveToolPaths(
+    const std::wstring& normalizedArg0,
+    const std::wstring& workingDir,
+    const std::vector<std::wstring>& mappedConfigs,
+    const std::wstring& overlayDir) {
+    std::wstring resolved = ResolveToolPath(normalizedArg0, workingDir);
+    if (mappedConfigs.empty() && overlayDir.empty()) {
+        return ResolvedToolPaths{resolved, resolved};
+    }
+
+    const bool hasExt = HasExtensionInBasename(normalizedArg0);
+    std::wstring subPath;
+    if (!TryParseBazelOutCfgSubpath(resolved, workingDir, subPath) || subPath.empty()) {
+        return ResolvedToolPaths{resolved, resolved};
+    }
+
+    auto tryCandidate = [&](const std::wstring& baseCand, const std::wstring& baseVirt,
+                            ResolvedToolPaths& out) -> bool {
+        if (GetFileAttributesW(ToExtendedPath(baseCand).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            out = ResolvedToolPaths{baseVirt, baseCand};
+            return true;
+        }
+        if (!hasExt) {
+            std::wstring candExe = baseCand + L".exe";
+            if (GetFileAttributesW(ToExtendedPath(candExe).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                out = ResolvedToolPaths{baseVirt + L".exe", candExe};
+                return true;
+            }
+        }
+        return false;
+    };
+
+    ResolvedToolPaths match;
+    if (!overlayDir.empty()) {
+        std::wstring absOverlay;
+        if (TryToAbsolute(overlayDir, absOverlay)) {
+            std::wstring ovCand = absOverlay + L"\\bazel-out\\cfg\\" + subPath;
+            if (tryCandidate(ovCand, resolved, match)) {
+                return match;
+            }
+        }
+    }
+    for (const std::wstring& cfg : mappedConfigs) {
+        std::wstring cfgCand = BuildMappedConfigPath(workingDir, cfg, subPath);
+        if (!cfgCand.empty() && tryCandidate(cfgCand, resolved, match)) {
+            return match;
+        }
+    }
+    return ResolvedToolPaths{resolved, resolved};
 }
 
 bool PeMachine(const std::wstring& path, USHORT* out) {
