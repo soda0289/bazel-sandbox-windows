@@ -243,6 +243,7 @@ _ENFORCE_CATEGORIES = [
     cc_test(
         name = "enforce_{}_cc".format(category),
         size = "small",
+        timeout = "moderate" if category == "concurrency" else "short",
         srcs = ["enforce/{}_test.cc".format(category)],
         copts = _STRICT_COPTS,
         data = _ENFORCE_DATA,

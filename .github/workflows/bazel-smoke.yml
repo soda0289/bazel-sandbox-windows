@@ -3,6 +3,9 @@ name: Patched Bazel 9 Smoke
 on:
   pull_request:
     paths:
+      - "src/**"
+      - "BUILD.bazel"
+      - "MODULE.bazel"
       - "integration/**"
       - "tests/integration/**"
       - ".github/workflows/bazel-smoke.yml"
@@ -97,7 +100,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:/pb
-          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
+          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-${{ env.UPSTREAM_BAZEL_SHA }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
 
       - name: Build patched Bazel 9.2.0 on cache miss
         if: steps.pb-cache.outputs.cache-hit != 'true'
@@ -136,21 +139,25 @@ jobs:
             Remove-Item -LiteralPath 'C:\b_pb' -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Verify patched Bazel binary
+        shell: pwsh
+        run: |
+          $ver = (& 'C:\pb\bazel.exe' --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "C:\pb\bazel.exe --version exited with code $LASTEXITCODE"
+          }
+          Write-Host "Patched Bazel version: $ver"
+          $expectedLabel = "$($env:UPSTREAM_BAZEL_TAG)-windows-sandbox"
+          if ($ver -notmatch [regex]::Escape($expectedLabel)) {
+            throw "Expected stamped patched Bazel binary ($expectedLabel), got: $ver"
+          }
+
       - name: Save patched Bazel 9.2.0 binary to cache
         if: steps.pb-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:/pb
-          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
-
-      - name: Verify patched Bazel binary
-        shell: pwsh
-        run: |
-          $ver = (& 'C:\pb\bazel.exe' --version | Out-String).Trim()
-          Write-Host "Patched Bazel version: $ver"
-          if ($ver -notmatch 'windows-sandbox') {
-            throw "Expected stamped patched Bazel binary, got: $ver"
-          }
+          key: patched-bazel-win-x64-${{ env.UPSTREAM_BAZEL_TAG }}-${{ env.UPSTREAM_BAZEL_SHA }}-boot${{ env.BOOTSTRAP_BAZEL_VERSION }}-${{ hashFiles('integration/bazel-9-windows-sandbox.patch') }}
 
       - name: Run windows-sandbox strategy engagement smoke test
         shell: pwsh
@@ -163,14 +170,18 @@ jobs:
 
       - name: Run real-repo differential smoke test
         shell: pwsh
+        env:
+          SMOKE_INPUT_PRESET: ${{ inputs.preset }}
+          SMOKE_INPUT_REF: ${{ inputs.ref }}
+          SMOKE_INPUT_MIN_PASS: ${{ inputs.min_local_passing }}
         run: |
-          $preset = "${{ inputs.preset }}"
+          $preset = $env:SMOKE_INPUT_PRESET
           if (-not $preset) { $preset = 'abseil' }
-          $ref = "${{ inputs.ref }}"
+          $ref = $env:SMOKE_INPUT_REF
           if (-not $ref -and $preset -eq 'abseil') {
             $ref = $env:DEFAULT_ABSEIL_SHA
           }
-          $minPass = if ("${{ inputs.min_local_passing }}") { [int]"${{ inputs.min_local_passing }}" } else { 3 }
+          $minPass = if ($env:SMOKE_INPUT_MIN_PASS) { [int]$env:SMOKE_INPUT_MIN_PASS } else { 3 }
 
           $smokeArgs = @(
             '-Bazel', 'C:\pb\bazel.exe',

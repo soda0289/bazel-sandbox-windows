@@ -275,7 +275,7 @@ void ApplyEnumerationFilterNt(
         reportedError = RtlNtStatusToDosError(result);
         lastError = GetLastError();
 
-        if (buffer != FileInformation && NT_SUCCESS(result))
+        if (buffer != FileInformation && NT_SUCCESS(result) && result != kStatusPending)
         {
             memcpy_s(FileInformation, Length, buffer, Length);
         }
@@ -328,7 +328,7 @@ void ApplyEnumerationFilterNtEx(
         reportedError = RtlNtStatusToDosError(result);
         lastError = GetLastError();
 
-        if (buffer != FileInformation && NT_SUCCESS(result))
+        if (buffer != FileInformation && NT_SUCCESS(result) && result != kStatusPending)
         {
             memcpy_s(FileInformation, Length, buffer, Length);
         }

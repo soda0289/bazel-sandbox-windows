@@ -368,7 +368,11 @@ NTSTATUS HandleFileLinkInformation(
                     SetLastError(ERROR_ALREADY_EXISTS);
                     return kNtStatusCollision;
                 }
-                if (StageOverlayCopyFromReal(linkSourcePath, backing, replaceIfExists))
+                if (StageOverlayCopyFromReal(
+                        linkSourcePath,
+                        backing,
+                        replaceIfExists,
+                        /*acceptExistingWinner=*/false))
                 {
                     if (IoStatusBlock != nullptr)
                     {
@@ -382,11 +386,29 @@ NTSTATUS HandleFileLinkInformation(
                 DWORD copyErr = GetLastError();
                 ReportIfNeeded(targetAccessCheck, targetOpContext, targetPolicyResult, copyErr, copyErr);
                 SetLastError(copyErr);
-                if (copyErr == ERROR_ALREADY_EXISTS)
+                switch (copyErr)
                 {
+                case ERROR_ALREADY_EXISTS:
+                case ERROR_FILE_EXISTS:
                     return kNtStatusCollision;
+                case ERROR_SHARING_VIOLATION:
+                    return static_cast<NTSTATUS>(0xC0000043L); // STATUS_SHARING_VIOLATION
+                case ERROR_LOCK_VIOLATION:
+                    return static_cast<NTSTATUS>(0xC0000054L); // STATUS_FILE_LOCK_CONFLICT
+                case ERROR_FILE_NOT_FOUND:
+                    return static_cast<NTSTATUS>(0xC0000034L); // STATUS_OBJECT_NAME_NOT_FOUND
+                case ERROR_PATH_NOT_FOUND:
+                    return static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
+                case ERROR_DISK_FULL:
+                case ERROR_HANDLE_DISK_FULL:
+                    return static_cast<NTSTATUS>(0xC000007FL); // STATUS_DISK_FULL
+                case ERROR_NOT_ENOUGH_MEMORY:
+                case ERROR_OUTOFMEMORY:
+                case ERROR_NO_SYSTEM_RESOURCES:
+                    return static_cast<NTSTATUS>(0xC000009AL); // STATUS_INSUFFICIENT_RESOURCES
+                default:
+                    return DETOURS_STATUS_ACCESS_DENIED;
                 }
-                return DETOURS_STATUS_ACCESS_DENIED;
             }
 
             std::wstring nt = (backing.rfind(L"\\\\?\\", 0) == 0)

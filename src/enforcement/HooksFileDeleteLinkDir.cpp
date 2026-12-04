@@ -279,7 +279,11 @@ BOOL WINAPI Detoured_CreateHardLinkW(
         }
         else
         {
-            result = StageOverlayCopyFromReal(effExistingFileName, overlayLinkDest, false) ? TRUE : FALSE;
+            result = StageOverlayCopyFromReal(
+                effExistingFileName,
+                overlayLinkDest,
+                /*allowReplace=*/false,
+                /*acceptExistingWinner=*/false) ? TRUE : FALSE;
             error = result ? ERROR_SUCCESS : GetLastError();
         }
     }

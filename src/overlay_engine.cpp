@@ -341,10 +341,23 @@ bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult)
     return !(policyResult.AllowRead() || policyResult.HasManifestChildNodes());
 }
 
+static void CleanupTempStageFile(const std::wstring& tmpStage)
+{
+    const DWORD savedErr = GetLastError();
+    const DWORD attrs = GetFileAttributesW(tmpStage.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0)
+    {
+        SetFileAttributesW(tmpStage.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    DeleteFileW(tmpStage.c_str());
+    SetLastError(savedErr);
+}
+
 bool StageOverlayCopyFromReal(
     const std::wstring& realSourcePath,
     const std::wstring& destBacking,
-    bool allowReplace)
+    bool allowReplace,
+    bool acceptExistingWinner)
 {
     if (realSourcePath.empty() || destBacking.empty())
     {
@@ -360,7 +373,12 @@ bool StageOverlayCopyFromReal(
 
     if (!allowReplace && OverlayPathExists(destBacking) && !OverlayIsDirectory(destBacking))
     {
-        return true;
+        if (acceptExistingWinner)
+        {
+            return true;
+        }
+        SetLastError(ERROR_ALREADY_EXISTS);
+        return false;
     }
 
     EnsureBackingParentDirs(destBacking);
@@ -384,27 +402,33 @@ bool StageOverlayCopyFromReal(
     }
 
     static volatile LONG s_copyUpSeq = 0;
-    LONG seq = InterlockedIncrement(&s_copyUpSeq);
-    wchar_t leaf[64];
-    swprintf_s(leaf, L"\\stage.%lu.%lu.%ld.tmp",
-               GetCurrentProcessId(), GetCurrentThreadId(), seq);
-    std::wstring tmpStage = stageDir + leaf;
-
+    std::wstring tmpStage;
     BOOL copied = FALSE;
     DWORD copyErr = ERROR_SUCCESS;
     const DWORD kRetryDelaysMs[] = { 5, 10 };
     for (size_t attempt = 0; ; ++attempt)
     {
+        LONG seq = InterlockedIncrement(&s_copyUpSeq);
+        wchar_t leaf[64];
+        swprintf_s(leaf, L"\\stage.%lu.%lu.%ld.tmp",
+                   GetCurrentProcessId(), GetCurrentThreadId(), seq);
+        tmpStage = stageDir + leaf;
+
         copied = CopyFileW(extSrc.c_str(), tmpStage.c_str(), TRUE /*failIfExists*/);
         if (copied)
         {
             break;
         }
         copyErr = GetLastError();
-        DeleteFileW(tmpStage.c_str());
+        CleanupTempStageFile(tmpStage);
         if (!allowReplace && OverlayPathExists(destBacking) && !OverlayIsDirectory(destBacking))
         {
-            return true;
+            if (acceptExistingWinner)
+            {
+                return true;
+            }
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return false;
         }
         if (attempt >= (sizeof(kRetryDelaysMs) / sizeof(kRetryDelaysMs[0])) ||
             (copyErr != ERROR_SHARING_VIOLATION && copyErr != ERROR_ACCESS_DENIED))
@@ -434,11 +458,11 @@ bool StageOverlayCopyFromReal(
         DWORD err = GetLastError();
         if (!allowReplace)
         {
-            // First-writer-wins: if a concurrent thread or sibling process already
-            // published destBacking (which on NTFS yields ERROR_ALREADY_EXISTS,
-            // ERROR_FILE_EXISTS, or ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION when
-            // the winner holds an open handle), discard our private stage and treat
-            // publication as satisfied.
+            // When another thread or sibling process already published destBacking:
+            //   - Copy-up callers (`acceptExistingWinner == true`) treat first-writer-wins
+            //     publication as satisfied.
+            //   - Exclusive callers like no-replace hard-link creation (`acceptExistingWinner == false`)
+            //     must report the collision as ERROR_ALREADY_EXISTS.
             if ((err == ERROR_ALREADY_EXISTS ||
                  err == ERROR_FILE_EXISTS ||
                  err == ERROR_ACCESS_DENIED ||
@@ -446,14 +470,19 @@ bool StageOverlayCopyFromReal(
                 OverlayPathExists(destBacking) &&
                 !OverlayIsDirectory(destBacking))
             {
-                DeleteFileW(tmpStage.c_str());
-                return true;
+                CleanupTempStageFile(tmpStage);
+                if (acceptExistingWinner)
+                {
+                    return true;
+                }
+                SetLastError(ERROR_ALREADY_EXISTS);
+                return false;
             }
         }
         if (attempt >= (sizeof(kMoveRetryDelaysMs) / sizeof(kMoveRetryDelaysMs[0])) ||
             (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED))
         {
-            DeleteFileW(tmpStage.c_str());
+            CleanupTempStageFile(tmpStage);
             SetLastError(err);
             return false;
         }
@@ -601,51 +630,39 @@ OverlayOpenAction ResolveOverlayOpen(
 
         if (!backingExists && visibleRealExists)
         {
-            const DWORD realAttrs = GetFileAttributesW(realWidePath.c_str());
-            const bool canFastSeedTruncate =
-                dwCreationDisposition == TRUNCATE_EXISTING &&
-                !isAlternateNamedStream &&
-                (dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA)) != 0 &&
-                realAttrs != INVALID_FILE_ATTRIBUTES &&
-                (realAttrs & FILE_ATTRIBUTE_READONLY) == 0;
-
-            if (canFastSeedTruncate)
+            if (isAlternateNamedStream ||
+                (dwCreationDisposition != CREATE_ALWAYS &&
+                 dwCreationDisposition != CREATE_NEW))
             {
-                // Valid writable truncate of a non-readonly lower file: seed a 0-byte
-                // backing file to avoid copying bytes that the OS open is about to discard.
-                HANDLE hSeed = CreateFileW(
-                    baseBacking.c_str(), GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hSeed != INVALID_HANDLE_VALUE)
-                {
-                    CloseHandle(hSeed);
-                }
-                else
-                {
-                    DWORD seedErr = GetLastError();
-                    if (seedErr != ERROR_FILE_EXISTS &&
-                        seedErr != ERROR_ALREADY_EXISTS &&
-                        !OverlayPathExists(baseBacking))
-                    {
-                        if (failErrorOut != nullptr)
-                        {
-                            *failErrorOut = (seedErr != ERROR_SUCCESS) ? seedErr : ERROR_ACCESS_DENIED;
-                        }
-                        return OverlayOpenAction::FailWithError;
-                    }
-                }
-            }
-            else if (isAlternateNamedStream ||
-                     (dwCreationDisposition != CREATE_ALWAYS &&
-                      dwCreationDisposition != CREATE_NEW))
-            {
-                // Copy original bytes + attributes so a rejected TRUNCATE_EXISTING
-                // (e.g. missing GENERIC_WRITE or FILE_ATTRIBUTE_READONLY) fails with
-                // the authentic OS error while preserving the file's original content.
-                if (!StageOverlayCopyFromReal(realWidePath, baseBacking, false))
+                // Stage original bytes + attributes into `baseBacking` (rather than
+                // publishing an empty seed before the caller's open runs) so that if
+                // the caller's subsequent open/truncate fails (e.g. missing write
+                // access or a concurrent reader holding `baseBacking` without
+                // FILE_SHARE_WRITE), concurrent and later readers still observe the
+                // original lower-file content rather than 0 bytes.
+                if (!StageOverlayCopyFromReal(realWidePath, baseBacking, false, true))
                 {
                     DWORD stageErr = GetLastError();
+                    // If the lower file vanished between `realExists` and `CopyFileW`
+                    // (while the staging directory itself still exists), re-evaluate
+                    // the disposition as a missing-target open: OPEN_ALWAYS /
+                    // CREATE_ALWAYS proceed to create the upper file, whereas
+                    // OPEN_EXISTING / TRUNCATE_EXISTING fail with FILE_NOT_FOUND.
+                    if ((stageErr == ERROR_FILE_NOT_FOUND || stageErr == ERROR_PATH_NOT_FOUND) &&
+                        !OverlayPathExists(realWidePath) &&
+                        OverlayIsDirectory(OverlayStageDir()))
+                    {
+                        if (!isAlternateNamedStream &&
+                            (dwCreationDisposition == OPEN_ALWAYS ||
+                             dwCreationDisposition == CREATE_ALWAYS))
+                        {
+                            backingOut = std::move(backing);
+                            return OverlayOpenAction::Redirect;
+                        }
+                        return (stageErr == ERROR_PATH_NOT_FOUND)
+                            ? OverlayOpenAction::FailPathNotFound
+                            : OverlayOpenAction::FailFileNotFound;
+                    }
                     if (failErrorOut != nullptr)
                     {
                         *failErrorOut = (stageErr != ERROR_SUCCESS) ? stageErr : ERROR_ACCESS_DENIED;

@@ -182,6 +182,7 @@ When a **read-only open or probe on a denied literal path** inside `-W` traverse
 After the kernel fills the caller's buffer:
 1. Entries inside filtered directories whose child path does not pass `IsEnumChildVisible` (`AllowRead()`, presence of manifest child records beneath that directory, or a live overlay backing shadow) are unlinked from the `NextEntryOffset` chain and compacted in place from byte offset 0.
 2. If stripping hidden entries empties a non-final kernel batch, the hook loops and fetches subsequent kernel batches transparently until at least one visible entry is returned or `STATUS_NO_MORE_FILES` is reached — preventing callers from misinterpreting an empty buffer as end-of-directory.
+3. Asynchronous overlapped directory queries that return `STATUS_PENDING` (`0x00000103`) return immediately without touching the caller's unpopulated buffer (on NTFS/ReFS, standard Win32/CRT/JVM/.NET directory enumerations use synchronous directory handles and complete synchronously).
 
 ---
 

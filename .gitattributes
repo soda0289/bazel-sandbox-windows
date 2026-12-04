@@ -1,0 +1,4 @@
+# Keep patch and shell script line endings LF so `git apply` against upstream
+# Bazel (`* -text`) succeeds on Windows hosts with `core.autocrlf=true`.
+*.patch -text
+*.sh text eol=lf

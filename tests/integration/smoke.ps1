@@ -124,7 +124,7 @@ param(
     [bool]$WindowsSymlinks = $true,
     [bool]$EnableRunfiles = $true,
     [bool]$Submodules = $false,
-    [int]$MinLocalPassing = 0,
+    [ValidateRange(0, [int]::MaxValue)][int]$MinLocalPassing = 0,
     [switch]$KeepArtifacts,
     # Run the sandbox phase BEFORE the local phase. Default is local-first. Order
     # does not affect the differential (both phases run against fresh output bases);
@@ -213,19 +213,19 @@ if ($RepoPath) {
             }
             if (-not $cloned) {
                 Remove-Item -LiteralPath $checkout -Recurse -Force -ErrorAction SilentlyContinue
-                git clone @subArgs $RepoUrl $checkout 2>&1 | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed"; exit 3 }
-                git -C $checkout checkout $Ref 2>&1 | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Error "git checkout $Ref failed"; exit 3 }
+                $cloneOut = git clone @subArgs $RepoUrl $checkout 2>&1
+                if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed: $($cloneOut -join "`n")"; exit 3 }
+                $coOut = git -C $checkout checkout $Ref 2>&1
+                if ($LASTEXITCODE -ne 0) { Write-Error "git checkout $Ref failed: $($coOut -join "`n")"; exit 3 }
             }
             if ($Submodules) {
-                git -C $checkout submodule update --init --recursive --depth 1 2>&1 | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Error "git submodule update failed"; exit 3 }
+                $subOut = git -C $checkout submodule update --init --recursive --depth 1 2>&1
+                if ($LASTEXITCODE -ne 0) { Write-Error "git submodule update failed: $($subOut -join "`n")"; exit 3 }
             }
         }
     } else {
-        git clone --depth 1 @subArgs $RepoUrl $checkout 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed"; exit 3 }
+        $cloneOut = git clone --depth 1 @subArgs $RepoUrl $checkout 2>&1
+        if ($LASTEXITCODE -ne 0) { Write-Error "git clone failed: $($cloneOut -join "`n")"; exit 3 }
     }
 }
 
@@ -385,6 +385,7 @@ try {
         ($first.Result.Output -match 'PKIX|TLS|certification path|SSLHandshake|trustAnchors|Error downloading|the registry|Failed to fetch|Unknown module')) {
         Warn "module graph could not be resolved (network/cert). See -HostJvmArgs."
         Info $first.Result.Output
+        $keepForDebug = $true
         exit 3
     }
 
@@ -496,8 +497,10 @@ finally {
     if ($wsDir -and (Test-Path -LiteralPath $wsDir)) {
         Push-Location $wsDir
         try {
-            & $Bazel "--output_user_root=$localBase" shutdown 2>&1 | Out-Null
-            & $Bazel "--output_user_root=$sbxBase"   shutdown 2>&1 | Out-Null
+            $sd1 = & $Bazel "--output_user_root=$localBase" shutdown 2>&1
+            if ($LASTEXITCODE -ne 0) { Warn "bazel shutdown ($localBase) exited ${LASTEXITCODE}: $($sd1 -join ' ')" }
+            $sd2 = & $Bazel "--output_user_root=$sbxBase"   shutdown 2>&1
+            if ($LASTEXITCODE -ne 0) { Warn "bazel shutdown ($sbxBase) exited ${LASTEXITCODE}: $($sd2 -join ' ')" }
         } finally {
             Pop-Location
         }

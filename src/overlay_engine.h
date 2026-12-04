@@ -50,7 +50,11 @@ bool OverlayPathExists(const std::wstring& p);
 bool OverlayIsDirectory(const std::wstring& p);
 void ListBackingChildren(const std::wstring& virtualDir, std::vector<std::wstring>& out);
 bool OverlayRealFileHiddenByFilter(const PolicyResult& policyResult);
-bool StageOverlayCopyFromReal(const std::wstring& realSourcePath, const std::wstring& destBacking, bool allowReplace = false);
+bool StageOverlayCopyFromReal(
+    const std::wstring& realSourcePath,
+    const std::wstring& destBacking,
+    bool allowReplace = false,
+    bool acceptExistingWinner = true);
 OverlayOpenAction ResolveOverlayOpen(
     const PolicyResult& policyResult,
     DWORD dwDesiredAccess,

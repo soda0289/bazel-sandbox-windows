@@ -292,6 +292,7 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
     // Drain any remaining processes in the job BEFORE reading accounting stats
     // or deleting the write-overlay directory.
     bool jobDrained = false;
+    bool acctKnown = false;
     DWORD remainingActive = 0;
     {
         const ULONGLONG deadline = GetTickCount64() + 5000ULL;
@@ -299,6 +300,7 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION basicAcct{};
             if (QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
                                           &basicAcct, sizeof(basicAcct), nullptr)) {
+                acctKnown = true;
                 remainingActive = basicAcct.ActiveProcesses;
                 if (basicAcct.ActiveProcesses == 0) {
                     jobDrained = true;
@@ -307,16 +309,17 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
             }
             const ULONGLONG now = GetTickCount64();
             if (now >= deadline) break;
+            const DWORD sliceMs = static_cast<DWORD>(
+                (deadline - now) < 100ULL ? (deadline - now) : 100ULL);
             if (hJobIocp != nullptr) {
                 DWORD bytes = 0;
                 ULONG_PTR key = 0;
                 LPOVERLAPPED ov = nullptr;
-                // Treat JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO as a wake-up hint and loop
-                // back to re-verify ActiveProcesses == 0 via QueryInformationJobObject.
-                GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov,
-                                          static_cast<DWORD>(deadline - now));
+                // Bound each IOCP wait so coalesced/missed job notifications cannot
+                // stall for the entire 5-second budget before re-querying accounting.
+                GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov, sliceMs);
             } else {
-                Sleep(10);
+                Sleep(sliceMs < 10 ? sliceMs : 10);
             }
         }
         if (hJobIocp != nullptr) {
@@ -335,18 +338,41 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
 
     if (jobDrained) {
         cleanupOverlayIfNeeded();
-    } else {
-        dline(L"job drain timed out with " + std::to_wstring(remainingActive) +
-              L" active process(es); skipping overlay cleanup");
-        fwprintf(stderr,
-                 L"BazelSandbox: warning: job drain timed out (%lu active process(es)); "
-                 L"skipping overlay cleanup\n",
-                 remainingActive);
     }
 
     if (hThread) CloseHandle(hThread);
     if (hProcess) CloseHandle(hProcess);
     if (hJob) CloseHandle(hJob);
+
+    if (!jobDrained) {
+        const std::wstring activeDesc = acctKnown
+            ? (std::to_wstring(remainingActive) + L" active process(es)")
+            : L"active process count unavailable";
+        // Closing `hJob` enforces `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in the kernel;
+        // pause briefly for handle/section rundown and make one final cleanup pass.
+        if (o.writeOverlay && o.debugPath.empty() && !spec.writeOverlayCleanupWrapper.empty()) {
+            Sleep(100);
+            cleanupOverlayIfNeeded();
+            const DWORD remAttrs = GetFileAttributesW(spec.writeOverlayCleanupWrapper.c_str());
+            if (remAttrs != INVALID_FILE_ATTRIBUTES) {
+                dline(L"job drain timed out (" + activeDesc +
+                      L"); overlay retained at " + spec.writeOverlayCleanupWrapper);
+                fwprintf(stderr,
+                         L"BazelSandbox: warning: job drain timed out (%ls); "
+                         L"overlay retained at %ls\n",
+                         activeDesc.c_str(),
+                         spec.writeOverlayCleanupWrapper.c_str());
+            } else {
+                dline(L"job drain timed out (" + activeDesc +
+                      L"); overlay cleaned after job close");
+            }
+        } else {
+            dline(L"job drain timed out (" + activeDesc + L")");
+            fwprintf(stderr,
+                     L"BazelSandbox: warning: job drain timed out (%ls)\n",
+                     activeDesc.c_str());
+        }
+    }
 
     return static_cast<int>(exitCode);
 }

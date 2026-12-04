@@ -412,9 +412,62 @@ BOOL WINAPI Detoured_GetVolumePathNameW(
     return Real_GetVolumePathNameW(lpszFileName, lpszVolumePathName, cchBufferLength);
 }
 
+static bool QueryVirtualCurrentDirectoryW(std::wstring& outReport)
+{
+    std::wstring real;
+    wchar_t stackBuf[MAX_PATH + 1];
+    DWORD got = Real_GetCurrentDirectoryW(MAX_PATH + 1, stackBuf);
+    if (got == 0)
+    {
+        return false; // preserve GetLastError from the real API
+    }
+    if (got <= MAX_PATH)
+    {
+        real.assign(stackBuf, got);
+    }
+    else
+    {
+        DWORD cap = got + 64;
+        for (;;)
+        {
+            real.assign(cap, L'\0');
+            got = Real_GetCurrentDirectoryW(cap, &real[0]);
+            if (got == 0)
+            {
+                return false;
+            }
+            if (got < cap)
+            {
+                real.resize(got);
+                break;
+            }
+            cap = got + 64;
+        }
+    }
+
+    // If the current directory lives in this action's overlay backing store, report the
+    // logical execroot (virtual) path instead, so raw Win32 cwd reads (GetCurrentDirectory,
+    // Go's os.Getwd, Rust's current_dir, the CRT's _wgetcwd, ...) are hermetic. Paths not
+    // under the backing store are reported verbatim - identical to the real API.
+    if (ReverseOverlayFinalPath(real, outReport))
+    {
+        // ReverseOverlayFinalPath preserves any \\?\ prefix; strip it so callers observe a
+        // plain drive-letter path (the virtual execroot is never an extended-length path).
+        if (outReport.rfind(L"\\\\?\\", 0) == 0)
+        {
+            outReport.erase(0, 4);
+        }
+    }
+    else
+    {
+        outReport = std::move(real);
+    }
+    return true;
+}
+
 IMPLEMENTED(Detoured_GetCurrentDirectoryW)
 DWORD WINAPI Detoured_GetCurrentDirectoryW(
-    _In_  DWORD  nBufferLength,
+    _In_  DWORD   nBufferLength,
     _Out_writes_opt_(nBufferLength) LPWSTR lpBuffer)
 {
     DetouredScope scope;
@@ -425,52 +478,10 @@ DWORD WINAPI Detoured_GetCurrentDirectoryW(
         return Real_GetCurrentDirectoryW(nBufferLength, lpBuffer);
     }
 
-    // Query the real (possibly overlay-backing) current directory into our own buffer,
-    // retrying if another thread switches to a longer path between sizing and read so
-    // we never fall back to an unmapped backing path.
-    std::wstring real;
-    for (int attempt = 0; ; ++attempt)
-    {
-        const DWORD realNeeded = Real_GetCurrentDirectoryW(0, nullptr);  // size incl null
-        if (realNeeded == 0)
-        {
-            return 0;  // preserve GetLastError from the real API
-        }
-        real.assign(realNeeded, L'\0');
-        const DWORD got = Real_GetCurrentDirectoryW(realNeeded, &real[0]);
-        if (got == 0)
-        {
-            return 0;
-        }
-        if (got < realNeeded)
-        {
-            real.resize(got);
-            break;
-        }
-        if (attempt >= 7)
-        {
-            SetLastError(ERROR_GEN_FAILURE);
-            return 0;
-        }
-    }
-
-    // If the current directory lives in this action's overlay backing store, report the
-    // logical execroot (virtual) path instead, so raw Win32 cwd reads (GetCurrentDirectory,
-    // Go's os.Getwd, Rust's current_dir, the CRT's _wgetcwd, ...) are hermetic. Paths not
-    // under the backing store are reported verbatim - identical to the real API.
     std::wstring report;
-    if (ReverseOverlayFinalPath(real, report))
+    if (!QueryVirtualCurrentDirectoryW(report))
     {
-        // ReverseOverlayFinalPath preserves any \\?\ prefix; strip it so callers observe a
-        // plain drive-letter path (the virtual execroot is never an extended-length path).
-        if (report.rfind(L"\\\\?\\", 0) == 0)
-        {
-            report.erase(0, 4);
-        }
-    }
-    else
-    {
-        report = real;
+        return 0;
     }
 
     // Honor the GetCurrentDirectory buffer-size contract for the reported string:
@@ -490,12 +501,10 @@ DWORD WINAPI Detoured_GetCurrentDirectoryA(
     _In_  DWORD  nBufferLength,
     _Out_writes_opt_(nBufferLength) LPSTR lpBuffer)
 {
+    DetouredScope scope;
+    if (scope.Detoured_IsDisabled())
     {
-        DetouredScope scope;
-        if (scope.Detoured_IsDisabled())
-        {
-            return Real_GetCurrentDirectoryA(nBufferLength, lpBuffer);
-        }
+        return Real_GetCurrentDirectoryA(nBufferLength, lpBuffer);
     }
 
     if (!ShouldWriteOverlay())
@@ -505,50 +514,41 @@ DWORD WINAPI Detoured_GetCurrentDirectoryA(
         return Real_GetCurrentDirectoryA(nBufferLength, lpBuffer);
     }
 
-    // Delegate to the wide hook so the overlay backing->virtual reverse-mapping in
-    // Detoured_GetCurrentDirectoryW is applied, then convert the result back to ANSI.
-    unique_ptr<wchar_t[]> wideBuffer(new wchar_t[nBufferLength == 0 ? 1 : nBufferLength]);
-    DWORD wideLength = Detoured_GetCurrentDirectoryW(nBufferLength, wideBuffer.get());
-
-    if (wideLength == 0)
+    std::wstring report;
+    if (!QueryVirtualCurrentDirectoryW(report))
     {
-        // Failure: preserve the wide hook's GetLastError.
         return 0;
     }
 
-    if (wideLength >= nBufferLength)
-    {
-        // Buffer too small (or query-only): the wide hook did not fill wideBuffer and
-        // returned the required size INCLUDING the null terminator. The ANSI required
-        // size matches for path strings; return it so the caller can resize.
-        return wideLength;
-    }
-
-    // wideBuffer holds the reported directory (wideLength chars, excluding null).
+    // Always compute the exact encoded multibyte size (important for UTF-8 ACP and
+    // DBCS code pages where byte length exceeds the UTF-16 code-unit count).
     int numCharsRequiredIncTerminatingNull = WideCharToMultiByte(
         CP_ACP,
         0,
-        wideBuffer.get(),
-        // Includes the terminating null character in the count.
+        report.c_str(),
         -1,
         NULL,
         0,
         NULL,
         NULL);
+    if (numCharsRequiredIncTerminatingNull <= 0)
+    {
+        return 0;
+    }
 
-    if ((unsigned)numCharsRequiredIncTerminatingNull <= nBufferLength)
+    if (lpBuffer != nullptr && (unsigned)numCharsRequiredIncTerminatingNull <= nBufferLength)
     {
         int numCharsWritten = WideCharToMultiByte(
             CP_ACP,
             0,
-            wideBuffer.get(),
+            report.c_str(),
             -1,
             lpBuffer,
             (int)nBufferLength,
             NULL,
             NULL);
 
-        if (numCharsWritten == 0)
+        if (numCharsWritten <= 0)
         {
             return 0;
         }
@@ -557,7 +557,7 @@ DWORD WINAPI Detoured_GetCurrentDirectoryA(
         return (DWORD)(numCharsWritten - 1);
     }
 
-    // Buffer too small for the ANSI form: return required size INCLUDING the null.
+    // Buffer too small (or NULL): return required size INCLUDING the null.
     return (DWORD)numCharsRequiredIncTerminatingNull;
 }
 

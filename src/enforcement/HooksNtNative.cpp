@@ -480,9 +480,28 @@ static NTSTATUS DetoursNtCreateFileCommon(
             case ERROR_PATH_NOT_FOUND:
                 result = static_cast<NTSTATUS>(0xC000003AL); // STATUS_OBJECT_PATH_NOT_FOUND
                 break;
+            case ERROR_ALREADY_EXISTS:
+            case ERROR_FILE_EXISTS:
+                result = static_cast<NTSTATUS>(0xC0000035L); // STATUS_OBJECT_NAME_COLLISION
+                break;
+            case ERROR_INVALID_NAME:
+            case ERROR_FILENAME_EXCED_RANGE:
+                result = static_cast<NTSTATUS>(0xC0000033L); // STATUS_OBJECT_NAME_INVALID
+                break;
+            case ERROR_DIRECTORY:
+                result = static_cast<NTSTATUS>(0xC0000103L); // STATUS_NOT_A_DIRECTORY
+                break;
             case ERROR_DISK_FULL:
             case ERROR_HANDLE_DISK_FULL:
                 result = static_cast<NTSTATUS>(0xC000007FL); // STATUS_DISK_FULL
+                break;
+            case ERROR_DISK_QUOTA_EXCEEDED:
+                result = static_cast<NTSTATUS>(0xC0000044L); // STATUS_QUOTA_EXCEEDED
+                break;
+            case ERROR_NOT_ENOUGH_MEMORY:
+            case ERROR_OUTOFMEMORY:
+            case ERROR_NO_SYSTEM_RESOURCES:
+                result = static_cast<NTSTATUS>(0xC000009AL); // STATUS_INSUFFICIENT_RESOURCES
                 break;
             default:
                 result = DETOURS_STATUS_ACCESS_DENIED;

@@ -586,6 +586,27 @@ static HandleOverlayRef TryResolveOrRegisterDirectoryOverlay(HANDLE hFile)
     return overlay;
 }
 
+struct OptionalHandleOverlayEnumLock
+{
+    HandleOverlay* Target = nullptr;
+    explicit OptionalHandleOverlayEnumLock(HandleOverlay* target) : Target(target)
+    {
+        if (Target != nullptr)
+        {
+            AcquireSRWLockExclusive(&Target->EnumLock);
+        }
+    }
+    ~OptionalHandleOverlayEnumLock()
+    {
+        if (Target != nullptr)
+        {
+            ReleaseSRWLockExclusive(&Target->EnumLock);
+        }
+    }
+    OptionalHandleOverlayEnumLock(const OptionalHandleOverlayEnumLock&) = delete;
+    OptionalHandleOverlayEnumLock& operator=(const OptionalHandleOverlayEnumLock&) = delete;
+};
+
 IMPLEMENTED(Detoured_GetFileInformationByHandleEx)
 BOOL WINAPI Detoured_GetFileInformationByHandleEx(
     _In_  HANDLE                    hFile,
@@ -595,6 +616,31 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
 {
     DetouredScope scope;
 
+    const bool scopeDisabled = scope.Detoured_IsDisabled();
+    const bool filterCfg = ShouldFilterDirectoryEnumeration();
+    const bool doOverlay = ShouldWriteOverlay();
+    ULONG ntInfoClass = 0;
+    FILE_INFO_BY_HANDLE_CLASS continueClass = fileInformationClass;
+    HandleOverlayRef dirOverlay = nullptr;
+    const bool isDirEnumClass =
+        !scopeDisabled &&
+        !IsNullOrInvalidHandle(hFile) &&
+        lpFileInformation != nullptr &&
+        (filterCfg || doOverlay) &&
+        TryMapHandleDirInfoClass(fileInformationClass, ntInfoClass, continueClass);
+    if (isDirEnumClass)
+    {
+        dirOverlay = TryResolveOrRegisterDirectoryOverlay(hFile);
+    }
+
+    // Hold EnumLock across the real OS directory query, any subtractive-filter
+    // refills, and overlay tail insertion so concurrent shared-handle callers
+    // (including RestartScan classes) cannot interleave OS and overlay cursors.
+    OptionalHandleOverlayEnumLock enumGuard(
+        (dirOverlay != nullptr && dirOverlay->Type == HandleType::Directory)
+            ? dirOverlay.get()
+            : nullptr);
+
     DWORD error = ERROR_SUCCESS;
     BOOL result = Real_GetFileInformationByHandleEx(
         hFile,
@@ -603,7 +649,7 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
         dwBufferSize);
     error = GetLastError();
 
-    if (scope.Detoured_IsDisabled() || IsNullOrInvalidHandle(hFile) || lpFileInformation == nullptr)
+    if (scopeDisabled || IsNullOrInvalidHandle(hFile) || lpFileInformation == nullptr)
     {
         return result;
     }
@@ -615,78 +661,67 @@ BOOL WINAPI Detoured_GetFileInformationByHandleEx(
     // enumeration filter AND overlay insertion (they observe a disabled/nested
     // scope). So we apply both directly here for the directory-enumeration info
     // classes, operating on the identical packed NT record buffer.
+    if (isDirEnumClass && dirOverlay != nullptr && dirOverlay->Type == HandleType::Directory)
     {
-        const bool doFilter = result && ShouldFilterDirectoryEnumeration();
-        const bool doOverlay = ShouldWriteOverlay();
-        ULONG ntInfoClass = 0;
-        FILE_INFO_BY_HANDLE_CLASS continueClass = fileInformationClass;
-        if ((doFilter || doOverlay) &&
-            TryMapHandleDirInfoClass(fileInformationClass, ntInfoClass, continueClass))
+        const bool doFilter = result && filterCfg;
+        PolicyResult directoryPolicyResult = dirOverlay->Policy;
+
+        // Bazel input filtering: drop undeclared entries, advancing across a
+        // fully-hidden batch so the caller never sees success-with-zero-visible.
+        if (doFilter)
         {
-            HandleOverlayRef dirOverlay = TryResolveOrRegisterDirectoryOverlay(hFile);
-            if (dirOverlay != nullptr && dirOverlay->Type == HandleType::Directory)
+            for (;;)
             {
-                PolicyResult directoryPolicyResult = dirOverlay->Policy;
-
-                // Bazel input filtering: drop undeclared entries, advancing across a
-                // fully-hidden batch so the caller never sees success-with-zero-visible.
-                if (doFilter)
+                size_t kept = FilterDirectoryInformation(
+                    lpFileInformation, ntInfoClass, dwBufferSize, directoryPolicyResult);
+                if (kept == SIZE_MAX || kept > 0)
                 {
-                    for (;;)
-                    {
-                        size_t kept = FilterDirectoryInformation(
-                            lpFileInformation, ntInfoClass, dwBufferSize, directoryPolicyResult);
-                        if (kept == SIZE_MAX || kept > 0)
-                        {
-                            break;
-                        }
-                        result = Real_GetFileInformationByHandleEx(
-                            hFile, continueClass, lpFileInformation, dwBufferSize);
-                        error = GetLastError();
-                        if (!result)
-                        {
-                            break;
-                        }
-                    }
+                    break;
                 }
-
-                // Model W write-overlay: splice process-private overlay entries into
-                // the packed buffer on exhaustion. The Win32 BOOL/last-error protocol
-                // is translated to the NTSTATUS InsertOverlayEntries expects: a failed
-                // call with ERROR_NO_MORE_FILES is the exhaustion signal, and a
-                // fabricated success is translated back to TRUE. RestartScan is true
-                // only for the *Restart* info classes (11/15).
-                if (doOverlay)
+                result = Real_GetFileInformationByHandleEx(
+                    hFile, continueClass, lpFileInformation, dwBufferSize);
+                error = GetLastError();
+                if (!result)
                 {
-                    const NTSTATUS kSuccess     = (NTSTATUS)0x00000000;
-                    const NTSTATUS kNoMoreFiles = (NTSTATUS)0x80000006;
-                    NTSTATUS st = result
-                        ? kSuccess
-                        : (error == ERROR_NO_MORE_FILES ? kNoMoreFiles
-                                                        : (NTSTATUS)0xC0000001 /* generic */);
-                    const bool restart =
-                        (int)fileInformationClass == 11 ||
-                        (int)fileInformationClass == 15 ||
-                        (int)fileInformationClass == 20 ||
-                        (int)fileInformationClass == 23;
-                    IO_STATUS_BLOCK iosb; iosb.Status = st; iosb.Information = 0;
-                    HandleOverlayEnumLock enumGuard(*dirOverlay);
-                    InsertOverlayEntries(
-                        lpFileInformation, dwBufferSize, &iosb, ntInfoClass,
-                        /*ReturnSingleEntry*/ FALSE, (BOOLEAN)restart,
-                        std::wstring(directoryPolicyResult.GetTranslatedPathWithoutTypePrefix()),
-                        dirOverlay, st);
-                    if (NT_SUCCESS(st) && !result)
-                    {
-                        result = TRUE;   // synthetic entries were emitted into the buffer
-                        error = ERROR_SUCCESS;
-                    }
+                    break;
                 }
-
-                SetLastError(error);
-                return result;
             }
         }
+
+        // Model W write-overlay: splice process-private overlay entries into
+        // the packed buffer on exhaustion. The Win32 BOOL/last-error protocol
+        // is translated to the NTSTATUS InsertOverlayEntries expects: a failed
+        // call with ERROR_NO_MORE_FILES is the exhaustion signal, and a
+        // fabricated success is translated back to TRUE. RestartScan is true
+        // only for the *Restart* info classes (11/15).
+        if (doOverlay)
+        {
+            const NTSTATUS kSuccess     = (NTSTATUS)0x00000000;
+            const NTSTATUS kNoMoreFiles = (NTSTATUS)0x80000006;
+            NTSTATUS st = result
+                ? kSuccess
+                : (error == ERROR_NO_MORE_FILES ? kNoMoreFiles
+                                                : (NTSTATUS)0xC0000001 /* generic */);
+            const bool restart =
+                (int)fileInformationClass == 11 ||
+                (int)fileInformationClass == 15 ||
+                (int)fileInformationClass == 20 ||
+                (int)fileInformationClass == 23;
+            IO_STATUS_BLOCK iosb; iosb.Status = st; iosb.Information = 0;
+            InsertOverlayEntries(
+                lpFileInformation, dwBufferSize, &iosb, ntInfoClass,
+                /*ReturnSingleEntry*/ FALSE, (BOOLEAN)restart,
+                std::wstring(directoryPolicyResult.GetTranslatedPathWithoutTypePrefix()),
+                dirOverlay, st);
+            if (NT_SUCCESS(st) && !result)
+            {
+                result = TRUE;   // synthetic entries were emitted into the buffer
+                error = ERROR_SUCCESS;
+            }
+        }
+
+        SetLastError(error);
+        return result;
     }
 
     SetLastError(error);
@@ -802,6 +837,12 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
         }
     }
 
+    const NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
+    OptionalHandleOverlayEnumLock enumGuard(
+        (!noDetour && overlay != nullptr && overlay->Type == HandleType::Directory)
+            ? overlay.get()
+            : nullptr);
+
     PVOID buffer = FileInformation;
     ULONG bufferSize = Length;
     NTSTATUS result = Real_NtQueryDirectoryFile(
@@ -819,12 +860,12 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
     DWORD reportedError = RtlNtStatusToDosError(result);
     DWORD lastError = GetLastError();
 
-    if (buffer != FileInformation)
+    if (buffer != FileInformation && NT_SUCCESS(result) && result != kStatusPending)
     {
         memcpy_s(FileInformation, Length, buffer, Length);
     }
 
-    if (noDetour || result == static_cast<NTSTATUS>(0x00000103L) /* STATUS_PENDING */)
+    if (noDetour || result == kStatusPending)
     {
         return result;
     }
@@ -870,9 +911,8 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFile(
 
         // Model W write-overlay (experimental): splice in process-private overlay
         // entries after the subtractive filter. Kill-switched by ShouldWriteOverlay().
-        if (ShouldWriteOverlay() && result != static_cast<NTSTATUS>(0x00000103L))
+        if (ShouldWriteOverlay() && result != kStatusPending)
         {
-            HandleOverlayEnumLock enumGuard(*overlay);
             CaptureOverlayEnumFilter(overlay, FileName, RestartScan != FALSE);
             InsertOverlayEntries(
                 FileInformation, Length, IoStatusBlock,
@@ -976,6 +1016,12 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
         }
     }
 
+    const NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
+    OptionalHandleOverlayEnumLock enumGuard(
+        (!noDetour && overlay != nullptr && overlay->Type == HandleType::Directory)
+            ? overlay.get()
+            : nullptr);
+
     PVOID buffer = FileInformation;
     ULONG bufferSize = Length;
     NTSTATUS result = Real_NtQueryDirectoryFileEx(
@@ -992,12 +1038,12 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
     DWORD reportedError = RtlNtStatusToDosError(result);
     DWORD lastError = GetLastError();
 
-    if (buffer != FileInformation)
+    if (buffer != FileInformation && NT_SUCCESS(result) && result != kStatusPending)
     {
         memcpy_s(FileInformation, Length, buffer, Length);
     }
 
-    if (noDetour || result == static_cast<NTSTATUS>(0x00000103L) /* STATUS_PENDING */)
+    if (noDetour || result == kStatusPending)
     {
         return result;
     }
@@ -1025,9 +1071,8 @@ NTSTATUS NTAPI Detoured_NtQueryDirectoryFileEx(
         // entries after the subtractive filter. Kill-switched by ShouldWriteOverlay().
         // The Ex signature folds RestartScan/ReturnSingleEntry into QueryFlags
         // (SL_RESTART_SCAN=0x01, SL_RETURN_SINGLE_ENTRY=0x02).
-        if (ShouldWriteOverlay() && result != static_cast<NTSTATUS>(0x00000103L))
+        if (ShouldWriteOverlay() && result != kStatusPending)
         {
-            HandleOverlayEnumLock enumGuard(*overlay);
             CaptureOverlayEnumFilter(overlay, FileName, (QueryFlags & 0x01) != 0);
             InsertOverlayEntries(
                 FileInformation, Length, IoStatusBlock,

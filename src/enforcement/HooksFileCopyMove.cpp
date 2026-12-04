@@ -1065,10 +1065,19 @@ BOOL WINAPI Detoured_ReplaceFileW(
                         : (L"\\\\?\\" + vpath);
                     if (OverlayPathExists(realWide.c_str()))
                     {
-                        if (!StageOverlayCopyFromReal(realWide, ovReplaced, false))
+                        if (!StageOverlayCopyFromReal(realWide, ovReplaced, false, true))
                         {
                             DWORD stageErr = GetLastError();
-                            if (stageErr == ERROR_SUCCESS) stageErr = ERROR_ACCESS_DENIED;
+                            if (stageErr == ERROR_SHARING_VIOLATION ||
+                                stageErr == ERROR_LOCK_VIOLATION ||
+                                stageErr == ERROR_ACCESS_DENIED)
+                            {
+                                stageErr = ERROR_UNABLE_TO_REMOVE_REPLACED;
+                            }
+                            else if (stageErr == ERROR_SUCCESS)
+                            {
+                                stageErr = ERROR_UNABLE_TO_REMOVE_REPLACED;
+                            }
                             ReportIfNeeded(replacedAccess, replacedOpContext, replacedPolicy, stageErr, stageErr);
                             SetLastError(stageErr);
                             return FALSE;

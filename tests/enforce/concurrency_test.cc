@@ -49,11 +49,16 @@ TEST_F(ConcurrencyTest, CopyUpSharingViolationSurfacesWithoutTruncatingFile) {
         {L"-W", ws, L"--write-overlay"},
         {L"openexistingappend", seed, L"-extra"},
         12000);
+    const int rcExactStatus = RunProbeRawTimed(
+        {L"-W", ws, L"--write-overlay"},
+        {L"expectsharingviolation", seed},
+        12000);
 
     CloseHandle(lockHandle);
 
     EXPECT_EQ(rcOpenAlways, kOtherError);
     EXPECT_EQ(rcOpenExisting, kOtherError);
+    EXPECT_EQ(rcExactStatus, kOk);
     EXPECT_EQ(ReadText(seed), "seed-data");
 
     // Once unlocked, copy-up + append succeeds and preserves "seed-data".
@@ -64,6 +69,40 @@ TEST_F(ConcurrencyTest, CopyUpSharingViolationSurfacesWithoutTruncatingFile) {
             12000),
         kOk);
     EXPECT_EQ(ReadText(seed), "seed-data");
+}
+
+// 1b. Regression guard: failed TRUNCATE_EXISTING opens (invalid access or
+// reader sharing collision) must never leave a 0-byte empty upper file visible,
+// and concurrent no-replace hardlinks (Win32 + NT) must report exactly 1 winner.
+TEST_F(ConcurrencyTest, TruncateFailurePreservesBytesAndHardLinkCollisionReportsSingleWinner) {
+    const std::wstring ws = NewWorkspace();
+    const std::wstring srcA = Join(ws, L"hl_src_a.txt");
+    const std::wstring srcB = Join(ws, L"hl_src_b.txt");
+    WriteText(srcA, "source-alpha");
+    WriteText(srcB, "source-beta");
+
+    for (int i = 0; i < 20; ++i) {
+        WriteText(Join(ws, L"trunc_" + std::to_wstring(i) + L".txt"), "seed-data");
+    }
+
+    EXPECT_EQ(
+        RunProbeRawTimed(
+            {L"-W", ws, L"--write-overlay"},
+            {L"mttruncatefail", ws, L"20"},
+            15000),
+        kOk);
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(ReadText(Join(ws, L"trunc_" + std::to_wstring(i) + L".txt")), "seed-data");
+    }
+
+    EXPECT_EQ(
+        RunProbeRawTimed(
+            {L"-W", ws, L"--write-overlay"},
+            {L"mthardlinkrace", ws, srcA, srcB, L"20"},
+            15000),
+        kOk);
+    EXPECT_FALSE(Exists(Join(ws, L"hl_win32_0.txt")));
+    EXPECT_FALSE(Exists(Join(ws, L"hl_nt_0.txt")));
 }
 
 // 2. 8 threads released simultaneously on a Win32 SYNCHRONIZATION_BARRIER
@@ -233,25 +272,31 @@ TEST_F(ConcurrencyTest, ConcurrentDenialsWinsockAndTimeoutForkTreeDrain) {
         {L"-W", ws, L"--write-overlay", L"--overlay-dir", ovFork,
          L"-w", pidLog, L"-T", L"1"},
         {L"forktree", pidLog, L"2"},
-        12000);
+        18000);
     const ULONGLONG elapsedMs = GetTickCount64() - t0;
 
-    EXPECT_NE(forkRc, 0);
-    EXPECT_NE(forkRc, kHarnessError);
-    EXPECT_LT(elapsedMs, 10000ULL);
+    EXPECT_EQ(forkRc, 1);
+    EXPECT_LT(elapsedMs, 14000ULL);
     EXPECT_TRUE(DirectoryIsEmpty(ovFork));
 
-    // Verify every recorded PID in the tree is terminated before RunProbeTimed returned.
+    // Verify every recorded PID (including depth-0 grandchildren) is terminated
+    // before RunProbeTimed returned.
     const std::string pidsRaw = ReadText(pidLog);
     EXPECT_FALSE(pidsRaw.empty());
     std::istringstream iss(pidsRaw);
     std::string line;
     int checkedPids = 0;
+    int grandchildPids = 0;
     while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        DWORD pid = static_cast<DWORD>( std::stoul(line) );
+        size_t colon = line.find(':');
+        ASSERT_NE(colon, std::string::npos) << line;
+        long depth = std::stol(line.substr(0, colon));
+        DWORD pid = static_cast<DWORD>(std::stoul(line.substr(colon + 1)));
         if (pid == 0) continue;
         ++checkedPids;
+        if (depth == 0) ++grandchildPids;
         HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (hp != nullptr) {
             DWORD w = WaitForSingleObject(hp, 0);
@@ -271,7 +316,8 @@ TEST_F(ConcurrencyTest, ConcurrentDenialsWinsockAndTimeoutForkTreeDrain) {
             }
         }
     }
-    EXPECT_GE(checkedPids, 1);
+    EXPECT_GE(checkedPids, 3);
+    EXPECT_GE(grandchildPids, 1);
 }
 
 }  // namespace
