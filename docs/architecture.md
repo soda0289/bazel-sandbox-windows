@@ -117,14 +117,16 @@ The launcher communicates the immutable sandbox policy to the root child (and tr
 │ 1. u32 flags      (BlockAccesses, FailUnexpectedFileAccesses,     │
 │                    ReportFileAccesses, ReportUnexpected, ...)     │
 │ 2. u32 extraFlags (DeniedReadsAsNotFound, FilterDirectoryEnum,    │
-│                    WriteOverlay, NetworkLoopbackOnly/BlockAll)    │
+│                    WriteOverlay, StageOutputs, Network*)          │
 │ 3. ReportPath block   : [u32 paddedBytes][NUL-term UTF-16 + pad]  │
 │ 4. DllBlock           : [u32 size][u32 count=2][off0][off1]       │
 │                         [padded ANSI x86=""][padded ANSI x64=dll] │
 │ 5. OverlayRoot block  : [u32 paddedBytes][g_bazelWriteOverlayRoot]│
 │ 6. OverlaySource block: [u32 paddedBytes][g_bazelOverlaySourceRoot│
 │                          (workingDir)]                            │
-│ 7. ManifestTree root  : recursive ManifestRecord trie             │
+│ 7. MappedConfigs block: [u32 paddedBytes][u32 count][NUL-term     │
+│                          UTF-16 cfg[0..count-1] + pad]            │
+│ 8. ManifestTree root  : recursive ManifestRecord trie             │
 │    ([u32 Hash][u32 ConePolicy][u32 NodePolicy][u32 BucketCount]   │
 │     [u32 Buckets[BucketCount]][NUL-term UTF-16 PartialPath])      │
 └───────────────────────────────────────────────────────────────────┘
@@ -213,17 +215,28 @@ For any path $P$ inside `-W`:
    * **Directory Enumeration Splice (`InsertOverlayEntries`):** Per-handle enumeration state (`HandleOverlay`) snapshots backing-store children matching the caller's wildcard filter and appends them after visible real entries across `NtQueryDirectoryFile[Ex]` and `FindFirstFile`/`FindNextFile` (deduplicating case-insensitively when an overlay copy shadows a real file).
    * **Working-Directory Virtualization (`ResolveOverlayWorkingDirectory` / `ReverseOverlayFinalPath`):** If a child `cd`s into or spawns from an overlay-only directory (physically under `<overlay_root>\sub`), `CreateProcess*` points the child's OS working directory at the concrete de-prefixed backing directory (avoiding `ERROR_DIRECTORY` and `\\?\` `cmd.exe`/JVM quirks), while `GetCurrentDirectoryW/A`, `GetFinalPathNameByHandleW/A`, and relative-path hooks reverse-map the backing prefix back to the logical `execroot` path.
 
+### 6.2 Per-Action Path Mapping & Staged Outputs (`--map-config` + `--stage-outputs`)
+
+When Bazel runs with `--experimental_output_paths=strip` and `--experimental_windows_sandbox_path_mapping`, action command lines reference configuration-stripped `bazel-out/cfg/...` paths while physical inputs reside across one or more real `bazel-out/<cfg_i>/...` trees (target, host/exec, and split transition configurations):
+
+1. **Multi-Layer Virtual `bazel-out\cfg\...` Resolution (`src/vfs_config_map.{h,cpp}`):**
+   * **Layer 0 (Mutable Upper):** `<overlay_root>\bazel-out\cfg\<subpath>` holds newly created files, staged `--stage-outputs` artifacts, and CoW copies.
+   * **Layers 1..N (Read-Only Lower):** `<execroot>\bazel-out\<cfg_i>\<subpath>` are searched in priority order (`FindFirstExistingMappedPath`). Directly declared (`DeclaredInput`) files take precedence over undeclared symlink/junction rescue candidates so multi-config merges remain deterministic.
+2. **Staged Declared Outputs (`--stage-outputs` + `--keep-overlay`):** Instead of writing `-w` outputs into a literal `execroot\bazel-out\cfg\...` directory (which would collide across concurrent configurations), `--stage-outputs` routes `-w` writes inside `-W` into `<overlay_root>\...`. After `BazelSandbox.exe` exits, `WindowsSandboxedSpawn` moves declared files and `TreeArtifact` directories from `<sandboxPath>\overlay\bazel-out\cfg\...` to their concrete `execroot\bazel-out\<cfg>\...` destinations via `SandboxHelpers.moveOutputs`.
+3. **Kernel PE Loader Staging (`StageMappedToolForLaunch`):** Because the kernel PE loader (`NtCreateUserProcess` / `LdrpLoadDll`) resolves static `.dll` imports before user-mode Detours hooks run in a new child, launching a virtual `bazel-out\cfg\...` PE image scans its merged directory across Layer 0 and `cfg_1..cfg_N`: if visible sibling `.dll` files exist, it hardlinks (with copy fallback) the `.exe` and visible `.dll`s into `<sandboxPath>\exe_stage\s<seq>\`; standalone `.exe` tools with zero sibling `.dll`s launch directly from disk with zero staging overhead.
+4. **Reverse Path Canonicalization:** `GetModuleFileNameW/A`, `GetFinalPathNameByHandleW/A`, `GetCurrentDirectoryW/A`, and `DeviceIoControl(FSCTL_GET_REPARSE_POINT)` rewrite `exe_stage`, `<overlay_root>`, and concrete `bazel-out\<cfg_i>\...` paths back to `bazel-out\cfg\...` so self-relative runfiles discovery and Node.js `realpathSync.native` / `readlink` preserve virtual `cfg` semantics without shadowing NTFS junctions.
+
 ---
 
 ## 7. Cross-Process State & Diagnostics
 
 Build actions frequently spawn deep process trees (`cmd.exe` -> `bash.exe` -> `python.exe` -> `cl.exe` -> `link.exe`). Three mechanisms keep the entire tree coherent:
 
-1. **Hooked `CreateProcessW/A` Injection:** `DetouredProcessInjector` intercepts `CreateProcessW` and `CreateProcessA` (note: `CreateProcessAsUserW/A` are attached as passthroughs and do not currently re-inject), checks target bitness (failing closed on 32-bit children rather than letting them escape unsandboxed), injects `DetoursServices.dll` suspended, and copies the immutable FAM payload (including `g_bazelWriteOverlayRoot` and the report file path) into the child before resuming.
+1. **Hooked `CreateProcess*` Injection:** `DetouredProcessInjector` intercepts `CreateProcessW`, `CreateProcessA`, `CreateProcessAsUserW`, and `CreateProcessAsUserA`, checks target bitness (failing closed on 32-bit children rather than letting them escape unsandboxed), stages cross-config `.dll` imports when needed, injects `DetoursServices.dll` suspended, and copies the immutable FAM payload (including `g_bazelWriteOverlayRoot`, mapped configs, and the report file path) into the child before resuming.
 2. **Cross-Process File/Network Access & Denial Reporting (`--trace` and `-D`):**
    * `SendReport.cpp` opens the report path configured in the FAM with `FILE_APPEND_DATA` so every process in the tree atomically appends UTF-16LE `[pid=...] ALLOW|DENY ...` lines without a background IPC server.
    * Under `-D <debug.out>` (Bazel's `--sandbox_debug`), `BazelSandbox.exe` enables `ReportUnexpectedAccess` into a temporary report file (or reuses `--trace` when both are specified), filters out benign `NOT_FOUND` probes on non-existent search paths inside `-W` (preserving explicit `-b` blocks), and appends a deduplicated `denied accesses` summary to `debug.out` after the tree exits.
-3. **Kill-on-Close Job Object (`-T` / `-t` / `-S`):** All processes belong to a single Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. If `-T` expires, the launcher waits passively on the root child handle for `-t` seconds before calling `TerminateJobObject` and always exits with code `1` (draining active job processes via IOCP/polling before reading `-S` `ExecutionStatistics` counters and cleaning up the overlay).
+3. **Kill-on-Close Job Object & Graceful `CTRL_BREAK_EVENT` (`-T` / `-t` / `-S`):** All processes belong to a single Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and the root child is spawned in its own console process group (`CREATE_NEW_PROCESS_GROUP`). If `-T` expires and `-t` is set, the launcher sends `CTRL_BREAK_EVENT` (`GenerateConsoleCtrlEvent`) to the child process group and waits up to `-t` seconds for clean shutdown before calling `TerminateJobObject` and exiting with code `1` (draining active job processes via IOCP/polling before reading `-S` `ExecutionStatistics` counters and cleaning up the overlay).
 
 ---
 

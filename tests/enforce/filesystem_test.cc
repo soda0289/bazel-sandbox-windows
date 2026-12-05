@@ -270,5 +270,102 @@ TEST_F(EnforceTest, CompoundSourceDeniedDoesNotClobberWritableDestination) {
     EXPECT_EQ("KEEP_ME", ReadText(dst));
 }
 
+// NtQueryAttributesFile / NtQueryFullAttributesFile enforce read policy without
+// leaking file metadata into the caller's output buffer on denied/masked probes,
+// and rescue probes of undeclared junctions whose target is a declared -r input.
+TEST_F(EnforceTest, NtQueryAttributesEnforcesPolicyWithoutBufferLeakAndRescuesJunctions) {
+    auto ws = NewWorkspace();
+    auto externalDir = NewWorkspace();
+    auto declaredTarget = Join(externalDir, L"real_lib.txt");
+    WriteText(declaredTarget, "declared-payload");
+    auto undeclaredFile = Join(ws, L"secret.txt");
+    WriteText(undeclaredFile, "top-secret");
+
+    auto juncDir = Join(ws, L"junc_to_ext");
+    ASSERT_TRUE(MakeJunction(juncDir, externalDir));
+    auto viaJunction = Join(juncDir, L"real_lib.txt");
+
+    for (const wchar_t* verb : {L"ntqueryattr", L"ntqueryfullattr"}) {
+        // 1. Undeclared file under --filter-inputs -> kNotFound, zero buffer leak.
+        EXPECT_EQ(kNotFound, RunSandbox({
+            L"-H", L"--filter-inputs", L"--no-write-overlay",
+            L"-W", ws,
+            L"--", ProbePath(), verb, undeclaredFile
+        })) << verb;
+
+        // 2. Undeclared file under --no-filter-inputs -> kDenied, zero buffer leak.
+        EXPECT_EQ(kDenied, RunSandbox({
+            L"-H", L"--no-filter-inputs", L"--no-write-overlay",
+            L"-W", ws,
+            L"--", ProbePath(), verb, undeclaredFile
+        })) << verb;
+
+        // 3. Declared file -> kOk.
+        EXPECT_EQ(kOk, RunSandbox({
+            L"-H", L"--filter-inputs", L"--no-write-overlay",
+            L"-W", ws, L"-r", undeclaredFile,
+            L"--", ProbePath(), verb, undeclaredFile
+        })) << verb;
+
+        // 4. Undeclared junction pointing to declared -r target -> rescued -> kOk!
+        EXPECT_EQ(kOk, RunSandbox({
+            L"-H", L"--filter-inputs", L"--no-write-overlay",
+            L"-W", ws, L"-r", declaredTarget,
+            L"--", ProbePath(), verb, viaJunction
+        })) << verb;
+    }
+}
+
+// CreateProcessAsUserW and CreateProcessAsUserA enforce image read policy, inject
+// Detours into the child process, and honor VFS/sandbox rules inside the child.
+TEST_F(EnforceTest, CreateProcessAsUserEnforcesPolicyAndInjectsChildDetours) {
+    auto ws = NewWorkspace();
+    auto undeclaredExe = Join(ws, L"undeclared_child.exe");
+    auto declaredExe = Join(ws, L"declared_child.exe");
+    ASSERT_TRUE(CopyFileW(ProbePath().c_str(), undeclaredExe.c_str(), FALSE));
+    ASSERT_TRUE(CopyFileW(ProbePath().c_str(), declaredExe.c_str(), FALSE));
+    auto secretTxt = Join(ws, L"secret.txt");
+    WriteText(secretTxt, "hidden");
+    auto allowedTxt = Join(ws, L"allowed.txt");
+    WriteText(allowedTxt, "visible");
+
+    // 1. Undeclared child image via CreateProcessAsUserW (even with self token) is
+    //    blocked by pre-spawn image read policy before kernel token checks.
+    EXPECT_EQ(kNotFound, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws,
+        L"--", ProbePath(), L"spawn_as_user_w", L"self", undeclaredExe, L"exit", L"0"
+    }));
+    EXPECT_EQ(kDenied, RunSandbox({
+        L"-H", L"--no-filter-inputs", L"--no-write-overlay",
+        L"-W", ws,
+        L"--", ProbePath(), L"spawn_as_user_w", L"self", undeclaredExe, L"exit", L"0"
+    }));
+
+    // 2. Declared child image via CreateProcessAsUserW (and CreateProcessAsUserA)
+    //    runs with Detours injected: grandchild is blocked on undeclared `secretTxt`
+    //    and allowed on declared `allowedTxt`!
+    EXPECT_EQ(kNotFound, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+        L"--", ProbePath(), L"spawn_as_user_w", L"null", declaredExe, L"read", secretTxt
+    }));
+    EXPECT_EQ(kOk, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+        L"--", ProbePath(), L"spawn_as_user_w", L"null", declaredExe, L"read", allowedTxt
+    }));
+    EXPECT_EQ(kNotFound, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+        L"--", ProbePath(), L"spawn_as_user_a", declaredExe, L"read", secretTxt
+    }));
+    EXPECT_EQ(kOk, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+        L"--", ProbePath(), L"spawn_as_user_a", declaredExe, L"read", allowedTxt
+    }));
+}
+
 }  // namespace
 }  // namespace bsx

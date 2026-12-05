@@ -336,8 +336,7 @@ BOOL WINAPI Detoured_CreateProcessAsUserW(
     _In_        LPSTARTUPINFOW        lpStartupInfo,
     _Out_       LPPROCESS_INFORMATION lpProcessInformation)
 {
-    Dbg(L"Detoured_CreateProcessAsUserW called");
-    return Real_CreateProcessAsUserW(
+    return Detoured_CreateProcessCommonW(
         hToken,
         lpApplicationName,
         lpCommandLine,

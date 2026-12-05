@@ -24,10 +24,12 @@ std::vector<std::wstring> ParseSystemRootScopedPathEntries(
 
 // Resolves `normalizedArg0` relative to `workingDir` and Windows CreateProcessW
 // search rules (including the `%SystemRoot%`-scoped OS Path fallback when `PATH`
-// is unset or empty).
+// is unset or empty). When `envOpts` specifies `-e` or `-E`, resolves against the
+// effective child `PATH` rather than the launcher's parent `PATH`.
 std::wstring ResolveToolPath(
     const std::wstring& normalizedArg0,
-    const std::wstring& workingDir);
+    const std::wstring& workingDir,
+    const struct LauncherOptions* envOpts = nullptr);
 
 struct ResolvedToolPaths {
     // Logical path in the action's virtual namespace (e.g. `...\bazel-out\cfg\bin\tool.exe`).
@@ -40,7 +42,8 @@ ResolvedToolPaths ResolveToolPaths(
     const std::wstring& normalizedArg0,
     const std::wstring& workingDir,
     const std::vector<std::wstring>& mappedConfigs,
-    const std::wstring& overlayDir = std::wstring());
+    const std::wstring& overlayDir = std::wstring(),
+    const struct LauncherOptions* envOpts = nullptr);
 
 // Reads IMAGE_FILE_HEADER.Machine from a PE image, returning false for non-PE
 // scripts (.bat/.cmd) or unreadable files.

@@ -177,7 +177,7 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
 
     std::vector<uint8_t> attrBuf;
     bool hasAttrList = false;
-    DWORD creationFlags = CREATE_SUSPENDED;
+    DWORD creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
     if (!inheritedHandles.empty()) {
         SIZE_T attrSize = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
@@ -199,6 +199,42 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         }
     }
 
+    std::vector<wchar_t> customEnvBlock;
+    LPVOID childEnvPtr = nullptr;
+    bool restoreParentPath = false;
+    bool hadParentPath = false;
+    std::wstring savedParentPath;
+    if (o.clearEnv || !o.envOverrides.empty()) {
+        LPWCH rawParent = o.clearEnv ? nullptr : GetEnvironmentStringsW();
+        customEnvBlock = BuildChildEnvironmentBlock(o.clearEnv, o.envOverrides, rawParent);
+        if (rawParent != nullptr) {
+            FreeEnvironmentStringsW(rawParent);
+        }
+        childEnvPtr = customEnvBlock.data();
+        creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+
+        // Win32 CreateProcessW(nullptr, ...) searches the CALLING process's PATH,
+        // not lpEnvironment. Sync PATH across the spawn call so -e / -E PATH=...
+        // never falls back to the launcher's parent PATH.
+        SetLastError(ERROR_SUCCESS);
+        DWORD needPath = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (needPath > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+            hadParentPath = true;
+            if (needPath > 0) {
+                savedParentPath.resize(needPath);
+                DWORD got = GetEnvironmentVariableW(L"PATH", &savedParentPath[0], needPath);
+                savedParentPath.resize(got);
+            }
+        }
+        std::wstring effectivePath;
+        if (TryGetEffectiveEnvVar(o, L"PATH", effectivePath)) {
+            SetEnvironmentVariableW(L"PATH", effectivePath.c_str());
+        } else {
+            SetEnvironmentVariableW(L"PATH", nullptr);
+        }
+        restoreParentPath = true;
+    }
+
     const DWORD toolAttrs = spec.toolPath.empty()
                                 ? INVALID_FILE_ATTRIBUTES
                                 : GetFileAttributesW(spec.toolPath.c_str());
@@ -216,13 +252,16 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         /*lpThreadAttributes=*/nullptr,
         /*bInheritHandles=*/TRUE,
         creationFlags,
-        /*lpEnvironment=*/nullptr,
+        childEnvPtr,
         o.workingDir.c_str(),
         &siex.StartupInfo,
         &pi,
         spec.dllAnsi.c_str(),
         /*pfCreateProcessW=*/nullptr);
     const DWORD createErr = created ? NO_ERROR : GetLastError();
+    if (restoreParentPath) {
+        SetEnvironmentVariableW(L"PATH", hadParentPath ? savedParentPath.c_str() : nullptr);
+    }
     if (hasAttrList) {
         DeleteProcThreadAttributeList(siex.lpAttributeList);
     }
@@ -294,6 +333,13 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         fwprintf(stderr, L"BazelSandbox: timeout after %u s, terminating\n",
                  o.timeoutSecs);
         if (o.killDelaySecs != kInfiniteTime) {
+            if (GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pi.dwProcessId)) {
+                dline(L"sent CTRL_BREAK_EVENT to process group " +
+                      std::to_wstring(pi.dwProcessId));
+            } else {
+                dline(L"GenerateConsoleCtrlEvent failed (gle=" +
+                      std::to_wstring(GetLastError()) + L")");
+            }
             WaitForSingleObject(hProcess, ClampSecondsToTimeoutMs(o.killDelaySecs));
         }
         TerminateJobObject(hJob, 1);

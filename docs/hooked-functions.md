@@ -16,14 +16,14 @@ declared in [`src/enforcement/DetouredFunctions.h`](../src/enforcement/DetouredF
 
 | Module | Hooked functions |
 | --- | ---: |
-| `kernel32.dll` (Win32 file/process API) | 57 |
+| `kernel32.dll` / `kernelbase.dll` (Win32 file/process API) | 59 |
 | `ntdll.dll` (native syscall layer) | 10 |
 | `ws2_32.dll` (Winsock network policy under `-N` / `-n`) | 15 |
-| **Total** | **67** (82 with `-N`/`-n`) |
+| **Total** | **69** (84 with `-N`/`-n`) |
 
 Notes on the count:
 
-* 63 file/process functions are hooked unconditionally via the `ATTACH()` macro;
+* 65 file/process functions are hooked unconditionally via the `ATTACH()` macro;
   2 (`ZwCreateFile`, `ZwOpenFile`) are attached only when their `ntdll.dll` export
   address differs from `NtCreateFile` / `NtOpenFile` (avoiding a redundant
   double-trampoline hop on standard Windows where `Zw*` and `Nt*` alias the same
@@ -55,8 +55,8 @@ space bypasses `ntdll` exports; see Trust Model in `README.md`).
 | `NtOpenFile` | Open-only native path (delegates to `Detoured_NtCreateFile`). |
 | `ZwCreateFile` | `Zw` alias of `NtCreateFile`; attached only if its `ntdll` stub address differs from `NtCreateFile`. |
 | `ZwOpenFile` | `Zw` alias of `NtOpenFile`; attached only if its `ntdll` stub address differs from `NtOpenFile`. |
-| `NtQueryAttributesFile` | Handle-less native attribute probe: masks undeclared inputs as `NOT_FOUND` under `--filter-inputs`. |
-| `NtQueryFullAttributesFile` | As above, full-attribute variant. |
+| `NtQueryAttributesFile` | Handle-less native attribute probe: queries into a scratch buffer before checking policy (preventing metadata leaks into caller buffers on denied probes), rescues declared symlink/junction targets, and masks undeclared inputs as `NOT_FOUND` under `--filter-inputs`. |
+| `NtQueryFullAttributesFile` | As above, full-attribute (`FILE_NETWORK_OPEN_INFORMATION`) variant. |
 | `NtQueryDirectoryFile` | Directory enumeration backstop: applies the enumeration input filter (`ApplyEnumerationFilterNt`) and the write-overlay splice (`InsertOverlayEntries`) alongside the Win32 `FindFirstFileExW` / `FindNextFileW` hooks. |
 | `NtQueryDirectoryFileEx` | Modern enumeration successor; same filter + overlay-splice logic. |
 | `NtClose` | Handle-tracking teardown: keeps the handle→overlay map consistent when tracked handles close (see the `Detoured_NtClose` comment in the source). |
@@ -64,16 +64,16 @@ space bypasses `ntdll` exports; see Trust Model in `README.md`).
 
 ---
 
-## `kernel32.dll` — Win32 file & process API (57)
+## `kernel32.dll` — Win32 file & process API (59)
 
 ### Process creation (4)
 
 | Function | Role |
 | --- | --- |
-| `CreateProcessW` | Injects `DetoursServices.dll` + FAM payload into the child (propagating the sandbox), enforces policy on the image path, fails closed on 32-bit children, and applies the overlay working-directory redirect. |
+| `CreateProcessW` | Injects `DetoursServices.dll` + FAM payload into the child (propagating the sandbox), enforces policy on the image path, stages multi-config DLLs (`exe_stage`) under `--map-config`, fails closed on 32-bit children, and applies the overlay working-directory redirect. |
 | `CreateProcessA` | Widens + delegates to `CreateProcessW`. |
-| `CreateProcessAsUserW` | Attached as a passthrough to `Real_CreateProcessAsUserW` (privileged service token launches do not currently re-inject). |
-| `CreateProcessAsUserA` | Widens + delegates to `CreateProcessAsUserW` passthrough. |
+| `CreateProcessAsUserW` | Routes through the shared `Detoured_CreateProcessCommonW` pipeline (full image policy, VFS redirection, `exe_stage` DLL staging, working-directory virtualization, and Detours child injection). |
+| `CreateProcessAsUserA` | Widens + delegates to `CreateProcessAsUserW`. |
 
 ### File open / create (2)
 
@@ -146,14 +146,16 @@ space bypasses `ntdll` exports; see Trust Model in `README.md`).
 | `CreateDirectoryExW` / `CreateDirectoryExA` | Create-with-template; same. |
 | `RemoveDirectoryW` / `RemoveDirectoryA` | Remove; write policy. |
 
-### Pipes, final-path & device IOCTLs (4)
+### Pipes, module paths, final-path & device IOCTLs (6)
 
 | Function | Role |
 | --- | --- |
 | `CreatePipe` | Anonymous pipe creation (tracked for std-handle plumbing). |
-| `GetFinalPathNameByHandleW` | Reverse-maps a resolved handle path from the overlay backing store back to the virtual execroot. |
+| `GetFinalPathNameByHandleW` | Reverse-maps a resolved handle path from the overlay backing store or mapped `bazel-out\<cfg>\...` directory back to the virtual `execroot` / `bazel-out\cfg\...` path. |
 | `GetFinalPathNameByHandleA` | Delegates to the wide hook (gated on `--write-overlay`), converts to ANSI. |
-| `DeviceIoControl` | Blocks `FSCTL_SET_REPARSE_POINT` on unwritable handles; passes other IOCTLs through. |
+| `GetModuleFileNameW` | Reverse-maps `exe_stage`, overlay backing, and concrete `bazel-out\<cfg>\...` module image paths back to virtual `bazel-out\cfg\...` so self-relative runfiles/data lookups stay configuration-agnostic. |
+| `GetModuleFileNameA` | Delegates to `GetModuleFileNameW` and converts to ANSI with exact XP/Win7+ truncation semantics. |
+| `DeviceIoControl` | Blocks `FSCTL_SET_REPARSE_POINT` on unwritable handles, rewrites `FSCTL_GET_REPARSE_POINT` `SubstituteName`/`PrintName` targets under `--map-config` to virtual `bazel-out\cfg\...`, and passes other IOCTLs through. |
 
 ---
 

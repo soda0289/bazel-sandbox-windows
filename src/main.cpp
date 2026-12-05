@@ -83,7 +83,7 @@ int wmain(int argc, wchar_t** argv) {
     std::replace(o.args[0].begin(), o.args[0].end(), L'/', L'\\');
 
     const ResolvedToolPaths resolvedTool =
-        ResolveToolPaths(o.args[0], o.workingDir, o.mappedConfigs, o.overlayDir);
+        ResolveToolPaths(o.args[0], o.workingDir, o.mappedConfigs, o.overlayDir, &o);
     const std::wstring& toolPath = resolvedTool.virtualPath;
     const std::wstring& physicalToolPath = resolvedTool.physicalPath;
     dline(L"tool: " + toolPath);

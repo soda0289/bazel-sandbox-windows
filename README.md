@@ -8,7 +8,7 @@ A zero-admin, user-mode Windows process sandbox for [Bazel](https://bazel.build/
 * **Copy-on-write scratch isolation (`--write-overlay`, default on):** Undeclared scratch writes inside the working directory are transparently redirected to a private per-action overlay directory and discarded on exit — concurrent actions never collide or pollute `execroot`.
 * **Bazel path mapping (`--map-config` / `--experimental_windows_sandbox_path_mapping`):** Virtualizes `bazel-out/cfg/...` across target and exec configurations without per-action symlink farms, staging path-mapped outputs in the per-action overlay for cross-configuration action cache hits (`--experimental_output_paths=strip`).
 * **Network isolation (`-N` / `-n`):** Enforces Bazel's `block-network` / `--sandbox_default_allow_network=false` policies across Winsock2 (`ws2_32.dll` destination/DNS filtering under `-N`, plus raw `\Device\Afd` socket creation blocking under `-n`).
-* **Process-tree & Job containment:** Automatically propagates Detours hooks and shared overlay state across `CreateProcessW`/`CreateProcessA` child trees, collects tree-wide CPU/RAM/I/O protobuf metrics (`-S`), and terminates lingering descendants via a kill-on-close Job Object.
+* **Process-tree & Job containment:** Automatically propagates Detours hooks and shared overlay state across `CreateProcessW`/`CreateProcessA`/`CreateProcessAsUserW`/`CreateProcessAsUserA` child trees, sends `CTRL_BREAK_EVENT` for graceful `-T`/`-t` shutdown before Job Object force-kill, collects tree-wide CPU/RAM/I/O protobuf metrics (`-S`), and terminates lingering descendants via a kill-on-close Job Object.
 * **Actionable diagnostics (`-D` / `--trace`):** Emits a deduplicated, human-readable denial summary under Bazel's `--sandbox_debug` so missing `deps` / `data` declarations are obvious in seconds.
 
 ---
@@ -170,7 +170,9 @@ Core Bazel windows-sandbox flags:
   -r <path>             Grant read-only access (repeatable)
   -b <path>             Block all access, overriding broader -r/-w grants (repeatable)
   -T <seconds>          Timeout before terminating the process tree
-  -t <seconds>          Grace period before force-kill after timeout
+  -t <seconds>          Grace period (after CTRL_BREAK_EVENT) before force-kill
+  -e, --clear-env       Start child with an empty environment block
+  -E <K=V>              Set/override an environment variable in the child (repeatable)
   -l <file>             Redirect child stdout to <file>
   -L <file>             Redirect child stderr to <file>
   -N                    Allow loopback destinations/localhost DNS only (Winsock)
@@ -239,7 +241,8 @@ See [`docs/testing-and-benchmarks.md`](docs/testing-and-benchmarks.md) for the f
 Start at [`docs/README.md`](docs/README.md) for the complete architecture and history documentation:
 
 * **[`integration/README.md`](integration/README.md)** — Compiling Bazel 9 & 10 with the patches, Bazelisk setup (`USE_BAZEL_VERSION` & `tools\bazel.bat`), and `.bazelrc` profiles.
-* **[`docs/architecture.md`](docs/architecture.md)** — Software Architect reference: spawn lifecycle, FNV-1 manifest trie, `--filter-inputs` masking, `--write-overlay` CoW VFS, cross-process state, and CRT invariants.
+* **[`docs/troubleshooting.md`](docs/troubleshooting.md)** — Diagnosing `--sandbox_debug` (`-D`) / `--trace` denials, standalone `-e`/`-E` action replay, symlink/worker/path-mapping recipes, and common failure modes.
+* **[`docs/architecture.md`](docs/architecture.md)** — Software Architect reference: spawn lifecycle, FNV-1 manifest trie, `--filter-inputs` masking, `--write-overlay` CoW VFS, `--map-config` path mapping, cross-process state, and CRT invariants.
 * **[`docs/history-and-design-evolution.md`](docs/history-and-design-evolution.md)** — Origin in GSoC 2018 (`rongjiecomputer/BuildXL`), why physical symlink trees and Windows ProjFS failed at scale, and the design iterations that led to the current engine.
 * **[`docs/hooked-functions.md`](docs/hooked-functions.md)** — Complete catalog of intercepted Win32, NT native, process, directory, and Winsock APIs.
 * **[`docs/comparisons.md`](docs/comparisons.md)** — Architectural comparison against `linux-sandbox`, Microsoft Execution Containers (`windows-sandbox-mxc`) / filter drivers (`ProjFS` / `WinFsp`), and the original GSoC 2018 prototype.

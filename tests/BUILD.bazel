@@ -46,7 +46,10 @@ cc_library(
         "probe/probe_support.h",
     ],
     copts = _STRICT_COPTS,
-    linkopts = ["ws2_32.lib"],
+    linkopts = [
+        "advapi32.lib",
+        "ws2_32.lib",
+    ],
     local_defines = _HELPER_DEFINES,
 )
 

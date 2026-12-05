@@ -76,15 +76,32 @@ TEST_F(EnforceTest, GenerousTimeoutLetsChildFinish) {
     EXPECT_EQ(kOk, RunProbe({L"-W", ws, L"-T", L"30"}, {L"sleep", L"200"}));
 }
 
-// -t adds a grace period between the -T timeout and the force-kill.
+// -t sends CTRL_BREAK_EVENT at -T and force-kills after the -t grace period if
+// the child ignores the signal.
 TEST_F(EnforceTest, GraceStillForceKillsAfterTimeout) {
     auto ws = NewWorkspace();
     auto start = std::chrono::steady_clock::now();
-    int rc = RunProbe({L"-W", ws, L"-T", L"1", L"-t", L"3"}, {L"sleep", L"30000"});
+    int rc = RunProbe({L"-W", ws, L"-T", L"1", L"-t", L"3"},
+                      {L"sleep_ignore_break", L"30000"});
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     EXPECT_EQ(1, rc);
     EXPECT_GE(sec, 2.5);
     EXPECT_LT(sec, 20.0);
+}
+
+// -t delivers CTRL_BREAK_EVENT to the child's process group at -T so tools with
+// a console control handler can flush state and exit early without waiting out -t.
+TEST_F(EnforceTest, GraceDeliversCtrlBreakForCleanShutdown) {
+    auto ws = NewWorkspace();
+    auto marker = Join(ws, L"ctrl_break_seen.txt");
+    auto start = std::chrono::steady_clock::now();
+    int rc = RunProbe({L"-W", ws, L"-w", ws, L"-T", L"1", L"-t", L"15"},
+                      {L"wait_ctrl_break", marker, L"30000"});
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_EQ(1, rc);
+    EXPECT_LT(sec, 10.0);
+    ASSERT_TRUE(Exists(marker));
+    EXPECT_EQ("CTRL_BREAK", ReadText(marker));
 }
 
 TEST_F(EnforceTest, GraceReturnsEarlyOnChildExit) {
@@ -571,6 +588,53 @@ TEST_F(EnforceTest, BareInboxPowerShellResolvesWhenPathEnvIsUnset) {
     SetEnvironmentVariableW(L"PATH", actionTmp.c_str());
     EXPECT_NE(0, RunSandbox({L"-W", ws, L"-w", actionTmp, L"--",
                              L"powershell.exe", L"-NoProfile", L"-Command", L"exit 0"}));
+}
+
+// -e (--clear-env) and -E KEY=VALUE construct an isolated Unicode environment
+// block for the child and drive ResolveToolPath's PATH lookup without mutating
+// the launcher's parent environment.
+TEST_F(EnforceTest, ClearEnvAndEnvOverridesIsolateChildEnvironmentAndPathLookup) {
+    auto ws = NewWorkspace();
+    auto customBin = NewWorkspace();
+    auto customTool = Join(customBin, L"env_probe_tool.exe");
+    ASSERT_TRUE(CopyFileW(ProbePath().c_str(), customTool.c_str(), FALSE));
+
+    auto clearedDump = Join(ws, L"cleared_env.txt");
+    EXPECT_EQ(kOk, RunSandbox({
+        L"-W", ws,
+        L"-w", ws,
+        L"-r", customTool,
+        L"-e",
+        L"-E", L"PATH=" + customBin,
+        L"-E", L"FOO=alpha",
+        L"-E", L"foo=beta",
+        L"-E", L"MULTI=1=2",
+        L"--",
+        L"env_probe_tool", L"dump_env", clearedDump
+    }));
+    ASSERT_TRUE(Exists(clearedDump));
+    auto lines = NonEmptyLines(ReadText(clearedDump));
+    ASSERT_EQ(3u, lines.size());
+    EXPECT_EQ("foo=beta", lines[0]);
+    EXPECT_EQ("MULTI=1=2", lines[1]);
+    EXPECT_EQ("PATH=" + std::string(lines[2].begin() + 5, lines[2].end()), lines[2]);
+    EXPECT_NE(lines[2].find("PATH="), std::string::npos);
+
+    // Without -E PATH=..., -e clears PATH so customBin is NOT searched even if
+    // the parent process has customBin on its own PATH.
+    wchar_t prevPathBuf[32768]{};
+    DWORD prevLen = GetEnvironmentVariableW(L"PATH", prevPathBuf, 32768);
+    std::wstring prevPath(prevPathBuf, prevLen);
+    SetEnvironmentVariableW(L"PATH", (customBin + L";" + prevPath).c_str());
+    int rcNoPath = RunSandbox({
+        L"-W", ws,
+        L"-r", customTool,
+        L"-e",
+        L"--",
+        L"env_probe_tool", L"exit", L"0"
+    });
+    SetEnvironmentVariableW(L"PATH", prevPath.c_str());
+    EXPECT_EQ(2, rcNoPath);
 }
 
 }  // namespace

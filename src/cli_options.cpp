@@ -7,12 +7,14 @@
 #include "launcher_paths.h"
 #include "overlay_paths.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
 #include <fstream>
+#include <utility>
 
 namespace bazelsandbox {
 namespace {
@@ -23,7 +25,9 @@ namespace {
         L"\nOptions:\n"
         L"  -W <dir>   working directory (default: current directory)\n"
         L"  -T <secs>  timeout after which the child is terminated\n"
-        L"  -t <secs>  grace period before force kill after timeout\n"
+        L"  -t <secs>  grace period (after CTRL_BREAK_EVENT) before force kill\n"
+        L"  -e, --clear-env  start child with an empty environment block\n"
+        L"  -E <K=V>   set/override an environment variable in the child (repeatable)\n"
         L"  -l <file>  redirect stdout to a file\n"
         L"  -L <file>  redirect stderr to a file\n"
         L"  -w <path>  make a file/directory read/writable in the sandbox\n"
@@ -201,6 +205,16 @@ ParseResult TryParseOptions(const std::vector<std::wstring>& rawArgs) {
                 if (!nextUint(o.timeoutSecs)) return res;
             } else if (name == L"t") {
                 if (!nextUint(o.killDelaySecs)) return res;
+            } else if (name == L"e" || name == L"-clear-env") {
+                o.clearEnv = true;
+            } else if (name == L"E") {
+                std::wstring kv;
+                if (!nextVal(kv)) return res;
+                const size_t eq = kv.find(L'=');
+                if (eq == std::wstring::npos || eq == 0) {
+                    return fail(L"invalid -E entry (expected KEY=VALUE): " + kv);
+                }
+                o.envOverrides.push_back(std::move(kv));
             } else if (name == L"l") {
                 if (!nextAbs(o.stdoutPath)) return res;
             } else if (name == L"L") {
@@ -400,6 +414,130 @@ DWORD ClampSecondsToTimeoutMs(uint32_t secs) {
     if (secs == kInfiniteTime) return INFINITE;
     uint64_t ms = static_cast<uint64_t>(secs) * 1000ULL;
     return (ms >= static_cast<uint64_t>(INFINITE)) ? (INFINITE - 1) : static_cast<DWORD>(ms);
+}
+
+namespace {
+
+int CompareEnvNamesIgnoreCase(std::wstring_view a, std::wstring_view b) {
+    int cmp = CompareStringOrdinal(
+        a.data(), static_cast<int>(a.size()),
+        b.data(), static_cast<int>(b.size()),
+        /*bIgnoreCase=*/TRUE);
+    if (cmp == CSTR_LESS_THAN) return -1;
+    if (cmp == CSTR_GREATER_THAN) return 1;
+    return 0;
+}
+
+}  // namespace
+
+bool TryGetEffectiveEnvVar(
+    const LauncherOptions& opts,
+    std::wstring_view name,
+    std::wstring& valueOut) {
+    valueOut.clear();
+    if (name.empty()) return false;
+
+    for (auto it = opts.envOverrides.rbegin(); it != opts.envOverrides.rend(); ++it) {
+        const size_t eq = it->find(L'=');
+        if (eq == std::wstring::npos || eq == 0) continue;
+        std::wstring_view key(it->data(), eq);
+        if (CompareEnvNamesIgnoreCase(key, name) == 0) {
+            valueOut.assign(it->data() + eq + 1, it->size() - eq - 1);
+            return true;
+        }
+    }
+
+    if (opts.clearEnv) {
+        return false;
+    }
+
+    std::wstring keyZ(name);
+    SetLastError(ERROR_SUCCESS);
+    DWORD needed = GetEnvironmentVariableW(keyZ.c_str(), nullptr, 0);
+    if (needed == 0) {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+            return false;
+        }
+        return true;  // Defined with empty value.
+    }
+    std::wstring buf(needed, L'\0');
+    DWORD written = GetEnvironmentVariableW(keyZ.c_str(), &buf[0], needed);
+    if (written == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        return false;
+    }
+    if (written < buf.size()) {
+        buf.resize(written);
+    }
+    valueOut = std::move(buf);
+    return true;
+}
+
+std::vector<wchar_t> BuildChildEnvironmentBlock(
+    bool clearEnv,
+    const std::vector<std::wstring>& envOverrides,
+    const wchar_t* parentEnvStrings) {
+    std::vector<std::wstring> hiddenEntries;
+    std::vector<std::pair<std::wstring, std::wstring>> namedEntries;
+
+    auto upsertNamed = [&](std::wstring key, std::wstring val) {
+        for (auto& existing : namedEntries) {
+            if (CompareEnvNamesIgnoreCase(existing.first, key) == 0) {
+                existing.first = std::move(key);
+                existing.second = std::move(val);
+                return;
+            }
+        }
+        namedEntries.emplace_back(std::move(key), std::move(val));
+    };
+
+    if (!clearEnv && parentEnvStrings != nullptr) {
+        const wchar_t* p = parentEnvStrings;
+        while (*p != L'\0') {
+            const size_t len = wcslen(p);
+            std::wstring entry(p, len);
+            p += len + 1;
+            if (entry[0] == L'=') {
+                // Hidden per-drive cwd / ExitCode pseudo-variables (=C:=C:\foo).
+                hiddenEntries.push_back(std::move(entry));
+                continue;
+            }
+            const size_t eq = entry.find(L'=');
+            if (eq == std::wstring::npos || eq == 0) continue;
+            upsertNamed(entry.substr(0, eq), entry.substr(eq + 1));
+        }
+    }
+
+    for (const std::wstring& kv : envOverrides) {
+        const size_t eq = kv.find(L'=');
+        if (eq == std::wstring::npos || eq == 0) continue;
+        upsertNamed(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+
+    std::sort(hiddenEntries.begin(), hiddenEntries.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  return CompareEnvNamesIgnoreCase(a, b) < 0;
+              });
+    std::sort(namedEntries.begin(), namedEntries.end(),
+              [](const auto& a, const auto& b) {
+                  return CompareEnvNamesIgnoreCase(a.first, b.first) < 0;
+              });
+
+    std::vector<wchar_t> block;
+    for (const std::wstring& h : hiddenEntries) {
+        block.insert(block.end(), h.begin(), h.end());
+        block.push_back(L'\0');
+    }
+    for (const auto& [k, v] : namedEntries) {
+        block.insert(block.end(), k.begin(), k.end());
+        block.push_back(L'=');
+        block.insert(block.end(), v.begin(), v.end());
+        block.push_back(L'\0');
+    }
+    if (block.empty()) {
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
 }
 
 }  // namespace bazelsandbox

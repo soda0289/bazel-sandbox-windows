@@ -975,6 +975,21 @@ TEST_F(EnforceTest, MultiConfigPrecedenceMaxAllowedAndUnquotedSpaceSpawn) {
     EXPECT_EQ(kOk, RunProbeRaw(
         sbxArgs,
         {L"vfs_max_allowed_ro", Join(ws, L"bazel-out\\cfg\\bin\\shared_dir")}));
+
+    // (e) NtQueryAttributesFile / NtQueryFullAttributesFile and CreateProcessAsUserW
+    // resolve virtual `bazel-out\cfg\...` paths without buffer leaks and with full
+    // `exe_stage` + Detours child injection:
+    for (const wchar_t* verb : {L"ntqueryattr", L"ntqueryfullattr"}) {
+        EXPECT_EQ(kOk, RunProbeRaw(
+            sbxArgs,
+            {verb, Join(ws, L"bazel-out\\cfg\\bin\\shared_dir\\visible.txt")})) << verb;
+        EXPECT_EQ(kNotFound, RunProbeRaw(
+            sbxArgs,
+            {verb, Join(ws, L"bazel-out\\cfg\\bin\\shared_dir\\secret.txt")})) << verb;
+    }
+    EXPECT_EQ(kOk, RunProbeRaw(
+        sbxArgs,
+        {L"spawn_as_user_w", L"null", cfgApp, L"checkmodule", cfgApp, cfgDll}));
 }
 
 }  // namespace

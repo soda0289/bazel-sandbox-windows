@@ -118,6 +118,87 @@ TEST(CliOptionsTest, ParsesFlagsResponseFilesAndRejectsInvalidCombinations) {
     // Help flag returns HelpRequested without exiting.
     ParseResult help = TryParseOptions({L"-h"});
     EXPECT_EQ(help.status, ParseStatus::HelpRequested);
+}
+
+TEST(CliOptionsTest, ClearEnvAndEnvOverridesBuildSortedUnicodeBlock) {
+    ParseResult ok = TryParseOptions({
+        L"-e",
+        L"-E", L"Z_KEY=last",
+        L"-E", L"A_KEY=first",
+        L"-E", L"EMPTY_VAL=",
+        L"-E", L"MULTI_EQ=a=b=c",
+        L"--", L"tool.exe"
+    });
+    ASSERT_EQ(ok.status, ParseStatus::Ok) << ok.error;
+    EXPECT_TRUE(ok.options.clearEnv);
+    ASSERT_EQ(ok.options.envOverrides.size(), 4u);
+
+    ParseResult longClear = TryParseOptions({L"--clear-env", L"--", L"tool.exe"});
+    ASSERT_EQ(longClear.status, ParseStatus::Ok);
+    EXPECT_TRUE(longClear.options.clearEnv);
+
+    // Malformed -E values (missing '=' or empty key) fail cleanly.
+    EXPECT_EQ(TryParseOptions({L"-E", L"NO_EQUALS", L"--", L"tool.exe"}).status,
+              ParseStatus::Error);
+    EXPECT_EQ(TryParseOptions({L"-E", L"=bad", L"--", L"tool.exe"}).status,
+              ParseStatus::Error);
+
+    auto splitBlock = [](const std::vector<wchar_t>& blk) {
+        std::vector<std::wstring> entries;
+        size_t i = 0;
+        while (i < blk.size() && blk[i] != L'\0') {
+            size_t end = i;
+            while (end < blk.size() && blk[end] != L'\0') ++end;
+            entries.emplace_back(blk.data() + i, end - i);
+            i = end + 1;
+        }
+        return entries;
+    };
+
+    // 1. Empty cleared block is double-NUL "\0\0".
+    const wchar_t kSampleParent[] =
+        L"=D:=D:\\ws\0"
+        L"Path=C:\\OldPath\0"
+        L"KEEP_ME=yes\0";
+    std::vector<wchar_t> emptyCleared =
+        BuildChildEnvironmentBlock(/*clearEnv=*/true, {}, kSampleParent);
+    ASSERT_EQ(emptyCleared.size(), 2u);
+    EXPECT_EQ(emptyCleared[0], L'\0');
+    EXPECT_EQ(emptyCleared[1], L'\0');
+
+    // 2. Cleared block + case-insensitive override replacement + sorted order.
+    std::vector<wchar_t> customCleared = BuildChildEnvironmentBlock(
+        /*clearEnv=*/true,
+        {L"zVar=9", L"AVar=1", L"avar=2", L"Empty="},
+        kSampleParent);
+    ASSERT_GE(customCleared.size(), 2u);
+    EXPECT_EQ(customCleared[customCleared.size() - 1], L'\0');
+    EXPECT_EQ(customCleared[customCleared.size() - 2], L'\0');
+    std::vector<std::wstring> clearedEntries = splitBlock(customCleared);
+    ASSERT_EQ(clearedEntries.size(), 3u);
+    EXPECT_EQ(clearedEntries[0], L"avar=2");
+    EXPECT_EQ(clearedEntries[1], L"Empty=");
+    EXPECT_EQ(clearedEntries[2], L"zVar=9");
+
+    // 3. Inherited block preserves hidden `=D:=...` entries and replaces `Path` case-insensitively.
+    std::vector<wchar_t> inheritedOverride = BuildChildEnvironmentBlock(
+        /*clearEnv=*/false,
+        {L"PATH=C:\\CustomBin"},
+        kSampleParent);
+    std::vector<std::wstring> inheritedEntries = splitBlock(inheritedOverride);
+    ASSERT_EQ(inheritedEntries.size(), 3u);
+    EXPECT_EQ(inheritedEntries[0], L"=D:=D:\\ws");
+    EXPECT_EQ(inheritedEntries[1], L"KEEP_ME=yes");
+    EXPECT_EQ(inheritedEntries[2], L"PATH=C:\\CustomBin");
+
+    // 4. TryGetEffectiveEnvVar honors clearEnv and last case-insensitive -E override.
+    LauncherOptions envOpts;
+    envOpts.clearEnv = true;
+    envOpts.envOverrides = {L"Path=C:\\First", L"pAtH=C:\\Second"};
+    std::wstring val;
+    EXPECT_TRUE(TryGetEffectiveEnvVar(envOpts, L"PATH", val));
+    EXPECT_EQ(val, L"C:\\Second");
+    EXPECT_FALSE(TryGetEffectiveEnvVar(envOpts, L"SYSTEMROOT", val));
 
     // Unsigned integer edge cases.
     uint32_t v = 0;

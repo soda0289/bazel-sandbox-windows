@@ -15,21 +15,23 @@ Run the entire Tier 1 suite from the repository root:
 bazel test //...
 ```
 
-All 14 test targets compile cleanly under MSVC `/W4 /WX` (with the 4 Detours-free unit suites also executed under MSVC AddressSanitizer via `--config=asan_units` in `.github/workflows/ci.yml`), and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
+All 16 test targets compile cleanly under MSVC `/W4 /WX` (with the 5 Detours-free unit suites also executed under MSVC AddressSanitizer via `--config=asan_units` in `.github/workflows/ci.yml`), and execute serially (`--local_test_jobs=1` in `.bazelrc`) so heavy process-tree tests never contend on Windows process creation:
 
 | Target | Coverage Focus |
 |--------|----------------|
 | `//tests:manifest_unit` | Byte-for-byte `FileAccessManifest` header layout, golden FNV-1 UTF-16 path hashes, invariant Unicode case folding, and `-b` over `-r`/`-w` same-path precedence. |
 | `//tests:overlay_paths_unit` | Pure path-algebra unit tests for overlay forward/reverse mapping, source-root boundary checks, NT `\??\`/`\\?\` prefix handling, and drive-fallback layout. |
+| `//tests:vfs_config_map_unit` | Pure unit tests for `--map-config` virtual `bazel-out\cfg\...` forward/reverse path rewriting, multi-config ordering, and subpath parsing. |
 | `//tests:dir_enum_unit` | Pure buffer-codec unit tests across all 8 `FILE_*_DIR_INFORMATION` layouts: in-place compaction, 8-byte alignment, entry-0 removal, overlay entry packing, and wildcard matching. |
-| `//tests:launcher_unit` | Detours-free launcher unit tests covering `@response` files, CLI flags, 8.3 short-path expansion, PE bitness checks, protobuf varint stats encoding, denial log deduplication, and output-parent derivation. |
+| `//tests:launcher_unit` | Detours-free launcher unit tests covering `@response` files, CLI flags (`-e`/`-E`, `--map-config`, `--stage-outputs`), Unicode environment block construction, 8.3 short-path expansion, PE bitness checks, protobuf varint stats encoding, denial log deduplication, and output-parent derivation. |
 | `//tests:enforce_scopes_cc` | Read-only outside-`-W` baseline, blocked `-W`, nested `-r`/`-w`/`-b` overrides, single-file vs directory cones, case-insensitivity, and 3-level child/grandchild propagation. |
-| `//tests:enforce_filesystem_cc` | Win32 + NT native (`NtCreateFile`, `NtOpenFile`, `NtSetInformationFile` with `RootDirectory` handles), ANSI `*A` wrappers, pre-op compound checks (`CopyFileEx`, `CopyFile2`, `ReplaceFile`, `MoveFileWithProgress`, `CreateHardLink`), `FILE_DISPOSITION_INFO`, and `DELETE_ON_CLOSE`. |
+| `//tests:enforce_filesystem_cc` | Win32 + NT native (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, `NtSetInformationFile` with `RootDirectory` handles), `CreateProcessAsUserW/A`, ANSI `*A` wrappers, pre-op compound checks (`CopyFileEx`, `CopyFile2`, `ReplaceFile`, `MoveFileWithProgress`, `CreateHardLink`), `FILE_DISPOSITION_INFO`, and `DELETE_ON_CLOSE`. |
 | `//tests:enforce_modes_cc` | Default `--filter-inputs` + `--write-overlay` matrix, `NOT_FOUND` masking, directory enumeration compaction (including entry-0 removal & multi-batch refill), CoW copy-up, whiteouts, CWD virtualization, `-S` protobuf stats, and `-D` human-readable denial summaries. |
 | `//tests:enforce_overlay_cc` | Overlay creation, copy-up, rename-over-existing, directory-enumeration splicing, and scratch isolation tests. |
+| `//tests:enforce_vfs_cc` | Per-action `--map-config` + `--stage-outputs` VFS enforcement: multi-config Layer 0..N merging, cross-config `exe_stage` DLL hardlink staging, zero-DLL standalone tool fast path, mapped NTFS directory junctions (`FSCTL_GET_REPARSE_POINT` & `GetFinalPathNameByHandleW`), `GetModuleFileNameW/A` canonicalization, `MAXIMUM_ALLOWED` read-only clamping, and `.bat`/`.cmd` mapped script launches. |
 | `//tests:enforce_concurrency_cc` | Barrier-synchronized multi-thread & cross-process CoW copy-up, sharing-violation non-truncation, zero-alloc-under-lock `HandleOverlay` churn, shared-handle `NtQueryDirectoryFile` splicing, concurrent CWD switching, atomic UTF-16LE `-D`/`--trace` reporting, Winsock `ConnectEx` concurrency, and `-T` Job Object fork-tree drain. |
 | `//tests:enforce_network_cc` | `-N` (loopback IPv4/IPv6/`localhost` allowed, external TCP/UDP/DNS blocked) and `-n` (total Winsock + raw `\Device\Afd` socket block), including child inheritance. |
-| `//tests:enforce_launcher_cc` | `-l`/`-L` stdio redirection, null-stdin repair (`stdio_launcher`), `-T` timeout + `-t` kill-delay grace period, orphan grandchild Job termination, `@response` files, and x86 WoW64 fail-closed exit code `3`. |
+| `//tests:enforce_launcher_cc` | `-l`/`-L` stdio redirection, null-stdin repair (`stdio_launcher`), `-e`/`-E` child environment isolation, `-T` timeout + `-t` `CTRL_BREAK_EVENT` graceful shutdown & Job force-kill, `@response` files, and x86 WoW64 fail-closed exit code `3`. |
 | `//tests:enforce_pathforms_cc` | Forward slashes, `.`/`..` segments, `\\?\` extended prefixes, `\??\` NT prefixes, UNC/volume GUID fail-closed paths, NTFS alternate data streams (`::$DATA`), `NUL` device passthrough, and non-ASCII UTF-16 paths. |
 | `//tests:enforce_reparse_cc` | NTFS directory junctions, file symlinks, directory symlinks (`mklink /D`), and `DeclaredInput` target rescue under `--filter-inputs`. |
 | `//tests:enforce_limitations_cc` | Pins architectural boundaries and 8.3 tilde-alias enforcement: `> MAX_PATH` with `longPathAware` (`probe_lpa`), 8.3 short names, and intra-scope reparse targets. |
@@ -60,7 +62,7 @@ bazel test //... --test_output=errors
 Pop-Location
 ```
 
-> In GitHub Actions, `.github/workflows/ci.yml` runs all 14 Tier 1 targets, the 4 ASan unit targets (`--config=asan_units`), and the `native` + `coreutils` E2E workspaces on every push/PR (with all 8 E2E workspaces available via `workflow_dispatch` `full_e2e = true`), while `.github/workflows/bazel-smoke.yml` builds/caches a patched Bazel `9.2.0` binary and runs `sandbox-strategy-smoke.ps1` + pinned `abseil` differential `smoke.ps1`.
+> In GitHub Actions, `.github/workflows/ci.yml` runs all 16 Tier 1 targets, the 5 ASan unit targets (`--config=asan_units`), and the `native` + `coreutils` E2E workspaces on every push/PR (with all 8 E2E workspaces available via `workflow_dispatch` `full_e2e = true`), while `.github/workflows/bazel-smoke.yml` builds/caches a patched Bazel `9.2.0` binary and runs the 18-check `sandbox-strategy-smoke.ps1` suite (including multi-config path mapping, `TreeArtifact` staging, and cross-config disk cache hits) + pinned `abseil` differential `smoke.ps1`.
 
 ---
 

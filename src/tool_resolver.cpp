@@ -4,6 +4,7 @@
 
 #include "tool_resolver.h"
 
+#include "cli_options.h"
 #include "launcher_paths.h"
 #include "overlay_paths.h"
 
@@ -144,7 +145,8 @@ std::vector<std::wstring> ParseSystemRootScopedPathEntries(
 
 std::wstring ResolveToolPath(
     const std::wstring& normalizedArg0,
-    const std::wstring& workingDir) {
+    const std::wstring& workingDir,
+    const LauncherOptions* envOpts) {
     const bool hasPathComponent =
         normalizedArg0.find(L'\\') != std::wstring::npos ||
         normalizedArg0.find(L':') != std::wstring::npos;
@@ -173,8 +175,35 @@ std::wstring ResolveToolPath(
 
     std::wstring resolved;
     const wchar_t* defaultExt = hasExt ? nullptr : L".exe";
-    if (SearchToolInPath(workingDir.c_str(), normalizedArg0.c_str(), defaultExt, resolved) ||
-        SearchToolInPath(nullptr, normalizedArg0.c_str(), defaultExt, resolved)) {
+    if (SearchToolInPath(workingDir.c_str(), normalizedArg0.c_str(), defaultExt, resolved)) {
+        return ToAbsoluteOrDie(resolved);
+    }
+
+    if (envOpts != nullptr && (envOpts->clearEnv || !envOpts->envOverrides.empty())) {
+        wchar_t sysDirBuf[MAX_PATH]{};
+        DWORD sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
+        if (sysLen > 0 && sysLen < MAX_PATH &&
+            SearchToolInPath(sysDirBuf, normalizedArg0.c_str(), defaultExt, resolved)) {
+            return ToAbsoluteOrDie(resolved);
+        }
+        wchar_t winDirBuf[MAX_PATH]{};
+        DWORD winLen = GetSystemWindowsDirectoryW(winDirBuf, MAX_PATH);
+        if (winLen > 0 && winLen < MAX_PATH &&
+            SearchToolInPath(winDirBuf, normalizedArg0.c_str(), defaultExt, resolved)) {
+            return ToAbsoluteOrDie(resolved);
+        }
+        std::wstring effectivePath;
+        if (TryGetEffectiveEnvVar(*envOpts, L"PATH", effectivePath) && !effectivePath.empty()) {
+            if (SearchToolInPath(effectivePath.c_str(), normalizedArg0.c_str(), defaultExt, resolved)) {
+                return ToAbsoluteOrDie(resolved);
+            }
+        } else if (SearchSystemRootOsPath(normalizedArg0.c_str(), defaultExt, resolved)) {
+            return ToAbsoluteOrDie(resolved);
+        }
+        return ToAbsoluteOrDie(workingDir + L"\\" + normalizedArg0);
+    }
+
+    if (SearchToolInPath(nullptr, normalizedArg0.c_str(), defaultExt, resolved)) {
         return ToAbsoluteOrDie(resolved);
     }
 
@@ -211,8 +240,9 @@ ResolvedToolPaths ResolveToolPaths(
     const std::wstring& normalizedArg0,
     const std::wstring& workingDir,
     const std::vector<std::wstring>& mappedConfigs,
-    const std::wstring& overlayDir) {
-    std::wstring resolved = ResolveToolPath(normalizedArg0, workingDir);
+    const std::wstring& overlayDir,
+    const LauncherOptions* envOpts) {
+    std::wstring resolved = ResolveToolPath(normalizedArg0, workingDir, envOpts);
     if (mappedConfigs.empty() && overlayDir.empty()) {
         return ResolvedToolPaths{resolved, resolved};
     }

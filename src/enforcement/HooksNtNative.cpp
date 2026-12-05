@@ -767,6 +767,7 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
     PVOID FileInformation,
     LPCWSTR operationName,
     size_t attrOffset,
+    size_t infoSize,
     NtQueryFullAttributesFile_t realFn)
 {
     DetouredScope scope;
@@ -814,6 +815,8 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
     UNICODE_STRING ovlNtName;
     OBJECT_ATTRIBUTES ovlObjectAttributes;
     std::wstring overlayProbe = ResolveOverlayProbePath(policyResult);
+    const std::wstring win32RescueTarget =
+        !overlayProbe.empty() ? overlayProbe : std::wstring(path.GetPathString());
     if (!overlayProbe.empty())
     {
         // ResolveOverlayProbePath returns a Win32 \\?\ path; convert to the NT \??\ form.
@@ -830,14 +833,16 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
         effectiveObjectAttributes = &ovlObjectAttributes;
     }
 
-    NTSTATUS result = realFn(effectiveObjectAttributes, FileInformation);
+    alignas(8) BYTE scratchInfo[64] = {};
+    PVOID queryTarget = (FileInformation != nullptr) ? static_cast<PVOID>(scratchInfo) : nullptr;
+    NTSTATUS result = realFn(effectiveObjectAttributes, queryTarget);
 
     FileReadContext readContext;
     readContext.InferExistenceFromNtStatus(result);
     readContext.OpenedDirectory = false;
-    if (result >= 0 && FileInformation != nullptr)
+    if (result >= 0 && queryTarget != nullptr)
     {
-        DWORD fileAttributes = *(const DWORD*)((const BYTE*)FileInformation + attrOffset);
+        DWORD fileAttributes = *(const DWORD*)((const BYTE*)queryTarget + attrOffset);
         readContext.OpenedDirectory = IsDirectoryFromAttributes(
             fileAttributes,
             false);
@@ -845,14 +850,22 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
     }
 
     AccessCheckResult accessCheck = policyResult.CheckReadAccess(RequestedReadAccess::Probe, readContext);
+    if (result >= 0 && accessCheck.ShouldDenyAccess())
+    {
+        TryRescueProbeViaDeclaredTarget(win32RescueTarget.c_str(), policyResult, readContext, accessCheck);
+    }
 
     const DWORD rawError = RtlNtStatusToDosError(result);
     if (accessCheck.ShouldDenyAccess())
     {
         // Mask denied read/probes as NOT_FOUND under --filter-inputs, matching the
         // CreateFile/GetFileAttributes read paths, so a hidden undeclared input is
-        // consistently absent to existence probes as well.
+        // consistently absent to existence probes without touching FileInformation.
         result = accessCheck.DenialNtStatus(ShouldDeniedReadsAsNotFound());
+    }
+    else if (result >= 0 && FileInformation != nullptr)
+    {
+        memcpy(FileInformation, scratchInfo, infoSize);
     }
 
     ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), rawError);
@@ -865,9 +878,9 @@ NTSTATUS NTAPI Detoured_NtQueryAttributesFile(
     _In_  POBJECT_ATTRIBUTES ObjectAttributes,
     _Out_ PVOID              FileInformation)
 {
-    // FILE_BASIC_INFORMATION: 4 x LARGE_INTEGER (32 bytes) then ULONG FileAttributes.
+    // FILE_BASIC_INFORMATION: 4 x LARGE_INTEGER (32 bytes) + ULONG FileAttributes + pad = 40 bytes.
     return DetoursNtQueryAttributesCommon(
-        ObjectAttributes, FileInformation, L"NtQueryAttributesFile", 32, Real_NtQueryAttributesFile);
+        ObjectAttributes, FileInformation, L"NtQueryAttributesFile", 32, 40, Real_NtQueryAttributesFile);
 }
 
 IMPLEMENTED(Detoured_NtQueryFullAttributesFile)
@@ -875,9 +888,9 @@ NTSTATUS NTAPI Detoured_NtQueryFullAttributesFile(
     _In_  POBJECT_ATTRIBUTES ObjectAttributes,
     _Out_ PVOID              FileInformation)
 {
-    // FILE_NETWORK_OPEN_INFORMATION: 6 x LARGE_INTEGER (48 bytes) then ULONG FileAttributes.
+    // FILE_NETWORK_OPEN_INFORMATION: 6 x LARGE_INTEGER (48 bytes) + 2 x ULONG = 56 bytes.
     return DetoursNtQueryAttributesCommon(
-        ObjectAttributes, FileInformation, L"NtQueryFullAttributesFile", 48, Real_NtQueryFullAttributesFile);
+        ObjectAttributes, FileInformation, L"NtQueryFullAttributesFile", 48, 56, Real_NtQueryFullAttributesFile);
 }
 
 IMPLEMENTED(Detoured_NtCreateFile)

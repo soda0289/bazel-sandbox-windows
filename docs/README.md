@@ -9,10 +9,11 @@ Welcome to the `bazel-sandbox-windows` technical documentation. This directory c
 ### 1. Getting Started & Bazel Integration
 * **[Root `README.md`](../README.md)** — Overview, quickstart, CLI flags, and trust model.
 * **[`integration/README.md`](../integration/README.md)** — Step-by-step instructions for compiling **Bazel 9 LTS** (`bazel-9-windows-sandbox.patch`) or **Bazel 10** (`bazel-10-windows-sandbox.patch`), wiring custom Bazel binaries into **Bazelisk** (`USE_BAZEL_VERSION` & `tools\bazel.bat`), and configuring `.bazelrc`.
+* **[`troubleshooting.md`](troubleshooting.md)** — Diagnosing `--sandbox_debug` (`-D`) and `--trace` logs, standalone action replay (`@sandbox_args.txt`, `-e`, `-E`), and resolving undeclared-input, symlink, network, and worker issues.
 
 ### 2. Architecture & Internals
-* **[`architecture.md`](architecture.md)** — **Software Architect reference.** Covers the subtractive in-place isolation model, module decomposition, 6-stage action lifecycle, binary `FileAccessManifest` FNV-1 path trie, `--filter-inputs` (`NOT_FOUND` masking, `DeclaredInput` `0x2000` junction rescue, `NtQueryDirectoryFile` compaction), `--write-overlay` CoW VFS, cross-process file-append reporting, and `/MT` CRT invariants.
-* **[`hooked-functions.md`](hooked-functions.md)** — Complete module-by-module reference of all **82 intercepted Windows APIs** (`ntdll.dll`, `kernel32.dll` / `kernelbase.dll`, and `ws2_32.dll`).
+* **[`architecture.md`](architecture.md)** — **Software Architect reference.** Covers the subtractive in-place isolation model, module decomposition, 6-stage action lifecycle, binary `FileAccessManifest` FNV-1 path trie, `--filter-inputs` (`NOT_FOUND` masking, `DeclaredInput` `0x2000` junction rescue, `NtQueryDirectoryFile` compaction), `--write-overlay` CoW VFS, `--map-config` per-action path mapping, cross-process file-append reporting, and `/MT` CRT invariants.
+* **[`hooked-functions.md`](hooked-functions.md)** — Complete module-by-module reference of all **84 intercepted Windows APIs** (`ntdll.dll`, `kernel32.dll` / `kernelbase.dll`, and `ws2_32.dll`).
 * **[`src/enforcement/PROVENANCE.md`](../src/enforcement/PROVENANCE.md)** — Upstream `microsoft/BuildXL` commit lineage and hard-fork divergence summary.
 
 ### 3. Project History & Ecosystem Comparisons

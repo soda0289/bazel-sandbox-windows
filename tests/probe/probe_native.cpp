@@ -316,6 +316,62 @@ int DoNtDirOpenDelete(const wchar_t* dir) {
     return RawNtOpenDirWithAccess(dir, DELETE | SYNCHRONIZE);
 }
 
+int RawNtQueryAttrs(const wchar_t* path, bool fullAttrs) {
+    using NtQueryFn = NTSTATUS(NTAPI*)(POBJECT_ATTRIBUTES, PVOID);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) return kOtherError;
+    auto fn = reinterpret_cast<NtQueryFn>(GetProcAddress(
+        ntdll, fullAttrs ? "NtQueryFullAttributesFile" : "NtQueryAttributesFile"));
+    if (fn == nullptr) return kOtherError;
+
+    std::wstring nt = L"\\??\\";
+    nt += path;
+    UNICODE_STRING us{};
+    us.Buffer = const_cast<wchar_t*>(nt.c_str());
+    us.Length = static_cast<USHORT>(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((nt.size() + 1) * sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    const size_t infoSize = fullAttrs ? 56u : 40u;
+    const size_t attrOffset = fullAttrs ? 48u : 32u;
+    alignas(8) unsigned char buf[64];
+    memset(buf, 0xA5, sizeof(buf));
+
+    NTSTATUS st = fn(&oa, buf);
+    if (st < 0) {
+        // Verify no metadata leaked into caller buffer on denied/masked status!
+        for (size_t i = 0; i < sizeof(buf); ++i) {
+            if (buf[i] != 0xA5u) {
+                return kOtherError;
+            }
+        }
+        return MapNtStatus(st);
+    }
+
+    DWORD attrs = 0;
+    memcpy(&attrs, buf + attrOffset, sizeof(attrs));
+    if (attrs == 0xA5A5A5A5u || attrs == INVALID_FILE_ATTRIBUTES) {
+        return kOtherError;
+    }
+    // Verify trailing guard bytes past infoSize were not touched.
+    for (size_t i = infoSize; i < sizeof(buf); ++i) {
+        if (buf[i] != 0xA5u) {
+            return kOtherError;
+        }
+    }
+    return kOk;
+}
+
+int DoNtQueryAttr(const wchar_t* path) {
+    return RawNtQueryAttrs(path, /*fullAttrs=*/false);
+}
+
+int DoNtQueryFullAttr(const wchar_t* path) {
+    return RawNtQueryAttrs(path, /*fullAttrs=*/true);
+}
+
 int DoNtMkdirMvRm(const wchar_t* base) {
     std::wstring top = std::wstring(base) + L"\\target_jdk";
     std::wstring sub = top + L"\\sub";
@@ -362,6 +418,8 @@ void RegisterNativeProbes(ProbeRegistry& reg) {
     reg.Register2(L"ntmkdirthenenum", DoNtMkdirThenEnum);
     reg.Register1(L"ntdiropenwritedac", DoNtDirOpenWriteDac);
     reg.Register1(L"ntdiropendelete", DoNtDirOpenDelete);
+    reg.Register1(L"ntqueryattr", DoNtQueryAttr);
+    reg.Register1(L"ntqueryfullattr", DoNtQueryFullAttr);
 }
 
 }  // namespace probe

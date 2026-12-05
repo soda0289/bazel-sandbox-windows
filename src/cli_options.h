@@ -36,6 +36,8 @@ struct LauncherOptions {
     bool writeOverlay = true;
     bool stageOutputs = false;
     bool keepOverlay = false;
+    bool clearEnv = false;
+    std::vector<std::wstring> envOverrides;
     std::vector<std::wstring> mappedConfigs;
     std::wstring overlayDir;
     std::vector<std::wstring> args;
@@ -68,5 +70,15 @@ void EscapeArg(std::wstring_view s, std::wstring& out);
 bool IsCmdExe(std::wstring_view toolPath);
 std::wstring BuildChildCommandLine(const std::vector<std::wstring>& args);
 DWORD ClampSecondsToTimeoutMs(uint32_t secs);
+
+bool TryGetEffectiveEnvVar(
+    const LauncherOptions& opts,
+    std::wstring_view name,
+    std::wstring& valueOut);
+
+std::vector<wchar_t> BuildChildEnvironmentBlock(
+    bool clearEnv,
+    const std::vector<std::wstring>& envOverrides,
+    const wchar_t* parentEnvStrings);
 
 }  // namespace bazelsandbox
