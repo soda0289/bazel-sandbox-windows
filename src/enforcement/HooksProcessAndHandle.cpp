@@ -265,6 +265,73 @@ BOOL WINAPI Detoured_CreateProcessW(
         lpProcessInformation);
 }
 
+static BOOL Detoured_CreateProcessCommonA(
+    _In_opt_    HANDLE                hToken,
+    _In_opt_    LPCSTR                lpApplicationName,
+    _Inout_opt_ LPSTR                 lpCommandLine,
+    _In_opt_    LPSECURITY_ATTRIBUTES lpProcessAttributes,
+    _In_opt_    LPSECURITY_ATTRIBUTES lpThreadAttributes,
+    _In_        BOOL                  bInheritHandles,
+    _In_        DWORD                 dwCreationFlags,
+    _In_opt_    LPVOID                lpEnvironment,
+    _In_opt_    LPCSTR                lpCurrentDirectory,
+    _In_        LPSTARTUPINFOA        lpStartupInfo,
+    _Out_       LPPROCESS_INFORMATION lpProcessInformation)
+{
+    UnicodeConverter applicationName(lpApplicationName);
+    UnicodeConverter commandLine(lpCommandLine);
+    UnicodeConverter currentDirectory(lpCurrentDirectory);
+
+    UnicodeConverter desktop(lpStartupInfo != nullptr ? lpStartupInfo->lpDesktop : nullptr);
+    UnicodeConverter title(lpStartupInfo != nullptr ? lpStartupInfo->lpTitle : nullptr);
+
+    STARTUPINFOEXW startupInfoEx = {};
+    LPSTARTUPINFOW startupInfoPtr = nullptr;
+    if (lpStartupInfo != nullptr)
+    {
+        const bool isExtended =
+            (dwCreationFlags & EXTENDED_STARTUPINFO_PRESENT) != 0 &&
+            lpStartupInfo->cb >= sizeof(STARTUPINFOEXA);
+        startupInfoEx.StartupInfo.cb = isExtended ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+        startupInfoEx.StartupInfo.lpReserved = NULL;
+        startupInfoEx.StartupInfo.lpDesktop = desktop.GetMutableString();
+        startupInfoEx.StartupInfo.lpTitle = title.GetMutableString();
+        startupInfoEx.StartupInfo.dwX = lpStartupInfo->dwX;
+        startupInfoEx.StartupInfo.dwY = lpStartupInfo->dwY;
+        startupInfoEx.StartupInfo.dwXSize = lpStartupInfo->dwXSize;
+        startupInfoEx.StartupInfo.dwYSize = lpStartupInfo->dwYSize;
+        startupInfoEx.StartupInfo.dwXCountChars = lpStartupInfo->dwXCountChars;
+        startupInfoEx.StartupInfo.dwYCountChars = lpStartupInfo->dwYCountChars;
+        startupInfoEx.StartupInfo.dwFillAttribute = lpStartupInfo->dwFillAttribute;
+        startupInfoEx.StartupInfo.dwFlags = lpStartupInfo->dwFlags;
+        startupInfoEx.StartupInfo.wShowWindow = lpStartupInfo->wShowWindow;
+        startupInfoEx.StartupInfo.cbReserved2 = lpStartupInfo->cbReserved2;
+        startupInfoEx.StartupInfo.lpReserved2 = lpStartupInfo->lpReserved2;
+        startupInfoEx.StartupInfo.hStdInput = lpStartupInfo->hStdInput;
+        startupInfoEx.StartupInfo.hStdOutput = lpStartupInfo->hStdOutput;
+        startupInfoEx.StartupInfo.hStdError = lpStartupInfo->hStdError;
+        if (isExtended)
+        {
+            startupInfoEx.lpAttributeList =
+                reinterpret_cast<const STARTUPINFOEXA*>(lpStartupInfo)->lpAttributeList;
+        }
+        startupInfoPtr = &startupInfoEx.StartupInfo;
+    }
+
+    return Detoured_CreateProcessCommonW(
+        hToken,
+        applicationName,
+        commandLine.GetMutableString(),
+        lpProcessAttributes,
+        lpThreadAttributes,
+        bInheritHandles,
+        dwCreationFlags,
+        lpEnvironment,
+        currentDirectory,
+        startupInfoPtr,
+        lpProcessInformation);
+}
+
 IMPLEMENTED(Detoured_CreateProcessA)
 BOOL WINAPI Detoured_CreateProcessA(
     _In_opt_    LPCSTR                lpApplicationName,
@@ -278,48 +345,18 @@ BOOL WINAPI Detoured_CreateProcessA(
     _In_        LPSTARTUPINFOA        lpStartupInfo,
     _Out_       LPPROCESS_INFORMATION lpProcessInformation)
 {
-    // CreateProcessA always converts to CreateProcessW so child processes are
-    // monitored uniformly (MonitorChildProcesses is always enabled).
-    UnicodeConverter applicationName(lpApplicationName);
-    UnicodeConverter commandLine(lpCommandLine);
-    UnicodeConverter currentDirectory(lpCurrentDirectory);
-
-    UnicodeConverter desktop(lpStartupInfo->lpDesktop);
-    UnicodeConverter title(lpStartupInfo->lpTitle);
-
-    STARTUPINFOW startupInfo;
-    startupInfo.cb = sizeof(STARTUPINFOW);
-    startupInfo.lpReserved = NULL;
-    startupInfo.lpDesktop = desktop.GetMutableString();
-    startupInfo.lpTitle = title.GetMutableString();
-    startupInfo.dwX = lpStartupInfo->dwX;
-    startupInfo.dwY = lpStartupInfo->dwY;
-    startupInfo.dwXSize = lpStartupInfo->dwXSize;
-    startupInfo.dwYSize = lpStartupInfo->dwYSize;
-    startupInfo.dwXCountChars = lpStartupInfo->dwXCountChars;
-    startupInfo.dwYCountChars = lpStartupInfo->dwYCountChars;
-    startupInfo.dwFillAttribute = lpStartupInfo->dwFillAttribute;
-    startupInfo.dwFlags = lpStartupInfo->dwFlags;
-    startupInfo.wShowWindow = lpStartupInfo->wShowWindow;
-    startupInfo.cbReserved2 = lpStartupInfo->cbReserved2;
-    startupInfo.lpReserved2 = lpStartupInfo->lpReserved2;
-    startupInfo.hStdInput = lpStartupInfo->hStdInput;
-    startupInfo.hStdOutput = lpStartupInfo->hStdOutput;
-    startupInfo.hStdError = lpStartupInfo->hStdError;
-
-    BOOL result = Detoured_CreateProcessW(
-        applicationName,
-        commandLine.GetMutableString(),
+    return Detoured_CreateProcessCommonA(
+        nullptr,
+        lpApplicationName,
+        lpCommandLine,
         lpProcessAttributes,
         lpThreadAttributes,
         bInheritHandles,
         dwCreationFlags,
         lpEnvironment,
-        currentDirectory,
-        &startupInfo,
+        lpCurrentDirectory,
+        lpStartupInfo,
         lpProcessInformation);
-
-    return result;
 }
 
 IMPLEMENTED(Detoured_CreateProcessAsUserW)
@@ -364,47 +401,18 @@ BOOL WINAPI Detoured_CreateProcessAsUserA(
     _In_        LPSTARTUPINFOA        lpStartupInfo,
     _Out_       LPPROCESS_INFORMATION lpProcessInformation)
 {
-    UnicodeConverter applicationName(lpApplicationName);
-    UnicodeConverter commandLine(lpCommandLine);
-    UnicodeConverter currentDirectory(lpCurrentDirectory);
-
-    UnicodeConverter desktop(lpStartupInfo->lpDesktop);
-    UnicodeConverter title(lpStartupInfo->lpTitle);
-
-    STARTUPINFOW startupInfo;
-    startupInfo.cb = sizeof(STARTUPINFOW);
-    startupInfo.lpReserved = NULL;
-    startupInfo.lpDesktop = desktop.GetMutableString();
-    startupInfo.lpTitle = title.GetMutableString();
-    startupInfo.dwX = lpStartupInfo->dwX;
-    startupInfo.dwY = lpStartupInfo->dwY;
-    startupInfo.dwXSize = lpStartupInfo->dwXSize;
-    startupInfo.dwYSize = lpStartupInfo->dwYSize;
-    startupInfo.dwXCountChars = lpStartupInfo->dwXCountChars;
-    startupInfo.dwYCountChars = lpStartupInfo->dwYCountChars;
-    startupInfo.dwFillAttribute = lpStartupInfo->dwFillAttribute;
-    startupInfo.dwFlags = lpStartupInfo->dwFlags;
-    startupInfo.wShowWindow = lpStartupInfo->wShowWindow;
-    startupInfo.cbReserved2 = lpStartupInfo->cbReserved2;
-    startupInfo.lpReserved2 = lpStartupInfo->lpReserved2;
-    startupInfo.hStdInput = lpStartupInfo->hStdInput;
-    startupInfo.hStdOutput = lpStartupInfo->hStdOutput;
-    startupInfo.hStdError = lpStartupInfo->hStdError;
-
-    BOOL result = Detoured_CreateProcessAsUserW(
+    return Detoured_CreateProcessCommonA(
         hToken,
-        applicationName,
-        commandLine.GetMutableString(),
+        lpApplicationName,
+        lpCommandLine,
         lpProcessAttributes,
         lpThreadAttributes,
         bInheritHandles,
         dwCreationFlags,
         lpEnvironment,
-        currentDirectory,
-        &startupInfo,
+        lpCurrentDirectory,
+        lpStartupInfo,
         lpProcessInformation);
-
-    return result;
 }
 
 

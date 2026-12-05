@@ -372,6 +372,48 @@ int DoNtQueryFullAttr(const wchar_t* path) {
     return RawNtQueryAttrs(path, /*fullAttrs=*/true);
 }
 
+int DoNtQueryAttrBadBuf(const wchar_t* path) {
+    using NtQueryFn = NTSTATUS(NTAPI*)(POBJECT_ATTRIBUTES, PVOID);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) return kOtherError;
+
+    std::wstring nt = L"\\??\\";
+    nt += path;
+    UNICODE_STRING us{};
+    us.Buffer = const_cast<wchar_t*>(nt.c_str());
+    us.Length = static_cast<USHORT>(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>((nt.size() + 1) * sizeof(wchar_t));
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+    void* noAccessPage = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    if (noAccessPage == nullptr) return kOtherError;
+
+    alignas(8) unsigned char alignedBuf[128]{};
+    const NTSTATUS kMisaligned = static_cast<NTSTATUS>(0x80000002L);
+    const NTSTATUS kAccessViolation = static_cast<NTSTATUS>(0xC0000005L);
+
+    bool allMatched = true;
+    for (const char* name : {"NtQueryAttributesFile", "NtQueryFullAttributesFile"}) {
+        auto fn = reinterpret_cast<NtQueryFn>(GetProcAddress(ntdll, name));
+        if (fn == nullptr) {
+            allMatched = false;
+            break;
+        }
+        if (fn(&oa, alignedBuf + 1) != kMisaligned ||
+            fn(&oa, alignedBuf + 4) != kMisaligned ||
+            fn(&oa, nullptr) != kAccessViolation ||
+            fn(&oa, noAccessPage) != kAccessViolation) {
+            allMatched = false;
+            break;
+        }
+    }
+
+    VirtualFree(noAccessPage, 0, MEM_RELEASE);
+    return allMatched ? kOk : kOtherError;
+}
+
 int DoNtMkdirMvRm(const wchar_t* base) {
     std::wstring top = std::wstring(base) + L"\\target_jdk";
     std::wstring sub = top + L"\\sub";
@@ -420,6 +462,7 @@ void RegisterNativeProbes(ProbeRegistry& reg) {
     reg.Register1(L"ntdiropendelete", DoNtDirOpenDelete);
     reg.Register1(L"ntqueryattr", DoNtQueryAttr);
     reg.Register1(L"ntqueryfullattr", DoNtQueryFullAttr);
+    reg.Register1(L"ntqueryattr_badbuf", DoNtQueryAttrBadBuf);
 }
 
 }  // namespace probe

@@ -113,6 +113,23 @@ TEST_F(EnforceTest, GraceReturnsEarlyOnChildExit) {
     EXPECT_LT(sec, 15.0);
 }
 
+// Regression: when a root wrapper exits immediately upon CTRL_BREAK_EVENT while a
+// same-group descendant takes ~400 ms to flush its output, the -t grace wait must
+// drain the entire Job Object (not exit as soon as the root wrapper terminates).
+TEST_F(EnforceTest, GraceWaitsForSameGroupDescendantFlushAfterRootExits) {
+    auto ws = NewWorkspace();
+    auto marker = Join(ws, L"descendant_ctrl_break.txt");
+    auto start = std::chrono::steady_clock::now();
+    int rc = RunProbe(
+        {L"-W", ws, L"-w", ws, L"-T", L"1", L"-t", L"15"},
+        {L"wrapper_fast_exit_slow_child", ProbePath(), marker, L"400"});
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_EQ(1, rc);
+    EXPECT_LT(sec, 10.0);
+    ASSERT_TRUE(Exists(marker));
+    EXPECT_EQ("CTRL_BREAK_DELAYED", ReadText(marker));
+}
+
 // @response-file expansion: options read from a file are applied.
 TEST_F(EnforceTest, ResponseFileAppliesReadScope) {
     auto ws = NewWorkspace();

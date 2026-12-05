@@ -12,20 +12,29 @@ on:
         default: "dry-run"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   BAZEL_REPO_CACHE: C:/bazel-repo-cache
   BAZEL_DISK_CACHE: C:/bazel-disk-cache
+  BAZELISK_VERSION: "v1.25.0"
+  BAZELISK_SHA256: "641a3dfebd717703675f912917735c44b45cf6300bfdfb924537f3cfbffcdd92"
 
 jobs:
-  package-and-release:
+  build-and-package:
     name: Build, Verify & Package Windows x64 Release
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      commit_sha: ${{ steps.pkg.outputs.commit_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Ensure Bazelisk is installed
         shell: pwsh
@@ -33,7 +42,13 @@ jobs:
           if (-not (Get-Command bazel -ErrorAction SilentlyContinue)) {
             $dest = Join-Path $env:RUNNER_TEMP "bazelbin"
             New-Item -ItemType Directory -Force -Path $dest | Out-Null
-            Invoke-WebRequest -Uri "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-windows-amd64.exe" -OutFile "$dest\bazel.exe"
+            $exe = Join-Path $dest "bazel.exe"
+            $url = "https://github.com/bazelbuild/bazelisk/releases/download/$($env:BAZELISK_VERSION)/bazelisk-windows-amd64.exe"
+            Invoke-WebRequest -Uri $url -OutFile $exe
+            $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:BAZELISK_SHA256) {
+              throw "Bazelisk SHA-256 mismatch: expected $($env:BAZELISK_SHA256), got $actual"
+            }
             $env:PATH = "$dest;$env:PATH"
             Add-Content -Path $env:GITHUB_PATH -Value $dest
           }
@@ -50,10 +65,18 @@ jobs:
             bazel-win-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', '.bazelrc') }}-
             bazel-win-
 
-      - name: Run unit and enforcement test suites
+      - name: Build optimized release binaries (-c opt)
         shell: pwsh
         run: |
-          bazel --output_user_root=C:/b test `
+          bazel --output_user_root=C:/b build -c opt `
+            --repository_cache=$env:BAZEL_REPO_CACHE `
+            --disk_cache=$env:BAZEL_DISK_CACHE `
+            //:BazelSandbox //:DetoursServices.dll
+
+      - name: Run unit and enforcement test suites against -c opt binaries
+        shell: pwsh
+        run: |
+          bazel --output_user_root=C:/b test -c opt `
             --repository_cache=$env:BAZEL_REPO_CACHE `
             --disk_cache=$env:BAZEL_DISK_CACHE `
             --test_output=errors `
@@ -77,21 +100,14 @@ jobs:
             --test_output=errors `
             //...
 
-      - name: Build optimized release binaries (-c opt)
-        shell: pwsh
-        run: |
-          bazel --output_user_root=C:/b build -c opt `
-            --repository_cache=$env:BAZEL_REPO_CACHE `
-            --disk_cache=$env:BAZEL_DISK_CACHE `
-            //:BazelSandbox //:DetoursServices.dll
-
       - name: Package release bundle and SHA-256 checksums
         id: pkg
         shell: pwsh
         env:
           INPUT_LABEL: ${{ inputs.version_label }}
+          BUILT_SHA: ${{ github.sha }}
         run: |
-          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -like 'refs/tags/v*') {
             $env:GITHUB_REF_NAME
           } elseif ($env:INPUT_LABEL) {
             $env:INPUT_LABEL
@@ -128,6 +144,7 @@ jobs:
           Get-Content $sumsPath
 
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "commit_sha=$($env:BUILT_SHA)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@v4
@@ -136,17 +153,42 @@ jobs:
           path: release-dist/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          $assets = Get-ChildItem -Path release-dist -File | ForEach-Object { $_.FullName }
-          gh release create $env:TAG_NAME @assets --title $env:TAG_NAME --generate-notes
-
       - name: Shut down Bazel server
         if: always()
         shell: pwsh
         run: bazel --output_user_root=C:/b shutdown
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: bazel-sandbox-windows-${{ needs.build-and-package.outputs.version }}-x64
+          path: release-dist
+
+      - name: Verify tag target SHA and publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ needs.build-and-package.outputs.commit_sha }}
+        run: |
+          $refObj = gh api "repos/$($env:REPO)/git/ref/tags/$($env:TAG_NAME)" | ConvertFrom-Json
+          $resolvedSha = $refObj.object.sha
+          if ($refObj.object.type -eq 'tag') {
+            $tagObj = gh api "repos/$($env:REPO)/git/tags/$resolvedSha" | ConvertFrom-Json
+            $resolvedSha = $tagObj.object.sha
+          }
+          if ($resolvedSha -ne $env:EXPECTED_SHA) {
+            throw "Tag $($env:TAG_NAME) moved or does not match built commit $($env:EXPECTED_SHA) (got $resolvedSha)"
+          }
+          $assets = Get-ChildItem -Path release-dist -File | Sort-Object Name | ForEach-Object { $_.FullName }
+          gh release create $env:TAG_NAME @assets --repo $env:REPO --verify-tag --title $env:TAG_NAME --generate-notes

@@ -314,6 +314,14 @@ TEST_F(EnforceTest, NtQueryAttributesEnforcesPolicyWithoutBufferLeakAndRescuesJu
             L"--", ProbePath(), verb, viaJunction
         })) << verb;
     }
+
+    // 5. Misaligned, null, and PAGE_NOACCESS caller buffers return exact NTSTATUS
+    //    (STATUS_DATATYPE_MISALIGNMENT / STATUS_ACCESS_VIOLATION) without crashing.
+    EXPECT_EQ(kOk, RunSandbox({
+        L"-H", L"--filter-inputs", L"--no-write-overlay",
+        L"-W", ws, L"-r", undeclaredFile,
+        L"--", ProbePath(), L"ntqueryattr_badbuf", undeclaredFile
+    }));
 }
 
 // CreateProcessAsUserW and CreateProcessAsUserA enforce image read policy, inject
@@ -365,6 +373,22 @@ TEST_F(EnforceTest, CreateProcessAsUserEnforcesPolicyAndInjectsChildDetours) {
         L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
         L"--", ProbePath(), L"spawn_as_user_a", declaredExe, L"read", allowedTxt
     }));
+
+    // 3. CreateProcessA and CreateProcessAsUserA with EXTENDED_STARTUPINFO_PRESENT
+    //    preserve STARTUPINFOEXA::lpAttributeList (PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+    //    while still enforcing child Detours policy.
+    for (const wchar_t* mode : {L"direct", L"as_user"}) {
+        EXPECT_EQ(kOk, RunSandbox({
+            L"-H", L"--filter-inputs", L"--no-write-overlay",
+            L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+            L"--", ProbePath(), L"spawn_ext_a", mode, declaredExe, allowedTxt
+        })) << mode;
+        EXPECT_EQ(kNotFound, RunSandbox({
+            L"-H", L"--filter-inputs", L"--no-write-overlay",
+            L"-W", ws, L"-r", declaredExe, L"-r", allowedTxt,
+            L"--", ProbePath(), L"spawn_ext_a", mode, declaredExe, secretTxt
+        })) << mode;
+    }
 }
 
 }  // namespace

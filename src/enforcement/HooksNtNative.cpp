@@ -762,6 +762,28 @@ NTSTATUS NTAPI Detoured_ZwCreateFile(
 // same overlay reverse-map + read-filtering (mask denied reads as NOT_FOUND) as the
 // CreateFile/GetFileAttributes read paths. FileInformation is opaque here; attrOffset is
 // the byte offset of the ULONG FileAttributes field within the caller's info struct.
+// Isolated in a C++ destructor-free helper so MSVC /EHsc permits __try/__except
+// while replicating the NT kernel's ProbeForWrite alignment and fault status codes.
+static NTSTATUS CopyQueryAttributesBufferSafe(
+    PVOID callerBuf,
+    const void* scratchBuf,
+    size_t infoSize)
+{
+    if ((reinterpret_cast<ULONG_PTR>(callerBuf) & 7u) != 0)
+    {
+        return static_cast<NTSTATUS>(0x80000002L);  // STATUS_DATATYPE_MISALIGNMENT
+    }
+    __try
+    {
+        memcpy(callerBuf, scratchBuf, infoSize);
+        return 0;  // STATUS_SUCCESS
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return static_cast<NTSTATUS>(0xC0000005L);  // STATUS_ACCESS_VIOLATION
+    }
+}
+
 static NTSTATUS DetoursNtQueryAttributesCommon(
     POBJECT_ATTRIBUTES ObjectAttributes,
     PVOID FileInformation,
@@ -775,10 +797,16 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
 
     if (scope.Detoured_IsDisabled() ||
         ObjectAttributes == nullptr ||
+        FileInformation == nullptr ||
         !PathFromObjectAttributes(ObjectAttributes, 0, 0, path) ||
         IsSpecialDeviceName(path.GetPathString()))
     {
         return realFn(ObjectAttributes, FileInformation);
+    }
+
+    if ((reinterpret_cast<ULONG_PTR>(FileInformation) & 7u) != 0)
+    {
+        return static_cast<NTSTATUS>(0x80000002L);  // STATUS_DATATYPE_MISALIGNMENT
     }
 
     // BazelSandbox write-overlay: reverse-map a TOP-LEVEL backing-rooted probe (produced
@@ -865,7 +893,7 @@ static NTSTATUS DetoursNtQueryAttributesCommon(
     }
     else if (result >= 0 && FileInformation != nullptr)
     {
-        memcpy(FileInformation, scratchInfo, infoSize);
+        result = CopyQueryAttributesBufferSafe(FileInformation, scratchInfo, infoSize);
     }
 
     ReportIfNeeded(accessCheck, opContext, policyResult, RtlNtStatusToDosError(result), rawError);

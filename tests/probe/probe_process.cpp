@@ -173,6 +173,82 @@ int DoWaitCtrlBreak(const wchar_t* markerPath, const wchar_t* maxWaitMs) {
     return (wr == WAIT_OBJECT_0) ? kOk : kOtherError;
 }
 
+DWORD g_delayedFlushMs = 0;
+
+BOOL WINAPI DelayedCtrlBreakHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_BREAK_EVENT) {
+        if (g_ctrlBreakEvent != nullptr) {
+            SetEvent(g_ctrlBreakEvent);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+int DoWaitCtrlBreakDelayed(const wchar_t* markerPath, const wchar_t* flushDelayMs) {
+    g_delayedFlushMs = static_cast<DWORD>(wcstoul(flushDelayMs, nullptr, 10));
+    g_ctrlBreakEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_ctrlBreakEvent == nullptr) return kOtherError;
+    SetConsoleCtrlHandler(DelayedCtrlBreakHandler, TRUE);
+    DWORD wr = WaitForSingleObject(g_ctrlBreakEvent, 30000);
+    if (wr == WAIT_OBJECT_0) {
+        Sleep(g_delayedFlushMs);
+        HANDLE h = CreateFileW(
+            markerPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            const char kMsg[] = "CTRL_BREAK_DELAYED";
+            DWORD written = 0;
+            WriteFile(h, kMsg, sizeof(kMsg) - 1, &written, nullptr);
+            FlushFileBuffers(h);
+            CloseHandle(h);
+        }
+    }
+    SetConsoleCtrlHandler(DelayedCtrlBreakHandler, FALSE);
+    CloseHandle(g_ctrlBreakEvent);
+    g_ctrlBreakEvent = nullptr;
+    return (wr == WAIT_OBJECT_0) ? kOk : kOtherError;
+}
+
+// Root wrapper spawns a same-group child that needs flushDelayMs after CTRL_BREAK,
+// while the root wrapper itself exits immediately on CTRL_BREAK without waiting.
+int DoWrapperFastExitWithSlowBreakChild(
+    const wchar_t* childExe,
+    const wchar_t* markerPath,
+    const wchar_t* flushDelayMs) {
+    g_ctrlBreakEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_ctrlBreakEvent == nullptr) return kOtherError;
+    SetConsoleCtrlHandler(DelayedCtrlBreakHandler, TRUE);
+
+    std::wstring cmd = L"\"";
+    cmd += childExe;
+    cmd += L"\" wait_ctrl_break_delayed \"";
+    cmd += markerPath;
+    cmd += L"\" \"";
+    cmd += flushDelayMs;
+    cmd += L"\"";
+    std::wstring mutableCmd = cmd;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi)) {
+        SetConsoleCtrlHandler(DelayedCtrlBreakHandler, FALSE);
+        CloseHandle(g_ctrlBreakEvent);
+        g_ctrlBreakEvent = nullptr;
+        return MapLastError();
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    // Wait for CTRL_BREAK, then exit immediately while child is still sleeping!
+    DWORD wr = WaitForSingleObject(g_ctrlBreakEvent, 30000);
+    SetConsoleCtrlHandler(DelayedCtrlBreakHandler, FALSE);
+    CloseHandle(g_ctrlBreakEvent);
+    g_ctrlBreakEvent = nullptr;
+    return (wr == WAIT_OBJECT_0) ? kOk : kOtherError;
+}
+
 int DoDumpEnv(const wchar_t* outPath) {
     LPWCH raw = GetEnvironmentStringsW();
     if (raw == nullptr) return kOtherError;
@@ -282,6 +358,130 @@ int DoSpawnAsUserA(int argc, wchar_t** argv) {
     return static_cast<int>(code);
 }
 
+int DoCheckHandleList(
+    const wchar_t* allowedDecimal,
+    const wchar_t* excludedDecimal,
+    const wchar_t* probeReadPath) {
+    HANDLE hAllowed = reinterpret_cast<HANDLE>(
+        static_cast<ULONG_PTR>(wcstoull(allowedDecimal, nullptr, 10)));
+    HANDLE hExcluded = reinterpret_cast<HANDLE>(
+        static_cast<ULONG_PTR>(wcstoull(excludedDecimal, nullptr, 10)));
+
+    char buf[16]{};
+    DWORD nRead = 0;
+    if (!ReadFile(hAllowed, buf, 6, &nRead, nullptr) || nRead != 6 ||
+        memcmp(buf, "EXT_OK", 6) != 0) {
+        return kOtherError;
+    }
+
+    // Because STARTUPINFOEXA restricted handle inheritance to hAllowed,
+    // hExcluded MUST NOT have been inherited into this child process!
+    SetLastError(NO_ERROR);
+    DWORD exType = GetFileType(hExcluded);
+    if (exType != FILE_TYPE_UNKNOWN || GetLastError() == NO_ERROR) {
+        return kOtherError;
+    }
+
+    return DoRead(probeReadPath);
+}
+
+// Tests CreateProcessA and CreateProcessAsUserA with EXTENDED_STARTUPINFO_PRESENT
+// + PROC_THREAD_ATTRIBUTE_HANDLE_LIST to verify STARTUPINFOEXA -> STARTUPINFOEXW
+// forwards lpAttributeList intact while still injecting Detours into the child.
+int DoSpawnExtendedAnsi(
+    const wchar_t* mode,
+    const wchar_t* childExe,
+    const wchar_t* probeReadPath) {
+    const bool useAsUser = (std::wcscmp(mode, L"as_user") == 0);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE allowedR = nullptr, allowedW = nullptr;
+    HANDLE excludedR = nullptr, excludedW = nullptr;
+    if (!CreatePipe(&allowedR, &allowedW, &sa, 0) ||
+        !CreatePipe(&excludedR, &excludedW, &sa, 0)) {
+        if (allowedR) CloseHandle(allowedR);
+        if (allowedW) CloseHandle(allowedW);
+        return kOtherError;
+    }
+    SetHandleInformation(allowedW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(excludedW, HANDLE_FLAG_INHERIT, 0);
+
+    DWORD written = 0;
+    WriteFile(allowedW, "EXT_OK", 6, &written, nullptr);
+    WriteFile(excludedW, "LEAKED", 6, &written, nullptr);
+
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuf(attrSize);
+    auto attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        CloseHandle(allowedR); CloseHandle(allowedW);
+        CloseHandle(excludedR); CloseHandle(excludedW);
+        return kOtherError;
+    }
+
+    HANDLE inheritOnly = allowedR;
+    if (!UpdateProcThreadAttribute(
+            attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            &inheritOnly, sizeof(inheritOnly), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attrList);
+        CloseHandle(allowedR); CloseHandle(allowedW);
+        CloseHandle(excludedR); CloseHandle(excludedW);
+        return kOtherError;
+    }
+
+    auto toAnsi = [](const std::wstring& ws) -> std::string {
+        int n = WideCharToMultiByte(CP_ACP, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string s(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+        if (n > 1) {
+            WideCharToMultiByte(CP_ACP, 0, ws.c_str(), -1, s.data(), n, nullptr, nullptr);
+        }
+        return s;
+    };
+
+    std::string appAnsi = toAnsi(childExe);
+    std::string cmdAnsi = "\"" + appAnsi + "\" check_handle_list " +
+        std::to_string(reinterpret_cast<ULONG_PTR>(allowedR)) + " " +
+        std::to_string(reinterpret_cast<ULONG_PTR>(excludedR)) + " \"" +
+        toAnsi(probeReadPath) + "\"";
+    std::vector<char> mutableCmd(cmdAnsi.begin(), cmdAnsi.end());
+    mutableCmd.push_back('\0');
+
+    STARTUPINFOEXA siEx{};
+    siEx.StartupInfo.cb = sizeof(siEx);
+    siEx.lpAttributeList = attrList;
+    PROCESS_INFORMATION pi{};
+
+    BOOL ok = useAsUser
+        ? CreateProcessAsUserA(
+              nullptr, appAnsi.c_str(), mutableCmd.data(), nullptr, nullptr, TRUE,
+              EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siEx.StartupInfo, &pi)
+        : CreateProcessA(
+              appAnsi.c_str(), mutableCmd.data(), nullptr, nullptr, TRUE,
+              EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siEx.StartupInfo, &pi);
+    DWORD gle = ok ? NO_ERROR : GetLastError();
+
+    DeleteProcThreadAttributeList(attrList);
+    CloseHandle(allowedR);
+    CloseHandle(allowedW);
+    CloseHandle(excludedR);
+    CloseHandle(excludedW);
+
+    if (!ok) {
+        SetLastError(gle);
+        return MapLastError();
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = kOtherError;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
 }  // namespace
 
 void RegisterProcessProbes(ProbeRegistry& reg) {
@@ -289,12 +489,19 @@ void RegisterProcessProbes(ProbeRegistry& reg) {
     reg.RegisterRaw(L"spawn", 3, DoSpawn);
     reg.RegisterRaw(L"spawn_as_user_w", 4, DoSpawnAsUserW);
     reg.RegisterRaw(L"spawn_as_user_a", 4, DoSpawnAsUserA);
+    reg.Register3(L"spawn_ext_a", DoSpawnExtendedAnsi,
+                  L"usage: probe spawn_ext_a <direct|as_user> <childExe> <readPath>");
+    reg.Register3(L"check_handle_list", DoCheckHandleList,
+                  L"usage: probe check_handle_list <allowedH> <excludedH> <readPath>");
     reg.RegisterRaw(L"echoargs", 3, DoEchoArgs);
     reg.Register1(L"exit", DoExit);
     reg.RegisterRaw(L"argcount", 3, DoArgCount);
     reg.Register1(L"sleep", DoSleep);
     reg.Register1(L"sleep_ignore_break", DoSleepIgnoreBreak);
     reg.Register2(L"wait_ctrl_break", DoWaitCtrlBreak);
+    reg.Register2(L"wait_ctrl_break_delayed", DoWaitCtrlBreakDelayed);
+    reg.Register3(L"wrapper_fast_exit_slow_child", DoWrapperFastExitWithSlowBreakChild,
+                  L"usage: probe wrapper_fast_exit_slow_child <childExe> <marker> <delayMs>");
     reg.Register1(L"dump_env", DoDumpEnv);
     reg.Register2(L"writespawnread", DoWriteSpawnRead);
     reg.Register2(L"writespawndelete", DoWriteSpawnDelete);

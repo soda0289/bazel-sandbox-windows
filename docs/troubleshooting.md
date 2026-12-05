@@ -105,8 +105,8 @@ build:windows --worker_sandboxing
 ### 3.5 Timeout Behavior (`-T` and `-t`)
 
 When Bazel's test/action timeout (`--test_timeout` or `-T <secs>`) expires:
-1. If a grace delay (`-t <secs>`, Bazel's `--local_termination_grace_seconds`, default `15`) is configured, `BazelSandbox.exe` sends `CTRL_BREAK_EVENT` to the child's console process group so test runners and compilers with console handlers can flush coverage/logs and exit cleanly.
-2. Any remaining processes in the Job Object are force-terminated via `TerminateJobObject` once the child exits or `-t` elapses, and `BazelSandbox.exe` exits with code `1`.
+1. If a grace delay (`-t <secs>`, Bazel's `--local_termination_grace_seconds`, default `15`) is configured, `BazelSandbox.exe` spawns the root child in a dedicated console process group (`CREATE_NEW_PROCESS_GROUP`, which suppresses `Ctrl+C` inside that group in exchange for targeted `Ctrl+Break`), sends best-effort `CTRL_BREAK_EVENT` to console-attached processes in that group at `-T`, and waits up to `-t` seconds for the entire Job Object (`ActiveProcesses == 0`) to finish flushing logs/coverage.
+2. Any remaining processes in the Job Object are force-terminated via `TerminateJobObject` once `-t` elapses, and `BazelSandbox.exe` exits with code `1`.
 
 ### 3.6 Building Patched Bazel Behind a Corporate TLS Proxy
 

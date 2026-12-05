@@ -175,9 +175,12 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
     siex.StartupInfo.hStdOutput = hStdOut;
     siex.StartupInfo.hStdError = hStdErr;
 
+    const bool useGraceCtrlBreak =
+        (o.timeoutSecs != kInfiniteTime && o.killDelaySecs != kInfiniteTime);
+
     std::vector<uint8_t> attrBuf;
     bool hasAttrList = false;
-    DWORD creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+    DWORD creationFlags = CREATE_SUSPENDED | (useGraceCtrlBreak ? CREATE_NEW_PROCESS_GROUP : 0);
     if (!inheritedHandles.empty()) {
         SIZE_T attrSize = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
@@ -325,6 +328,37 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         return 2;
     }
 
+    auto waitForJobEmpty = [&](DWORD budgetMs, bool* acctKnownOut, DWORD* remainingOut) -> bool {
+        const ULONGLONG deadline = (budgetMs == INFINITE)
+                                       ? ~0ULL
+                                       : (GetTickCount64() + static_cast<ULONGLONG>(budgetMs));
+        while (true) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION basicAcct{};
+            if (QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
+                                          &basicAcct, sizeof(basicAcct), nullptr)) {
+                if (acctKnownOut != nullptr) *acctKnownOut = true;
+                if (remainingOut != nullptr) *remainingOut = basicAcct.ActiveProcesses;
+                if (basicAcct.ActiveProcesses == 0) {
+                    return true;
+                }
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return false;
+            const DWORD sliceMs = static_cast<DWORD>(
+                (deadline - now) < 100ULL ? (deadline - now) : 100ULL);
+            if (hJobIocp != nullptr) {
+                DWORD bytes = 0;
+                ULONG_PTR key = 0;
+                LPOVERLAPPED ov = nullptr;
+                // Bound each IOCP wait so coalesced/missed job notifications cannot
+                // stall for the entire budget before re-querying accounting.
+                GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov, sliceMs);
+            } else {
+                Sleep(sliceMs < 10 ? sliceMs : 10);
+            }
+        }
+    };
+
     DWORD exitCode = 0;
     const DWORD waitMs = ClampSecondsToTimeoutMs(o.timeoutSecs);
     DWORD wr = WaitForSingleObject(hProcess, waitMs);
@@ -332,7 +366,7 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
         dline(L"timeout after " + std::to_wstring(o.timeoutSecs) + L" s");
         fwprintf(stderr, L"BazelSandbox: timeout after %u s, terminating\n",
                  o.timeoutSecs);
-        if (o.killDelaySecs != kInfiniteTime) {
+        if (useGraceCtrlBreak) {
             if (GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pi.dwProcessId)) {
                 dline(L"sent CTRL_BREAK_EVENT to process group " +
                       std::to_wstring(pi.dwProcessId));
@@ -340,7 +374,9 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
                 dline(L"GenerateConsoleCtrlEvent failed (gle=" +
                       std::to_wstring(GetLastError()) + L")");
             }
-            WaitForSingleObject(hProcess, ClampSecondsToTimeoutMs(o.killDelaySecs));
+            // Wait for the entire job (not just the root wrapper) to drain up to -t
+            // so console-attached descendants can finish flushing before force-kill.
+            waitForJobEmpty(ClampSecondsToTimeoutMs(o.killDelaySecs), nullptr, nullptr);
         }
         TerminateJobObject(hJob, 1);
         WaitForSingleObject(hProcess, 5000);
@@ -358,41 +394,12 @@ int LaunchAndWaitSandboxedChild(const ChildLaunchSpec& spec) {
 
     // Drain any remaining processes in the job BEFORE reading accounting stats
     // or deleting the write-overlay directory.
-    bool jobDrained = false;
     bool acctKnown = false;
     DWORD remainingActive = 0;
-    {
-        const ULONGLONG deadline = GetTickCount64() + 5000ULL;
-        while (true) {
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION basicAcct{};
-            if (QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
-                                          &basicAcct, sizeof(basicAcct), nullptr)) {
-                acctKnown = true;
-                remainingActive = basicAcct.ActiveProcesses;
-                if (basicAcct.ActiveProcesses == 0) {
-                    jobDrained = true;
-                    break;
-                }
-            }
-            const ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            const DWORD sliceMs = static_cast<DWORD>(
-                (deadline - now) < 100ULL ? (deadline - now) : 100ULL);
-            if (hJobIocp != nullptr) {
-                DWORD bytes = 0;
-                ULONG_PTR key = 0;
-                LPOVERLAPPED ov = nullptr;
-                // Bound each IOCP wait so coalesced/missed job notifications cannot
-                // stall for the entire 5-second budget before re-querying accounting.
-                GetQueuedCompletionStatus(hJobIocp, &bytes, &key, &ov, sliceMs);
-            } else {
-                Sleep(sliceMs < 10 ? sliceMs : 10);
-            }
-        }
-        if (hJobIocp != nullptr) {
-            CloseHandle(hJobIocp);
-            hJobIocp = nullptr;
-        }
+    const bool jobDrained = waitForJobEmpty(5000, &acctKnown, &remainingActive);
+    if (hJobIocp != nullptr) {
+        CloseHandle(hJobIocp);
+        hJobIocp = nullptr;
     }
 
     if (spec.dbgFp != nullptr && !spec.reportPath.empty()) {
